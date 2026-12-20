@@ -124,6 +124,29 @@ cargo run -p bicycle-router
 - 配置目录：`%USERPROFILE%\.bicycle`（Windows）或 `~/.bicycle`，可用 `BICYCLE_HOME` 覆盖
 - 配对身份与令牌：`~/.bicycle/pairing.json`
 
+### 无界面部署（仅路由端）
+
+不需要 Tauri 控制台时，`bicycle-router` 本身就是完整的控制面，适合部署在常开的 PC、小主机或服务器上：
+
+```powershell
+bicycle-router.exe                          # 读取默认配置 ~/.bicycle/config.toml
+bicycle-router.exe D:\bicycle\config.toml    # 或指定配置文件
+bicycle-router --version                    # 查看版本与 Git 提交
+bicycle-router --help
+```
+
+- 数据目录 `~/.bicycle`（可用 `BICYCLE_HOME` 覆盖）：配置、配对身份、模型仓库、日志与会话数据库都在这里
+- `bind = "0.0.0.0"` 时手机才能从局域网连入；端口 `8443`（HTTP API）、`8444`（worker gRPC）
+- 无界面时用 curl 或任意 OpenAI 客户端访问 `/v1`；配对二维码由 `GET /ui/pairing` 返回：
+
+```bash
+curl http://127.0.0.1:8443/ui/pairing \
+  -H "Authorization: Bearer <pairing.json 中的 token>"
+```
+
+- 手机也可以不扫码：手动填写路由端地址与 `pairing.json` 中的配对令牌即可
+- 开机自启：Windows 可用任务计划程序或 NSSM 注册为服务；Linux/macOS 从源码 `cargo build -p bicycle-router --release` 后用 systemd/launchd
+
 ### 2. 运行 PC 控制台
 
 ```powershell
