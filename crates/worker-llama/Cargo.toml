@@ -1,0 +1,16 @@
+[package]
+name = "bicycle-worker-llama"
+description = "llama.cpp engine for the Bicycle worker (FFI, desktop and Android)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bicycle-llama-sys = { path = "../llama-sys" }
+bicycle-protocol = { workspace = true }
+bicycle-worker-core = { path = "../worker-core" }
+minijinja = { version = "3", features = ["json", "serde"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

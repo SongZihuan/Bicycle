@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none" style="color:#E6E9EF" role="img" aria-label="Bicycle">
+  <title>Bicycle</title>
+  <defs>
+    <linearGradient id="wheel" x1="88" y1="248" x2="424" y2="392" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#5B8CFF"/>
+      <stop offset="1" stop-color="#3ECF8E"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(0 -26)">
+    <!-- 两个轮子 = PC 路由端 + 手机推理节点 -->
+    <circle cx="160" cy="320" r="72" stroke="url(#wheel)" stroke-width="20"/>
+    <circle cx="352" cy="320" r="72" stroke="url(#wheel)" stroke-width="20"/>
+
+    <!-- 车架 = 两端之间的数据链路 -->
+    <g stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M160 320 L222 192 L252 320 L318 198 L352 320"/>
+      <path d="M222 192 L318 198"/>
+      <path d="M160 320 L252 320"/>
+      <!-- 座垫与车把 -->
+      <path d="M206 184 L240 184"/>
+      <path d="M318 198 L326 180"/>
+      <path d="M310 174 L342 182"/>
+    </g>
+
+    <!-- 花鼓 = 设备节点 -->
+    <circle cx="160" cy="320" r="13" fill="currentColor"/>
+    <circle cx="352" cy="320" r="13" fill="currentColor"/>
+
+    <!-- 中轴 = 推理核心 -->
+    <circle cx="252" cy="320" r="15" fill="#3ECF8E"/>
+  </g>
+</svg>

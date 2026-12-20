@@ -1,0 +1,66 @@
+package dev.bicycle.app
+
+import android.app.Service
+import android.content.Intent
+import android.os.IBinder
+import android.util.Log
+
+/**
+ * Hosts llama.cpp in the `:llm` process.
+ *
+ * Keeping inference out of the UI/service process means a native crash or OOM
+ * during generation only kills this process, and unloading the engine frees
+ * all its memory.
+ */
+class LlmService : Service() {
+    companion object {
+        private const val TAG = "BicycleLlm"
+    }
+
+    private var handle = 0L
+
+    private val binder = object : ILlmService.Stub() {
+        override fun load(modelId: String, nCtx: Int) {
+            ensureEngine()
+            NativeEngine.load(handle, modelId, nCtx)
+        }
+
+        override fun unload() {
+            if (handle != 0L) NativeEngine.unload(handle)
+        }
+
+        override fun activeModel(): String =
+            if (handle == 0L) "" else NativeEngine.activeModel(handle)
+
+        override fun warmup() {
+            if (handle != 0L) NativeEngine.warmup(handle)
+        }
+
+        override fun generate(requestJson: String, callback: ILlmCallback): String {
+            ensureEngine()
+            return NativeEngine.generate(handle, requestJson, callback)
+        }
+
+        override fun stop() {
+            if (handle != 0L) NativeEngine.stop(handle)
+        }
+    }
+
+    private fun ensureEngine() {
+        if (handle != 0L) return
+        // Same directory the sync manager writes to in the app process.
+        val models = ModelStorage.modelsDir(this)
+        handle = NativeEngine.create(models.absolutePath)
+        Log.i(TAG, "engine created: handle=$handle dir=${models.absolutePath}")
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onDestroy() {
+        if (handle != 0L) {
+            NativeEngine.destroy(handle)
+            handle = 0L
+        }
+        super.onDestroy()
+    }
+}

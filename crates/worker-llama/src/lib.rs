@@ -1,0 +1,979 @@
+//! llama.cpp implementation of the worker [`Engine`].
+//!
+//! Runs in-process on the desktop and inside the Android `:llm` process; the
+//! Android app process talks to it over AIDL through a `RemoteEngine`. All
+//! llama.cpp calls happen on the runner's dedicated thread, so the raw
+//! pointers in [`LlamaEngine`] never cross threads while in use.
+
+// This crate is a thin FFI layer: helper `unsafe fn`s document their contract
+// and call the generated bindings directly.
+#![allow(unsafe_op_in_unsafe_fn)]
+
+pub mod chat_template;
+
+use std::{
+    ffi::{CStr, CString, c_char, c_void},
+    path::{Path, PathBuf},
+    ptr,
+    sync::{
+        Once,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+use bicycle_llama_sys as sys;
+use bicycle_protocol::v1::{ChatMessage, FinishReason, SamplingParams};
+use bicycle_worker_core::engine::{
+    Engine, EngineError, EngineToken, GenStart, GenStats, GenerateInput,
+};
+
+/// Seed value telling llama.cpp to pick a random seed.
+const DEFAULT_SEED: u32 = 0xFFFF_FFFF;
+/// Default context when the router does not specify one.
+const DEFAULT_N_CTX: u32 = 8192;
+/// Upper bound for the logical batch (prompt chunks are split to fit).
+const N_BATCH: u32 = 2048;
+/// Physical micro-batch.
+const N_UBATCH: u32 = 512;
+/// Tokens kept by the repetition penalty.
+const PENALTY_LAST_N: i32 = 64;
+
+/// One-time process-wide backend initialization (llama + ggml).
+static BACKEND: Once = Once::new();
+
+pub(crate) fn backend_init() {
+    BACKEND.call_once(|| {
+        // SAFETY: called once per process before any other llama.cpp call.
+        unsafe { sys::llama_backend_init() };
+    });
+}
+
+/// Locate the GGUF file of an installed model:
+/// `<models_dir>/<model_id>/*.gguf` (projection files excluded).
+pub(crate) fn resolve_model_file(
+    models_dir: &Path,
+    model_id: &str,
+) -> Result<PathBuf, EngineError> {
+    if !bicycle_protocol::manifest::is_valid_id(model_id) {
+        return Err(EngineError::ModelMissing(model_id.to_owned()));
+    }
+    let dir = models_dir.join(model_id);
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|_| EngineError::ModelMissing(model_id.to_owned()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+                && !path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains("mmproj"))
+        })
+        .collect();
+    candidates.sort();
+    candidates
+        .into_iter()
+        .next()
+        .ok_or_else(|| EngineError::ModelMissing(model_id.to_owned()))
+}
+
+/// KV cache element type for the context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvCacheType {
+    /// Half precision: best quality, most memory.
+    F16,
+    /// 8-bit: the phone default, half the memory of f16.
+    Q8_0,
+    /// 4-bit: smallest, lowest quality.
+    Q4_0,
+}
+
+impl KvCacheType {
+    fn to_sys(self) -> sys::ggml_type {
+        match self {
+            Self::F16 => sys::ggml_type_GGML_TYPE_F16,
+            Self::Q8_0 => sys::ggml_type_GGML_TYPE_Q8_0,
+            Self::Q4_0 => sys::ggml_type_GGML_TYPE_Q4_0,
+        }
+    }
+}
+
+/// How the model file is loaded into memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelLoadMode {
+    /// Let llama.cpp decide (mmap when the platform supports it).
+    Auto,
+    /// Memory-map the file: fast startup, pages reclaimable by the kernel.
+    Mmap,
+    /// Lock the model in RAM so it is never swapped or compressed.
+    Mlock,
+    /// Memory-map and lock.
+    MmapMlock,
+}
+
+impl ModelLoadMode {
+    fn to_sys(self) -> sys::llama_load_mode {
+        match self {
+            Self::Auto => sys::llama_load_mode_LLAMA_LOAD_MODE_AUTO,
+            Self::Mmap => sys::llama_load_mode_LLAMA_LOAD_MODE_MMAP,
+            Self::Mlock => sys::llama_load_mode_LLAMA_LOAD_MODE_MLOCK,
+            Self::MmapMlock => sys::llama_load_mode_LLAMA_LOAD_MODE_MMAP_MLOCK,
+        }
+    }
+}
+
+/// Number of "performance" cores on heterogeneous CPUs.
+///
+/// Android exposes the max frequency of every core; the fastest cluster is
+/// where single-token decode should run. `None` on uniform or unknown CPUs so
+/// callers can fall back to [`std::thread::available_parallelism`].
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn performance_cores() -> Option<usize> {
+    let mut freqs = Vec::new();
+    for cpu in 0.. {
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => freqs.push(text.trim().parse::<u64>().unwrap_or(0)),
+            Err(_) => break,
+        }
+    }
+    let max = freqs.iter().copied().max()?;
+    if max == 0 || freqs.len() < 2 {
+        return None;
+    }
+    // The big cluster runs at (close to) the top frequency.
+    let fast = freqs.iter().filter(|freq| **freq * 5 >= max * 4).count();
+    (fast > 0 && fast < freqs.len()).then_some(fast)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+fn performance_cores() -> Option<usize> {
+    None
+}
+
+/// App-side tuning applied on every model load.
+///
+/// The Android UI persists these choices and hands them to the `:llm`
+/// process with each `load` call, so they survive app restarts.
+#[derive(Debug, Clone, Copy)]
+pub struct LoadTuning {
+    /// Decode threads; 0 = auto (performance cores on big.LITTLE, else cores - 1).
+    pub n_threads: u32,
+    /// Prompt-processing threads; 0 = auto (all cores - 1).
+    pub n_threads_batch: u32,
+    pub kv_type: KvCacheType,
+    /// Upper bound for the requested context; 0 = no cap.
+    pub n_ctx_cap: u32,
+    pub load_mode: ModelLoadMode,
+    /// Layers offloaded to the GPU; 0 = CPU only. Needs a GPU-enabled build.
+    pub n_gpu_layers: i32,
+}
+
+impl Default for LoadTuning {
+    fn default() -> Self {
+        Self {
+            n_threads: 0,
+            n_threads_batch: 0,
+            kv_type: KvCacheType::Q8_0,
+            n_ctx_cap: 0,
+            load_mode: ModelLoadMode::Auto,
+            n_gpu_layers: 0,
+        }
+    }
+}
+
+/// llama.cpp engine backed by a model directory.
+///
+/// Models are resolved as `<models_dir>/<model_id>/*.gguf` (the layout the
+/// worker's `ModelStore` creates after a sync).
+pub struct LlamaEngine {
+    models_dir: PathBuf,
+    n_gpu_layers: i32,
+    model: *mut sys::llama_model,
+    ctx: *mut sys::llama_context,
+    vocab: *const sys::llama_vocab,
+    active: Option<String>,
+    n_ctx: u32,
+    /// Tokens whose KV entries are present in the context, in order.
+    cached_tokens: Vec<sys::llama_token>,
+    /// App-side load overrides (threads, KV type, load mode, context cap).
+    tuning: LoadTuning,
+}
+
+// SAFETY: the engine is moved to the runner thread once and only used there;
+// llama.cpp objects are not shared between threads.
+unsafe impl Send for LlamaEngine {}
+
+impl LlamaEngine {
+    pub fn new(models_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            models_dir: models_dir.into(),
+            n_gpu_layers: 0,
+            model: ptr::null_mut(),
+            ctx: ptr::null_mut(),
+            vocab: ptr::null(),
+            active: None,
+            n_ctx: 0,
+            cached_tokens: Vec::new(),
+            tuning: LoadTuning::default(),
+        }
+    }
+
+    /// Overrides applied on the next model load.
+    pub fn set_tuning(&mut self, tuning: LoadTuning) {
+        self.tuning = tuning;
+    }
+
+    /// Offload this many layers to the GPU backend (0 = CPU only).
+    pub fn with_gpu_layers(mut self, n_gpu_layers: i32) -> Self {
+        self.n_gpu_layers = n_gpu_layers;
+        self
+    }
+
+    /// Actual context size of the loaded model (0 when unloaded).
+    pub fn n_ctx(&self) -> u32 {
+        self.n_ctx
+    }
+
+    /// Locate the GGUF file of an installed model.
+    fn resolve_model(&self, model_id: &str) -> Result<PathBuf, EngineError> {
+        resolve_model_file(&self.models_dir, model_id)
+    }
+}
+
+impl Drop for LlamaEngine {
+    fn drop(&mut self) {
+        self.unload();
+    }
+}
+
+impl Engine for LlamaEngine {
+    fn load(&mut self, model_id: &str, n_ctx: u32) -> Result<(), EngineError> {
+        backend_init();
+        let path = self.resolve_model(model_id)?;
+        self.unload();
+
+        let path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| EngineError::Other("model path contains NUL".into()))?;
+
+        // SAFETY: params are plain values; the path outlives the call.
+        let model = unsafe {
+            let mut params = sys::llama_model_default_params();
+            params.n_gpu_layers = if self.tuning.n_gpu_layers > 0 {
+                self.tuning.n_gpu_layers
+            } else {
+                self.n_gpu_layers
+            };
+            params.load_mode = self.tuning.load_mode.to_sys();
+            sys::llama_model_load_from_file(path.as_ptr(), params)
+        };
+        if model.is_null() {
+            return Err(EngineError::ModelMissing(model_id.to_owned()));
+        }
+
+        // SAFETY: `model` is a valid, owned pointer.
+        let vocab = unsafe { sys::llama_model_get_vocab(model) };
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        // Decode is memory-bound: keep it on the fast cluster on big.LITTLE
+        // phones. Prompt processing is compute-bound and uses every core.
+        let threads = if self.tuning.n_threads > 0 {
+            self.tuning.n_threads as i32
+        } else {
+            performance_cores()
+                .unwrap_or(cores.saturating_sub(1).max(1))
+                .max(1) as i32
+        };
+        let threads_batch = if self.tuning.n_threads_batch > 0 {
+            self.tuning.n_threads_batch as i32
+        } else {
+            cores.saturating_sub(1).max(1) as i32
+        };
+        let n_ctx = if n_ctx == 0 { DEFAULT_N_CTX } else { n_ctx };
+        let n_ctx = if self.tuning.n_ctx_cap > 0 {
+            n_ctx.min(self.tuning.n_ctx_cap)
+        } else {
+            n_ctx
+        };
+        let kv_type = self.tuning.kv_type.to_sys();
+
+        // SAFETY: defaults come from llama.cpp itself; we override a few fields.
+        let ctx = unsafe {
+            let mut params = sys::llama_context_default_params();
+            params.n_ctx = n_ctx;
+            params.n_batch = N_BATCH;
+            params.n_ubatch = N_UBATCH;
+            params.n_threads = threads;
+            params.n_threads_batch = threads_batch;
+            params.type_k = kv_type;
+            params.type_v = kv_type;
+            let ctx = sys::llama_init_from_model(model, params);
+            if !ctx.is_null() {
+                ctx
+            } else {
+                // Some models (head size not a multiple of the block) cannot
+                // use quantized KV; retry with the f16 default.
+                tracing::warn!(%model_id, "quantized KV unsupported; retrying with f16");
+                let mut params = sys::llama_context_default_params();
+                params.n_ctx = n_ctx;
+                params.n_batch = N_BATCH;
+                params.n_ubatch = N_UBATCH;
+                params.n_threads = threads;
+                params.n_threads_batch = threads_batch;
+                sys::llama_init_from_model(model, params)
+            }
+        };
+        if ctx.is_null() {
+            // SAFETY: `model` is still owned here.
+            unsafe { sys::llama_model_free(model) };
+            return Err(EngineError::Other("failed to create llama context".into()));
+        }
+
+        self.model = model;
+        self.ctx = ctx;
+        self.vocab = vocab;
+        self.active = Some(model_id.to_owned());
+        // SAFETY: `ctx` is valid.
+        self.n_ctx = unsafe { sys::llama_n_ctx(ctx) };
+        tracing::info!(%model_id, n_ctx = self.n_ctx, threads, "llama model loaded");
+        Ok(())
+    }
+
+    fn unload(&mut self) {
+        // SAFETY: pointers are either null or owned by this engine, and are
+        // freed exactly once (they are nulled afterwards).
+        unsafe {
+            if !self.ctx.is_null() {
+                sys::llama_free(self.ctx);
+                self.ctx = ptr::null_mut();
+            }
+            if !self.model.is_null() {
+                sys::llama_model_free(self.model);
+                self.model = ptr::null_mut();
+            }
+        }
+        self.vocab = ptr::null();
+        self.active = None;
+        self.n_ctx = 0;
+        self.cached_tokens.clear();
+    }
+
+    fn warmup(&mut self) -> Result<(), EngineError> {
+        if self.ctx.is_null() {
+            return Err(EngineError::NotLoaded);
+        }
+        // A one-token decode forces graph allocation before the first real
+        // request, then the KV is cleared again.
+        // SAFETY: the context is loaded and this thread owns it.
+        unsafe {
+            let token = sys::llama_vocab_bos(self.vocab);
+            let token = if token < 0 { 0 } else { token };
+            let result = process_tokens(self.ctx, &[token], 0, true);
+            llama_clear(self.ctx);
+            self.cached_tokens.clear();
+            result
+        }
+    }
+
+    fn generate(
+        &mut self,
+        input: GenerateInput<'_>,
+        abort: &AtomicBool,
+        on_start: &mut dyn FnMut(GenStart),
+        on_token: &mut dyn FnMut(EngineToken) -> bool,
+    ) -> Result<GenStats, EngineError> {
+        if self.ctx.is_null() || self.vocab.is_null() {
+            return Err(EngineError::NotLoaded);
+        }
+        if self.active.as_deref() != Some(input.model_id) {
+            return Err(EngineError::ModelMissing(input.model_id.to_owned()));
+        }
+
+        // SAFETY: the context and vocab are loaded and only used on this thread.
+        let prompt_text =
+            unsafe { render_prompt(self.model, input.messages, input.chat_template)? };
+        // SAFETY: same as above.
+        let tokens = unsafe { tokenize(self.vocab, &prompt_text)? };
+        if tokens.is_empty() {
+            return Err(EngineError::Other("empty prompt".into()));
+        }
+        if tokens.len() as u32 >= self.n_ctx {
+            return Err(EngineError::ContextOverflow {
+                prompt_tokens: tokens.len() as u32,
+                n_ctx: self.n_ctx,
+            });
+        }
+
+        // Longest prefix already in the KV cache.
+        let mut reuse = reusable_prefix(&tokens, &self.cached_tokens);
+
+        if reuse == 0 {
+            // SAFETY: this engine owns the context.
+            unsafe { llama_clear(self.ctx) };
+            self.cached_tokens.clear();
+        } else {
+            // SAFETY: the context is loaded and owned by this engine.
+            let truncated = unsafe {
+                let memory = sys::llama_get_memory(self.ctx);
+                !memory.is_null() && sys::llama_memory_seq_rm(memory, 0, reuse as i32, -1)
+            };
+            if truncated {
+                self.cached_tokens.truncate(reuse);
+            } else {
+                // Some caches cannot drop a suffix; start over.
+                unsafe { llama_clear(self.ctx) };
+                self.cached_tokens.clear();
+                reuse = 0;
+            }
+        }
+        on_start(GenStart {
+            prompt_tokens: tokens.len() as u32,
+            reused_tokens: reuse as u32,
+        });
+
+        let _abort = AbortGuard::install(self.ctx, abort);
+        let grammar = match input.grammar {
+            Some(grammar) => Some(
+                CString::new(grammar)
+                    .map_err(|_| EngineError::Other("grammar contains NUL".into()))?,
+            ),
+            None => None,
+        };
+        // SAFETY: sampler chain only references the loaded vocab and grammar.
+        let sampler = unsafe { build_sampler(self.vocab, input.sampling, grammar.as_deref()) }?;
+
+        let start = Instant::now();
+        let n_batch = (N_BATCH as usize).max(1);
+        let mut processed = reuse;
+        while processed < tokens.len() {
+            let end = (processed + n_batch).min(tokens.len());
+            // SAFETY: chunk bounds are valid; logits requested on the last one.
+            let result = unsafe {
+                process_tokens(
+                    self.ctx,
+                    &tokens[processed..end],
+                    processed as i32,
+                    end == tokens.len(),
+                )
+            };
+            if let Err(err) = result {
+                // The cache may hold a partial chunk; never reuse it.
+                self.cached_tokens.clear();
+                return Err(err);
+            }
+            self.cached_tokens.extend_from_slice(&tokens[processed..end]);
+            processed = end;
+        }
+
+        let max_tokens = if input.sampling.max_tokens == 0 {
+            u32::MAX
+        } else {
+            input.sampling.max_tokens
+        };
+        let mut n_past = tokens.len() as i32;
+        let mut generated = 0u32;
+        let mut ttft_ms = None;
+        let mut utf8 = Utf8Buffer::default();
+        let finish_reason;
+
+        loop {
+            if abort.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            if generated >= max_tokens {
+                finish_reason = FinishReason::Length;
+                break;
+            }
+            if n_past as u32 >= self.n_ctx {
+                finish_reason = FinishReason::Length;
+                break;
+            }
+
+            // SAFETY: sampler and context are valid for this generation.
+            let token = unsafe { sys::llama_sampler_sample(sampler.0, self.ctx, -1) };
+            if token < 0 {
+                return Err(EngineError::Other("sampling returned no token".into()));
+            }
+            // SAFETY: vocab is valid while the model is loaded.
+            if unsafe { sys::llama_vocab_is_eog(self.vocab, token) } {
+                finish_reason = FinishReason::Stop;
+                break;
+            }
+
+            // SAFETY: vocab is valid while the model is loaded.
+            let text = utf8.push(&unsafe { token_bytes(self.vocab, token) });
+            if !text.is_empty() {
+                ttft_ms.get_or_insert_with(|| start.elapsed().as_secs_f64() * 1000.0);
+                generated += 1;
+                if !on_token(EngineToken {
+                    token_id: token as u32,
+                    text,
+                }) {
+                    return Err(EngineError::Cancelled);
+                }
+            }
+
+            // SAFETY: decoding one token at the next position. A failed decode
+            // leaves the token out of `cached_tokens`, so the next request
+            // truncates the KV at the cached prefix.
+            unsafe { process_tokens(self.ctx, &[token], n_past, true)? };
+            self.cached_tokens.push(token);
+            n_past += 1;
+        }
+
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        Ok(GenStats {
+            prompt_tokens: tokens.len() as u32,
+            completion_tokens: generated,
+            ttft_ms: ttft_ms.unwrap_or(0.0),
+            decode_ms: elapsed_ms,
+            finish_reason,
+        })
+    }
+
+    fn active_model(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+}
+
+// ============================================================================
+// llama.cpp helpers
+// ============================================================================
+
+/// Longest prefix of `prompt` already present in `cached`.
+///
+/// Leaves at least one token to decode: the sampler needs logits from the
+/// last prompt token, which only a forward pass produces.
+pub(crate) fn reusable_prefix(prompt: &[sys::llama_token], cached: &[sys::llama_token]) -> usize {
+    let mut reuse = 0usize;
+    while reuse < prompt.len() && reuse < cached.len() && prompt[reuse] == cached[reuse] {
+        reuse += 1;
+    }
+    if reuse == prompt.len() {
+        reuse = reuse.saturating_sub(1);
+    }
+    reuse
+}
+
+/// Clear the KV cache of a context.
+///
+/// # Safety
+/// `ctx` must be a valid context owned by the caller.
+pub(crate) unsafe fn llama_clear(ctx: *mut sys::llama_context) {
+    let memory = sys::llama_get_memory(ctx);
+    if !memory.is_null() {
+        sys::llama_memory_clear(memory, true);
+    }
+}
+
+/// Process `tokens` starting at `start_pos`, optionally producing logits for
+/// the last token.
+///
+/// # Safety
+/// `ctx` must be a valid context owned by the caller.
+unsafe fn process_tokens(
+    ctx: *mut sys::llama_context,
+    tokens: &[sys::llama_token],
+    start_pos: i32,
+    want_logits: bool,
+) -> Result<(), EngineError> {
+    let batch = sys::llama_batch_ext_init(ctx);
+    if batch.is_null() {
+        return Err(EngineError::Other("failed to allocate llama batch".into()));
+    }
+    let last = tokens.len().saturating_sub(1);
+    for (i, &token) in tokens.iter().enumerate() {
+        let index = sys::llama_batch_ext_add_token(batch, 0, token);
+        if index < 0 {
+            sys::llama_batch_ext_free(batch);
+            return Err(EngineError::Other(format!("invalid batch token: {index}")));
+        }
+        let pos: sys::llama_pos = start_pos + i as i32;
+        sys::llama_batch_ext_set_pos(batch, index, &pos);
+        if want_logits && i == last {
+            sys::llama_batch_ext_set_output_logits(batch, index, true);
+        }
+    }
+    let rc = sys::llama_process(
+        ctx,
+        sys::llama_process_type_LLAMA_PROCESS_TYPE_DECODE,
+        batch,
+    );
+    sys::llama_batch_ext_free(batch);
+    match rc {
+        0 => Ok(()),
+        // 1: no KV slot, 2: aborted, -1: invalid batch, < -1: fatal.
+        2 => Err(EngineError::Cancelled),
+        _ => Err(EngineError::Other(format!("llama_process failed: {rc}"))),
+    }
+}
+
+/// Render the chat prompt with the protocol template, the model template or a
+/// plain fallback.
+///
+/// Order: Jinja via [`crate::chat_template`] (full HF templates), then
+/// llama.cpp's fixed template list, then a plain `role: content` prompt.
+///
+/// # Safety
+/// `model` must be a valid loaded model.
+pub(crate) unsafe fn render_prompt(
+    model: *mut sys::llama_model,
+    messages: &[ChatMessage],
+    template_override: Option<&str>,
+) -> Result<String, EngineError> {
+    let model_template = sys::llama_model_chat_template(model, ptr::null());
+    let model_template = if model_template.is_null() {
+        None
+    } else {
+        CStr::from_ptr(model_template).to_str().ok()
+    };
+    let Some(template) = template_override.or(model_template) else {
+        return Ok(fallback_prompt(messages));
+    };
+
+    // Preferred path: a real Jinja engine in Rust.
+    let vocab = sys::llama_model_get_vocab(model);
+    let bos = vocab_token_text(vocab, sys::llama_vocab_bos(vocab));
+    let eos = vocab_token_text(vocab, sys::llama_vocab_eos(vocab));
+    match crate::chat_template::ChatTemplate::new(template)
+        .and_then(|template| template.render(messages, &bos, &eos))
+    {
+        Ok(prompt) => return Ok(prompt),
+        Err(err) => {
+            tracing::debug!(%err, "jinja chat template failed; trying llama.cpp's template list")
+        }
+    }
+
+    // Fallback: llama.cpp's built-in template list (exact match only).
+    let template = CString::new(template)
+        .map_err(|_| EngineError::Other("chat template contains NUL".into()))?;
+
+    let roles: Vec<CString> = messages
+        .iter()
+        .map(|m| CString::new(m.role.as_bytes()).unwrap_or_default())
+        .collect();
+    let contents: Vec<CString> = messages
+        .iter()
+        .map(|m| CString::new(m.content.as_bytes()).unwrap_or_default())
+        .collect();
+    let chat: Vec<sys::llama_chat_message> = roles
+        .iter()
+        .zip(&contents)
+        .map(|(role, content)| sys::llama_chat_message {
+            role: role.as_ptr(),
+            content: content.as_ptr(),
+        })
+        .collect();
+
+    let needed = sys::llama_chat_apply_template(
+        template.as_ptr(),
+        chat.as_ptr(),
+        chat.len(),
+        true,
+        ptr::null_mut(),
+        0,
+    );
+    if needed <= 0 {
+        tracing::warn!("chat template failed; using plain prompt");
+        return Ok(fallback_prompt(messages));
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let written = sys::llama_chat_apply_template(
+        template.as_ptr(),
+        chat.as_ptr(),
+        chat.len(),
+        true,
+        buf.as_mut_ptr() as *mut c_char,
+        buf.len() as i32,
+    );
+    if written < 0 {
+        return Ok(fallback_prompt(messages));
+    }
+    buf.truncate(written as usize);
+    String::from_utf8(buf)
+        .map_err(|_| EngineError::Other("chat template produced invalid UTF-8".into()))
+}
+
+/// Minimal `role: content` prompt for models without a chat template.
+fn fallback_prompt(messages: &[ChatMessage]) -> String {
+    let mut out = String::new();
+    for message in messages {
+        out.push_str(&message.role);
+        out.push_str(": ");
+        out.push_str(&message.content);
+        out.push('\n');
+    }
+    out.push_str("assistant: ");
+    out
+}
+
+/// Text of a special token (`<s>`, `</s>`), exposed to chat templates as
+/// `bos_token` / `eos_token`.
+///
+/// # Safety
+/// `vocab` must belong to a loaded model.
+pub(crate) unsafe fn vocab_token_text(
+    vocab: *const sys::llama_vocab,
+    token: sys::llama_token,
+) -> String {
+    if token < 0 {
+        return String::new();
+    }
+    let text = sys::llama_vocab_get_text(vocab, token);
+    if text.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(text).to_string_lossy().into_owned()
+    }
+}
+
+/// Tokenize `text` (special tokens parsed, BOS added when the model wants it).
+///
+/// # Safety
+/// `vocab` must belong to a loaded model.
+pub(crate) unsafe fn tokenize(
+    vocab: *const sys::llama_vocab,
+    text: &str,
+) -> Result<Vec<sys::llama_token>, EngineError> {
+    let bytes = text.as_bytes();
+    let len =
+        i32::try_from(bytes.len()).map_err(|_| EngineError::Other("prompt is too long".into()))?;
+    let needed = sys::llama_tokenize(
+        vocab,
+        bytes.as_ptr() as *const c_char,
+        len,
+        ptr::null_mut(),
+        0,
+        true,
+        true,
+    );
+    if needed == i32::MIN {
+        return Err(EngineError::Other("tokenization overflow".into()));
+    }
+    let count = if needed < 0 { -needed } else { needed };
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut tokens = vec![0; count as usize];
+    let written = sys::llama_tokenize(
+        vocab,
+        bytes.as_ptr() as *const c_char,
+        len,
+        tokens.as_mut_ptr(),
+        count,
+        true,
+        true,
+    );
+    if written < 0 {
+        return Err(EngineError::Other("tokenization failed".into()));
+    }
+    tokens.truncate(written as usize);
+    Ok(tokens)
+}
+
+/// Raw bytes of one token's text piece.
+///
+/// # Safety
+/// `vocab` must belong to a loaded model.
+pub(crate) unsafe fn token_bytes(
+    vocab: *const sys::llama_vocab,
+    token: sys::llama_token,
+) -> Vec<u8> {
+    let mut buf = [0u8; 128];
+    let written = sys::llama_token_to_piece(
+        vocab,
+        token,
+        buf.as_mut_ptr() as *mut c_char,
+        buf.len() as i32,
+        0,
+        false,
+    );
+    if written < 0 {
+        let mut big = vec![0u8; (-written) as usize];
+        let written = sys::llama_token_to_piece(
+            vocab,
+            token,
+            big.as_mut_ptr() as *mut c_char,
+            big.len() as i32,
+            0,
+            false,
+        );
+        if written < 0 {
+            return Vec::new();
+        }
+        big.truncate(written as usize);
+        big
+    } else {
+        buf[..written as usize].to_vec()
+    }
+}
+
+/// Sampler chain for one generation, freed on drop.
+pub(crate) struct Sampler(*mut sys::llama_sampler);
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the chain owns every sampler added to it.
+            unsafe { sys::llama_sampler_free(self.0) };
+        }
+    }
+}
+
+/// Build the sampling chain: penalties -> top_k -> top_p -> temp -> grammar
+/// -> distribution.
+///
+/// # Safety
+/// `vocab` must belong to a loaded model and `grammar` must outlive the chain.
+pub(crate) unsafe fn build_sampler(
+    vocab: *const sys::llama_vocab,
+    sampling: &SamplingParams,
+    grammar: Option<&CStr>,
+) -> Result<Sampler, EngineError> {
+    let mut params = sys::llama_sampler_chain_default_params();
+    params.no_perf = true;
+    let chain = sys::llama_sampler_chain_init(params);
+    if chain.is_null() {
+        return Err(EngineError::Other("failed to create sampler chain".into()));
+    }
+    let sampler = Sampler(chain);
+
+    let n_vocab = sys::llama_vocab_n_tokens(vocab);
+    if sampling.repeat_penalty > 0.0 && sampling.repeat_penalty != 1.0 {
+        sys::llama_sampler_chain_add(
+            chain,
+            sys::llama_sampler_init_penalties(
+                n_vocab,
+                PENALTY_LAST_N,
+                sampling.repeat_penalty,
+                0.0,
+                0.0,
+            ),
+        );
+    }
+    if sampling.top_k > 0 {
+        sys::llama_sampler_chain_add(chain, sys::llama_sampler_init_top_k(sampling.top_k as i32));
+    }
+    if sampling.top_p > 0.0 && sampling.top_p <= 1.0 {
+        sys::llama_sampler_chain_add(chain, sys::llama_sampler_init_top_p(sampling.top_p, 1));
+    }
+    sys::llama_sampler_chain_add(chain, sys::llama_sampler_init_temp(sampling.temperature));
+    if let Some(grammar) = grammar {
+        let root = c"root";
+        sys::llama_sampler_chain_add(
+            chain,
+            sys::llama_sampler_init_grammar(vocab, grammar.as_ptr(), root.as_ptr()),
+        );
+    }
+    let seed = if sampling.seed == 0 {
+        DEFAULT_SEED
+    } else {
+        sampling.seed as u32
+    };
+    sys::llama_sampler_chain_add(chain, sys::llama_sampler_init_dist(seed));
+    Ok(sampler)
+}
+
+/// Installs the abort callback for one generation and resets it on drop.
+struct AbortGuard {
+    ctx: *mut sys::llama_context,
+}
+
+impl AbortGuard {
+    fn install(ctx: *mut sys::llama_context, abort: &AtomicBool) -> Self {
+        let data = (abort as *const AtomicBool).cast_mut().cast::<c_void>();
+        // SAFETY: `abort` outlives the guard (it is borrowed by generate).
+        unsafe { sys::llama_set_abort_callback(ctx, Some(abort_callback), data) };
+        Self { ctx }
+    }
+}
+
+impl Drop for AbortGuard {
+    fn drop(&mut self) {
+        // SAFETY: the context is still alive (owned by the engine).
+        unsafe { sys::llama_set_abort_callback(self.ctx, None, ptr::null_mut()) };
+    }
+}
+
+/// llama.cpp abort hook: returning true interrupts the current computation.
+extern "C" fn abort_callback(data: *mut c_void) -> bool {
+    if data.is_null() {
+        return false;
+    }
+    // SAFETY: `AbortGuard` passes a pointer to a live `AtomicBool`.
+    let abort = unsafe { &*data.cast::<AtomicBool>() };
+    abort.load(Ordering::Relaxed)
+}
+
+/// Buffers token bytes so that only complete UTF-8 text reaches the stream.
+#[derive(Default)]
+pub(crate) struct Utf8Buffer {
+    pending: Vec<u8>,
+}
+
+impl Utf8Buffer {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(text) => {
+                    out.push_str(text);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        // SAFETY: `valid_up_to` bytes are valid UTF-8.
+                        out.push_str(unsafe {
+                            std::str::from_utf8_unchecked(&self.pending[..valid])
+                        });
+                        self.pending.drain(..valid);
+                    }
+                    if err.error_len().is_some() {
+                        // Invalid byte: skip it and resynchronize.
+                        self.pending.remove(0);
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_buffer_joins_split_sequences() {
+        let mut buffer = Utf8Buffer::default();
+        // "你" = E4 BD A0, split across three tokens.
+        assert_eq!(buffer.push(&[0xE4]), "");
+        assert_eq!(buffer.push(&[0xBD]), "");
+        assert_eq!(buffer.push(&[0xA0]), "你");
+        assert_eq!(buffer.push(b" ok"), " ok");
+    }
+
+    #[test]
+    fn utf8_buffer_skips_invalid_bytes() {
+        let mut buffer = Utf8Buffer::default();
+        assert_eq!(buffer.push(&[0xFF, b'a']), "a");
+    }
+
+    #[test]
+    fn reusable_prefix_keeps_one_token_to_decode() {
+        assert_eq!(reusable_prefix(&[1, 2, 3], &[]), 0, "cold cache");
+        assert_eq!(reusable_prefix(&[1, 2, 3], &[1, 2]), 2, "cache is a prefix");
+        assert_eq!(reusable_prefix(&[1, 9], &[1, 2, 3]), 1, "stops at a mismatch");
+        assert_eq!(
+            reusable_prefix(&[1, 2, 3], &[1, 2, 3, 4]),
+            2,
+            "full match still decodes the last token"
+        );
+        assert_eq!(reusable_prefix(&[7], &[7]), 0, "single token");
+    }
+}

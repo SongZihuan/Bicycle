@@ -1,0 +1,1354 @@
+//! HTTP API: OpenAI-compatible endpoints and the model file server.
+
+use std::{
+    convert::Infallible,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, Sse},
+    },
+    routing::{delete, get, patch, post},
+};
+use bicycle_protocol::{
+    openai::{
+        AssistantMessage, ChatChoice, ChatCompletionChunk, ChatCompletionRequest,
+        ChatCompletionResponse, ChunkChoice, Delta, ErrorResponse, FinishReason as OpenAiFinish,
+        Model, ModelList, Role, SSE_DONE, Stop, Usage,
+    },
+    v1::{
+        ChatMessage, ErrorCode, FinishReason, GenerateRequest, SamplingParams, gen_event,
+        worker_message,
+    },
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt},
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc},
+};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::io::ReaderStream;
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
+
+use crate::{
+    api_keys::{ApiKeyStore, ApiPrincipal, SCOPE_CONVERSATIONS, SCOPE_FILES, SCOPE_INFERENCE},
+    api_keys_api,
+    chat::{self, ChatError, TurnRecorder},
+    config::{ApiConfig, RouterConfig},
+    conversations_api,
+    downloader::DownloadManager,
+    pairing::{PairingManager, constant_time_eq},
+    registry::DeviceRegistry,
+    repo::ModelRepository,
+    scheduler::{RouteError, Scheduler},
+    session::{MessageStatus, SessionRuntimes, SessionStore, StoredMessage},
+    session_api, ui_api,
+    worker_link::{ConnectionManager, Generation, LinkError},
+};
+
+/// Read buffer for streamed model files: large enough to keep a phone's
+/// download saturated without holding a whole model in memory.
+const FILE_STREAM_CHUNK: usize = 256 * 1024;
+
+/// Shared router state.
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<RouterConfig>,
+    pub repo: Arc<ModelRepository>,
+    pub registry: Arc<Mutex<DeviceRegistry>>,
+    /// Live worker connections.
+    pub workers: ConnectionManager,
+    /// Placement pool shared with the worker link.
+    pub scheduler: Arc<AsyncMutex<Scheduler>>,
+    /// Router identity and pairing token (also guards `/ui/*`).
+    pub pairing: Arc<PairingManager>,
+    /// Client keys for `/v1/*` (the legacy config key is also accepted).
+    pub api_keys: Arc<ApiKeyStore>,
+    /// Durable chat history.
+    pub sessions: Arc<SessionStore>,
+    /// One single-flight lock per session (a phone has a single KV slot).
+    pub runtimes: SessionRuntimes,
+    /// Model transfer queue and progress feed.
+    pub downloads: DownloadManager,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let cors = cors_layer(&state.config.api);
+    let body_limit = state.config.api.max_body_mb.saturating_mul(1024 * 1024);
+
+    Router::new()
+        .merge(openai_routes(&state))
+        .merge(ui_routes())
+        .merge(public_routes())
+        .layer(TraceLayer::new_for_http())
+        .layer(DefaultBodyLimit::max(body_limit))
+        .layer(cors)
+        .with_state(state)
+}
+
+/// OpenAI-compatible surface (`/v1/*`), behind an API key when one is set.
+fn openai_routes(state: &AppState) -> Router<AppState> {
+    Router::new()
+        // Models.
+        .route("/v1/models", get(list_models))
+        .route("/v1/models/{model_id}", get(get_model))
+        // Inference.
+        .route("/v1/chat/completions", post(chat_completions))
+        // Conversations (durable sessions).
+        .route(
+            "/v1/conversations",
+            get(conversations_api::list_conversations).post(conversations_api::create_conversation),
+        )
+        .route(
+            "/v1/conversations/{id}",
+            get(conversations_api::get_conversation)
+                .post(conversations_api::update_conversation)
+                .patch(conversations_api::update_conversation)
+                .delete(conversations_api::delete_conversation),
+        )
+        .route(
+            "/v1/conversations/{id}/items",
+            get(conversations_api::list_items).post(conversations_api::create_items),
+        )
+        .route(
+            "/v1/conversations/{id}/items/{item_id}",
+            get(conversations_api::get_item).delete(conversations_api::delete_item),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_api_key,
+        ))
+}
+
+/// Desktop UI (`/ui/*`): handlers check the pairing token themselves.
+fn ui_routes() -> Router<AppState> {
+    Router::new()
+        .route("/ui/overview", get(ui_api::overview))
+        .route(
+            "/ui/devices/{device_id}",
+            patch(ui_api::rename_device).delete(ui_api::remove_device),
+        )
+        .route("/ui/workers/{device_id}/load", post(ui_api::load_worker))
+        .route(
+            "/ui/workers/{device_id}/unload",
+            post(ui_api::unload_worker),
+        )
+        .route(
+            "/ui/workers/{device_id}/switch",
+            post(ui_api::switch_worker),
+        )
+        .route("/ui/workers/{device_id}/sync", post(ui_api::sync_worker))
+        .route(
+            "/ui/workers/{device_id}/delete-model",
+            post(ui_api::delete_worker_model),
+        )
+        .route("/ui/pairing", get(ui_api::pairing))
+        .route("/ui/pairing/rotate", post(ui_api::rotate_pairing))
+        .route(
+            "/ui/downloads",
+            get(ui_api::list_downloads).delete(ui_api::clear_downloads),
+        )
+        .route("/ui/downloads/events", get(ui_api::download_events))
+        .route("/ui/downloads/{model_id}", post(ui_api::start_download))
+        .route(
+            "/ui/downloads/{model_id}/cancel",
+            post(ui_api::cancel_download),
+        )
+        .route("/ui/models/{model_id}", delete(ui_api::delete_model))
+        .route("/ui/logs", get(ui_api::logs))
+        // Chat sessions: the desktop view of the Conversations API.
+        .route(
+            "/ui/sessions",
+            get(session_api::list_sessions).post(session_api::create_session),
+        )
+        .route(
+            "/ui/sessions/{id}",
+            get(session_api::session_detail)
+                .patch(session_api::update_session)
+                .delete(session_api::delete_session),
+        )
+        .route(
+            "/ui/sessions/{id}/messages",
+            post(session_api::send_message),
+        )
+        // Client API keys for /v1.
+        .route(
+            "/ui/api-keys",
+            get(api_keys_api::list_keys).post(api_keys_api::create_key),
+        )
+        .route(
+            "/ui/api-keys/{id}",
+            get(api_keys_api::get_key)
+                .patch(api_keys_api::update_key)
+                .delete(api_keys_api::delete_key),
+        )
+        .route("/ui/api-keys/{id}/rotate", post(api_keys_api::rotate_key))
+}
+
+/// Phone-facing endpoints: file downloads use the device/registry token.
+fn public_routes() -> Router<AppState> {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/models/{id}/{file}", get(serve_model_file))
+}
+
+/// CORS: configured origins, or permissive when the list is empty (dev).
+fn cors_layer(api: &ApiConfig) -> CorsLayer {
+    if api.allowed_origins.is_empty() {
+        return CorsLayer::permissive();
+    }
+    let origins: Vec<HeaderValue> = api
+        .allowed_origins
+        .iter()
+        .filter_map(|origin| origin.parse().ok())
+        .collect();
+    CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            axum::http::HeaderName::from_static("api-key"),
+        ])
+}
+
+/// Require a valid key on `/v1/*`.
+///
+/// Accepted secrets, in order: the legacy single key from the config
+/// (`[api] key`, then `auth_token`) and any active stored key. With neither
+/// configured the API stays open (development mode).
+async fn require_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: Request,
+    next: Next,
+) -> Result<Response, Response> {
+    let legacy = state
+        .config
+        .api
+        .key
+        .as_deref()
+        .or(state.config.auth_token.as_deref());
+    let provided = provided_token(&headers);
+
+    let mut principal = None;
+    if let Some(token) = provided {
+        if let Some(expected) = legacy
+            && constant_time_eq(token, expected)
+        {
+            principal = Some(ApiPrincipal::legacy());
+        }
+        if principal.is_none() {
+            principal = state.api_keys.verify(token);
+        }
+    }
+    let open = legacy.is_none() && state.api_keys.allows_anonymous();
+    let Some(principal) = principal.or_else(|| open.then(ApiPrincipal::legacy)) else {
+        return Err(openai_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_request_error",
+            "Invalid API key.",
+            None,
+            Some("invalid_api_key"),
+        ));
+    };
+
+    // Coarse scopes: history management and inference are separable.
+    let required = if request.uri().path().starts_with("/v1/conversations") {
+        SCOPE_CONVERSATIONS
+    } else {
+        SCOPE_INFERENCE
+    };
+    if !principal.allows(required) {
+        return Err(openai_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            format!("This API key cannot use the {required:?} scope."),
+            None,
+            Some("insufficient_permissions"),
+        ));
+    }
+    Ok(next.run(request).await)
+}
+
+/// Bearer token from `Authorization`, or the Azure-style `api-key` header.
+fn provided_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(authorization) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        && let Some((scheme, token)) = authorization.split_once(' ')
+        && scheme.eq_ignore_ascii_case("bearer")
+    {
+        return Some(token);
+    }
+    headers.get("api-key").and_then(|value| value.to_str().ok())
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+/// Optional filters for `GET /v1/models`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct ModelListQuery {
+    /// Return the whole repository instead of only usable models.
+    all: Option<bool>,
+    /// Keep only models whose weights are present in the PC repository.
+    downloaded: Option<bool>,
+}
+
+/// OpenAI-style model list backed by the repository.
+///
+/// By default only models that can actually answer a request are listed:
+/// those installed on a connected worker (an inactive model is loaded on
+/// demand). `?all=true` restores the full repository list and
+/// `?downloaded=true` narrows any list to models whose file is on the PC.
+async fn list_models(
+    State(state): State<AppState>,
+    Query(query): Query<ModelListQuery>,
+) -> Json<ModelList> {
+    let available = if query.all == Some(true) {
+        None
+    } else {
+        let mut ids = std::collections::HashSet::new();
+        for status in state.workers.list().await {
+            ids.extend(status.installed_models);
+            if !status.active_model.is_empty() {
+                ids.insert(status.active_model);
+            }
+        }
+        Some(ids)
+    };
+
+    let models = state
+        .repo
+        .list()
+        .into_iter()
+        .filter(|m| query.downloaded != Some(true) || state.repo.is_downloaded(m))
+        .filter(|m| available.as_ref().is_none_or(|ids| ids.contains(&m.id)))
+        .map(|m| Model::new(m.id, "bicycle", 0))
+        .collect();
+    Json(ModelList::new(models))
+}
+
+/// `GET /v1/models/{model_id}`: one model, OpenAI shape.
+async fn get_model(State(state): State<AppState>, Path(model_id): Path<String>) -> Response {
+    match state.repo.get(&model_id) {
+        Some(model) => Json(Model::new(model.id, "bicycle", 0)).into_response(),
+        None => openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            format!("The model `{model_id}` does not exist."),
+            Some("model"),
+            Some("model_not_found"),
+        ),
+    }
+}
+
+/// OpenAI-compatible chat completions backed by a connected worker.
+async fn chat_completions(
+    State(state): State<AppState>,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Response {
+    if state.repo.get(&req.model).is_none() {
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            format!("The model `{}` does not exist.", req.model),
+            Some("model"),
+            Some("model_not_found"),
+        );
+    }
+
+    if req.n.unwrap_or(1) > 1 {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "`n` greater than 1 is not supported.",
+            Some("n"),
+            Some("unsupported_parameter"),
+        );
+    }
+    if req.tools.as_ref().is_some_and(|tools| !tools.is_null()) {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "Tool calling is not supported yet.",
+            Some("tools"),
+            Some("unsupported_parameter"),
+        );
+    }
+    if req
+        .response_format
+        .as_ref()
+        .is_some_and(|format| !format.is_null())
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "`response_format` is not supported yet.",
+            Some("response_format"),
+            Some("unsupported_parameter"),
+        );
+    }
+
+    // The explicit session id wins, then the Conversations id; `user` remains
+    // a fallback affinity key.
+    let explicit_session = req.session_id.is_some() || req.conversation_id.is_some();
+    let session_id = req
+        .session_id
+        .clone()
+        .or_else(|| req.conversation_id.clone())
+        .or_else(|| req.user.clone())
+        .unwrap_or_else(|| "default".to_owned());
+
+    // A Conversations id must exist (OpenAI semantics). The Bicycle
+    // `session_id` extension keeps auto-creating sessions from the turn.
+    if req.session_id.is_none() && req.conversation_id.is_some() {
+        match state.sessions.get(&session_id) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return openai_error(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    format!("Conversation {session_id:?} not found."),
+                    Some("conversation_id"),
+                    Some("conversation_not_found"),
+                );
+            }
+            Err(err) => {
+                return openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    err.to_string(),
+                    None,
+                    Some("internal_error"),
+                );
+            }
+        }
+    }
+
+    // A phone has one KV slot: never run two generations of one conversation
+    // at the same time.
+    let Some(session_guard) = state.runtimes.try_lock(&session_id).await else {
+        return openai_error(
+            StatusCode::CONFLICT,
+            "invalid_request_error",
+            "Another request is already running for this session.",
+            None,
+            Some("session_busy"),
+        );
+    };
+
+    let streaming = req.is_streaming();
+    let include_usage = req.include_usage();
+    let stop = req.stop.clone();
+    let model = req.model.clone();
+    let ttft = Duration::from_secs(state.config.api.ttft_timeout_secs);
+    let token_timeout = Duration::from_secs(state.config.api.token_timeout_secs);
+
+    // Replay stored history when the client sends only the new user message.
+    let mut worker_request = to_worker_request(&req, &session_id, &state.config.api);
+    if (explicit_session || req.user.is_some()) && req.messages.len() == 1 {
+        match state
+            .sessions
+            .history(&session_id, chat::MAX_HISTORY_MESSAGES)
+        {
+            Ok(recent) => {
+                let messages = std::mem::take(&mut worker_request.messages);
+                worker_request.messages = merge_history(recent, messages);
+            }
+            Err(err) => tracing::warn!(%err, "cannot load session history"),
+        }
+    }
+
+    let mut recorder = TurnRecorder::new(
+        state.sessions.clone(),
+        session_id.clone(),
+        model.clone(),
+        String::new(),
+        req.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.text()),
+    );
+
+    let dispatched = match chat::dispatch_chat(&state, &session_id, &worker_request).await {
+        Ok(dispatched) => dispatched,
+        Err(err) => {
+            recorder.finish(
+                "",
+                MessageStatus::Error,
+                "error",
+                None,
+                Some(&err.to_string()),
+            );
+            return chat_error_response(err);
+        }
+    };
+    recorder.set_device(&dispatched.device_id);
+    let generation = dispatched.generation;
+
+    let id = format!("chatcmpl-{}", generation.request_id);
+    let created = now_secs();
+    if streaming {
+        stream_response(
+            generation,
+            id,
+            model,
+            stop,
+            include_usage,
+            recorder,
+            ttft,
+            token_timeout,
+            session_guard,
+        )
+    } else {
+        match collect_completion(generation, stop, ttft, token_timeout, &mut recorder).await {
+            Ok(completion) => {
+                let mut response = ChatCompletionResponse::new(id, model, created);
+                response.choices.push(ChatChoice {
+                    index: 0,
+                    message: AssistantMessage::text(completion.text),
+                    finish_reason: Some(completion.finish),
+                });
+                response.usage = completion.usage;
+                Json(response).into_response()
+            }
+            Err(response) => response,
+        }
+    }
+}
+
+/// Prepend stored history to the messages sent by the client.
+fn merge_history(history: Vec<StoredMessage>, messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut merged: Vec<ChatMessage> = history
+        .into_iter()
+        .map(|m| ChatMessage {
+            role: m.role,
+            content: m.content,
+        })
+        .collect();
+    merged.extend(messages);
+    merged
+}
+
+/// Result of aggregating one worker generation.
+struct Completion {
+    text: String,
+    usage: Option<Usage>,
+    finish: OpenAiFinish,
+}
+
+/// Map an OpenAI request onto the worker's generate request.
+fn to_worker_request(
+    req: &ChatCompletionRequest,
+    session_id: &str,
+    api: &ApiConfig,
+) -> GenerateRequest {
+    GenerateRequest {
+        session_id: session_id.to_owned(),
+        model_id: req.model.clone(),
+        messages: req
+            .messages
+            .iter()
+            .map(|m| ChatMessage {
+                role: m.role.as_str().to_owned(),
+                content: m.text(),
+            })
+            .collect(),
+        sampling: Some(SamplingParams {
+            temperature: req.temperature.unwrap_or(api.sampling.temperature),
+            top_p: req.top_p.unwrap_or(api.sampling.top_p),
+            top_k: req.top_k.unwrap_or(api.sampling.top_k),
+            repeat_penalty: req.repeat_penalty.unwrap_or(api.sampling.repeat_penalty),
+            seed: req.seed.unwrap_or(0),
+            max_tokens: req.max_output_tokens().unwrap_or(api.default_max_tokens),
+        }),
+        grammar_gbnf: String::new(),
+        chat_template_override: String::new(),
+    }
+}
+
+/// Aggregate the worker stream into one non-streaming response.
+async fn collect_completion(
+    mut generation: Generation,
+    stop: Option<Stop>,
+    ttft: Duration,
+    token_timeout: Duration,
+    recorder: &mut TurnRecorder,
+) -> Result<Completion, Response> {
+    let mut text = String::new();
+    let mut timeout = ttft;
+
+    let (usage, mut finish) = loop {
+        let frame = match tokio::time::timeout(timeout, generation.next()).await {
+            Err(_) => {
+                recorder.finish(
+                    &text,
+                    MessageStatus::Error,
+                    "timeout",
+                    None,
+                    Some("worker_timeout"),
+                );
+                return Err(openai_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "timeout",
+                    "The worker did not answer in time.",
+                    None,
+                    Some("worker_timeout"),
+                ));
+            }
+            Ok(None) => {
+                recorder.finish(
+                    &text,
+                    MessageStatus::Error,
+                    "error",
+                    None,
+                    Some("worker_disconnected"),
+                );
+                return Err(openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "server_error",
+                    "The worker connection closed before the request finished.",
+                    None,
+                    Some("worker_disconnected"),
+                ));
+            }
+            Ok(Some(frame)) => frame,
+        };
+        timeout = token_timeout;
+
+        match frame.body {
+            Some(worker_message::Body::GenEvent(event)) => match event.event {
+                Some(gen_event::Event::Token(token)) => text.push_str(&token.text),
+                Some(gen_event::Event::Finished(stats)) => {
+                    break (
+                        Some(Usage::new(stats.prompt_tokens, stats.completion_tokens)),
+                        finish_reason(stats.finish_reason),
+                    );
+                }
+                Some(gen_event::Event::Error(err)) => {
+                    recorder.finish(
+                        &text,
+                        MessageStatus::Error,
+                        "error",
+                        None,
+                        Some(&err.message),
+                    );
+                    return Err(worker_error(err.code, err.message));
+                }
+                Some(gen_event::Event::Started(_)) | None => {}
+            },
+            Some(worker_message::Body::Error(err)) => {
+                recorder.finish(
+                    &text,
+                    MessageStatus::Error,
+                    "error",
+                    None,
+                    Some(&err.message),
+                );
+                return Err(worker_error(err.code, err.message));
+            }
+            _ => {}
+        }
+    };
+
+    if let Some(stop) = &stop
+        && let Some(index) = stop.find(&text)
+    {
+        text.truncate(index);
+        finish = OpenAiFinish::Stop;
+    }
+
+    recorder.finish(
+        &text,
+        MessageStatus::Complete,
+        finish_name(finish),
+        usage,
+        None,
+    );
+    Ok(Completion {
+        text,
+        usage,
+        finish,
+    })
+}
+
+fn finish_name(finish: OpenAiFinish) -> &'static str {
+    match finish {
+        OpenAiFinish::Stop => "stop",
+        OpenAiFinish::Length => "length",
+        OpenAiFinish::ToolCalls => "tool_calls",
+        OpenAiFinish::ContentFilter => "content_filter",
+    }
+}
+
+/// Forward worker tokens as OpenAI SSE chunks.
+#[allow(clippy::too_many_arguments)]
+fn stream_response(
+    generation: Generation,
+    id: String,
+    model: String,
+    stop: Option<Stop>,
+    include_usage: bool,
+    mut recorder: TurnRecorder,
+    ttft: Duration,
+    token_timeout: Duration,
+    // Held by the task until the stream ends: the session stays single-flight
+    // for as long as the response body is alive.
+    session_guard: OwnedMutexGuard<()>,
+) -> Response {
+    let created = now_secs();
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+
+    tokio::spawn(async move {
+        // Capture the guard so it lives exactly as long as this task.
+        let _session_guard = session_guard;
+        let mut generation = generation;
+        let mut buffer = StopBuffer::new(stop.as_ref());
+        let mut timeout = ttft;
+        // Text actually emitted to the client, persisted on completion.
+        let mut emitted = String::new();
+
+        let _ = tx
+            .send(Ok(sse_json(&role_chunk(&id, &model, created))))
+            .await;
+
+        loop {
+            let frame = match tokio::time::timeout(timeout, generation.next()).await {
+                Err(_) => {
+                    emit_tail(&mut buffer, &mut emitted, &tx, &id, &model, created).await;
+                    recorder.finish(
+                        &emitted,
+                        MessageStatus::Error,
+                        "timeout",
+                        None,
+                        Some("worker_timeout"),
+                    );
+                    let err = ErrorResponse::new(
+                        "timeout",
+                        "The worker did not answer in time.",
+                        None,
+                        Some("worker_timeout"),
+                    );
+                    let _ = tx.send(Ok(sse_json(&err))).await;
+                    break;
+                }
+                Ok(None) => {
+                    emit_tail(&mut buffer, &mut emitted, &tx, &id, &model, created).await;
+                    recorder.finish(
+                        &emitted,
+                        MessageStatus::Error,
+                        "error",
+                        None,
+                        Some("worker_disconnected"),
+                    );
+                    let err = ErrorResponse::new(
+                        "server_error",
+                        "The worker connection closed before the request finished.",
+                        None,
+                        Some("worker_disconnected"),
+                    );
+                    let _ = tx.send(Ok(sse_json(&err))).await;
+                    break;
+                }
+                Ok(Some(frame)) => frame,
+            };
+            timeout = token_timeout;
+
+            match frame.body {
+                Some(worker_message::Body::GenEvent(event)) => match event.event {
+                    Some(gen_event::Event::Token(token)) => {
+                        let (text, stopped) = buffer.push(&token.text);
+                        if !text.is_empty() {
+                            emitted.push_str(&text);
+                            if tx
+                                .send(Ok(sse_json(&ChatCompletionChunk::content(
+                                    &id, &model, created, text,
+                                ))))
+                                .await
+                                .is_err()
+                            {
+                                // The client went away; keep what it saw.
+                                recorder.finish(
+                                    &emitted,
+                                    MessageStatus::Partial,
+                                    "cancelled",
+                                    None,
+                                    None,
+                                );
+                                break;
+                            }
+                        }
+                        if stopped {
+                            recorder.finish(&emitted, MessageStatus::Complete, "stop", None, None);
+                            let _ = tx
+                                .send(Ok(sse_json(&ChatCompletionChunk::finish(
+                                    &id,
+                                    &model,
+                                    created,
+                                    OpenAiFinish::Stop,
+                                ))))
+                                .await;
+                            break;
+                        }
+                    }
+                    Some(gen_event::Event::Finished(stats)) => {
+                        emit_tail(&mut buffer, &mut emitted, &tx, &id, &model, created).await;
+                        let usage = Usage::new(stats.prompt_tokens, stats.completion_tokens);
+                        let finish = finish_reason(stats.finish_reason);
+                        recorder.finish(
+                            &emitted,
+                            MessageStatus::Complete,
+                            finish_name(finish),
+                            Some(usage),
+                            None,
+                        );
+                        if include_usage {
+                            let _ = tx
+                                .send(Ok(sse_json(&ChatCompletionChunk::usage(
+                                    &id, &model, created, usage,
+                                ))))
+                                .await;
+                        }
+                        let _ = tx
+                            .send(Ok(sse_json(&ChatCompletionChunk::finish(
+                                &id, &model, created, finish,
+                            ))))
+                            .await;
+                        break;
+                    }
+                    Some(gen_event::Event::Error(err)) => {
+                        emit_tail(&mut buffer, &mut emitted, &tx, &id, &model, created).await;
+                        let body = worker_error_body(err.code, err.message);
+                        recorder.finish(
+                            &emitted,
+                            MessageStatus::Error,
+                            "error",
+                            None,
+                            Some(&body.error.message),
+                        );
+                        let _ = tx.send(Ok(sse_json(&body))).await;
+                        break;
+                    }
+                    Some(gen_event::Event::Started(_)) | None => {}
+                },
+                Some(worker_message::Body::Error(err)) => {
+                    emit_tail(&mut buffer, &mut emitted, &tx, &id, &model, created).await;
+                    let body = worker_error_body(err.code, err.message);
+                    recorder.finish(
+                        &emitted,
+                        MessageStatus::Error,
+                        "error",
+                        None,
+                        Some(&body.error.message),
+                    );
+                    let _ = tx.send(Ok(sse_json(&body))).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // Dropping the generation below sends a Stop for anything still running.
+        let _ = tx.send(Ok(Event::default().data(SSE_DONE))).await;
+    });
+
+    Sse::new(ReceiverStream::new(rx)).into_response()
+}
+
+/// Send the held-back tail once the generation is over (no stop check left).
+async fn emit_tail(
+    buffer: &mut StopBuffer<'_>,
+    emitted: &mut String,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    id: &str,
+    model: &str,
+    created: u64,
+) {
+    let tail = buffer.flush();
+    if tail.is_empty() {
+        return;
+    }
+    emitted.push_str(&tail);
+    let _ = tx
+        .send(Ok(sse_json(&ChatCompletionChunk::content(
+            id, model, created, tail,
+        ))))
+        .await;
+}
+
+/// Holds back the tail of the stream that could still become a stop sequence.
+struct StopBuffer<'a> {
+    stop: Option<&'a Stop>,
+    pending: String,
+}
+
+impl<'a> StopBuffer<'a> {
+    fn new(stop: Option<&'a Stop>) -> Self {
+        Self {
+            stop,
+            pending: String::new(),
+        }
+    }
+
+    /// Feed a token; returns the safe output and whether a stop sequence was hit.
+    fn push(&mut self, text: &str) -> (String, bool) {
+        self.pending.push_str(text);
+        let Some(stop) = self.stop else {
+            return (std::mem::take(&mut self.pending), false);
+        };
+        if let Some(index) = stop.find(&self.pending) {
+            let out = self.pending[..index].to_owned();
+            self.pending.clear();
+            return (out, true);
+        }
+        let hold = stop.max_len().saturating_sub(1);
+        let mut split = self.pending.len().saturating_sub(hold);
+        while split < self.pending.len() && !self.pending.is_char_boundary(split) {
+            split += 1;
+        }
+        let out = self.pending[..split].to_owned();
+        self.pending = self.pending[split..].to_owned();
+        (out, false)
+    }
+
+    /// Remaining text when the generation ends without a stop match.
+    fn flush(&mut self) -> String {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+fn role_chunk(id: &str, model: &str, created: u64) -> ChatCompletionChunk {
+    let mut chunk = ChatCompletionChunk::new(id, model, created);
+    chunk.choices.push(ChunkChoice {
+        index: 0,
+        delta: Delta {
+            role: Some(Role::Assistant),
+            ..Delta::default()
+        },
+        finish_reason: None,
+    });
+    chunk
+}
+
+fn sse_json<T: serde::Serialize>(value: &T) -> Event {
+    Event::default().data(serde_json::to_string(value).expect("OpenAI types serialize"))
+}
+
+fn finish_reason(reason: i32) -> OpenAiFinish {
+    match FinishReason::try_from(reason) {
+        Ok(FinishReason::Length) => OpenAiFinish::Length,
+        _ => OpenAiFinish::Stop,
+    }
+}
+
+fn worker_error_body(error_code: i32, message: String) -> ErrorResponse {
+    let (kind, code) = worker_error_code(error_code);
+    ErrorResponse::new(kind, message, None, Some(code))
+}
+
+fn worker_error(error_code: i32, message: String) -> Response {
+    let (kind, code) = worker_error_code(error_code);
+    let status = match ErrorCode::try_from(error_code) {
+        Ok(ErrorCode::Unauthorized) => StatusCode::UNAUTHORIZED,
+        Ok(ErrorCode::ModelNotPresent) => StatusCode::NOT_FOUND,
+        Ok(ErrorCode::QueueFull) => StatusCode::TOO_MANY_REQUESTS,
+        Ok(ErrorCode::ContextOverflow | ErrorCode::Protocol) => StatusCode::BAD_REQUEST,
+        Ok(
+            ErrorCode::ModelSwitching
+            | ErrorCode::OutOfMemory
+            | ErrorCode::ThermalLimit
+            | ErrorCode::BatteryLow
+            | ErrorCode::SyncFailed,
+        ) => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    openai_error(status, kind, message, None, Some(code))
+}
+
+/// Map a placement failure onto the OpenAI error shape.
+fn chat_error_response(err: ChatError) -> Response {
+    match err {
+        ChatError::Worker { code, message } => worker_error(code, message),
+        ChatError::Route(RouteError::NoWorkerForModel(model)) => openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            format!("No worker is online with model `{model}`."),
+            None,
+            Some("no_worker"),
+        ),
+        ChatError::Route(RouteError::AllWorkersUnhealthy(model)) => openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            format!("Workers for `{model}` are not accepting requests (battery/thermal)."),
+            None,
+            Some("worker_unhealthy"),
+        ),
+        ChatError::Route(RouteError::AllWorkersBusy(model)) => openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            format!("Workers for `{model}` are busy switching models."),
+            None,
+            Some("worker_busy"),
+        ),
+        ChatError::Link(LinkError::Offline(device)) => openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            format!("Worker {device:?} is not connected."),
+            None,
+            Some("worker_unavailable"),
+        ),
+        ChatError::Link(LinkError::Busy(device)) => openai_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            format!("Worker {device:?} cannot accept more requests right now."),
+            None,
+            Some("worker_busy"),
+        ),
+        ChatError::Load(message) => openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            message,
+            None,
+            Some("model_load_failed"),
+        ),
+        ChatError::LoadTimeout => openai_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+            "Loading the model on the worker timed out.",
+            None,
+            Some("model_load_timeout"),
+        ),
+        ChatError::Timeout => openai_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+            "The worker did not answer in time.",
+            None,
+            Some("worker_timeout"),
+        ),
+        ChatError::Disconnected => openai_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "The worker connection closed.",
+            None,
+            Some("worker_disconnected"),
+        ),
+    }
+}
+
+fn worker_error_code(code: i32) -> (&'static str, &'static str) {
+    match ErrorCode::try_from(code) {
+        Ok(ErrorCode::Unauthorized) => ("invalid_request_error", "invalid_api_key"),
+        Ok(ErrorCode::ModelNotPresent) => ("invalid_request_error", "model_not_found"),
+        Ok(ErrorCode::ModelSwitching) => ("service_unavailable", "model_switching"),
+        Ok(ErrorCode::OutOfMemory) => ("service_unavailable", "out_of_memory"),
+        Ok(ErrorCode::QueueFull) => ("rate_limit_error", "queue_full"),
+        Ok(ErrorCode::Cancelled) => ("invalid_request_error", "cancelled"),
+        Ok(ErrorCode::ThermalLimit) => ("service_unavailable", "thermal_limit"),
+        Ok(ErrorCode::BatteryLow) => ("service_unavailable", "battery_low"),
+        Ok(ErrorCode::ContextOverflow) => ("invalid_request_error", "context_length_exceeded"),
+        Ok(ErrorCode::SyncFailed) => ("service_unavailable", "sync_failed"),
+        Ok(ErrorCode::Protocol) => ("invalid_request_error", "protocol_error"),
+        _ => ("server_error", "internal_error"),
+    }
+}
+
+fn now_secs() -> u64 {
+    bicycle_protocol::time::now_unix()
+}
+
+fn openai_error(
+    status: StatusCode,
+    kind: &str,
+    message: impl Into<String>,
+    param: Option<&str>,
+    code: Option<&str>,
+) -> Response {
+    (status, Json(ErrorResponse::new(kind, message, param, code))).into_response()
+}
+
+/// Serve a model file with single-range support.
+async fn serve_model_file(
+    State(state): State<AppState>,
+    Path((id, file)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+
+    let path = match state.repo.resolve_file(&id, &file) {
+        Ok(path) => path,
+        Err(err) => {
+            let status = match &err {
+                crate::repo::RepoError::ModelNotFound(_)
+                | crate::repo::RepoError::FileMismatch { .. } => StatusCode::NOT_FOUND,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            return (status, err.to_string()).into_response();
+        }
+    };
+
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let len = match file.metadata().await {
+        Ok(meta) => meta.len(),
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+
+    let Some(range_header) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
+        return stream_full(file, len);
+    };
+
+    match parse_range(range_header, len) {
+        Ok(range) => {
+            if let Err(err) = file.seek(std::io::SeekFrom::Start(range.start)).await {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            }
+            let body = Body::from_stream(ReaderStream::with_capacity(
+                file.take(range.len()),
+                FILE_STREAM_CHUNK,
+            ));
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, range.len())
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {}-{}/{}", range.start, range.end, len),
+                )
+                .body(body)
+                .expect("valid response")
+        }
+        Err(err) => (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(header::CONTENT_RANGE, format!("bytes */{len}"))],
+            err.to_string(),
+        )
+            .into_response(),
+    }
+}
+
+fn stream_full(file: tokio::fs::File, len: u64) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len)
+        .body(Body::from_stream(ReaderStream::with_capacity(
+            file,
+            FILE_STREAM_CHUNK,
+        )))
+        .expect("valid response")
+}
+
+/// Authorize the file server: the configured router token, or any paired
+/// device token (phones download models with the token from pairing).
+fn authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        // Open only while nothing is configured (development).
+        return state.config.auth_token.is_none() && state.api_keys.allows_anonymous();
+    };
+
+    if let Some(expected) = &state.config.auth_token
+        && constant_time_eq(token, expected)
+    {
+        return true;
+    }
+    // Client keys may also be granted the file scope.
+    if state
+        .api_keys
+        .verify(token)
+        .is_some_and(|principal| principal.allows(SCOPE_FILES))
+    {
+        return true;
+    }
+    let registry = state.registry.lock().expect("registry poisoned");
+    registry
+        .iter()
+        .any(|device| constant_time_eq(token, &device.token))
+}
+
+/// Inclusive byte range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl ByteRange {
+    pub const fn len(&self) -> u64 {
+        self.end - self.start + 1
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RangeError {
+    #[error("malformed Range header")]
+    Malformed,
+    #[error("multiple ranges are not supported")]
+    MultipleRanges,
+    #[error("range not satisfiable")]
+    Unsatisfiable,
+}
+
+/// Parse a single-range `Range: bytes=...` header against a file length.
+///
+/// Supports `bytes=start-end`, `bytes=start-` and `bytes=-suffix`.
+pub fn parse_range(value: &str, len: u64) -> Result<ByteRange, RangeError> {
+    if len == 0 {
+        return Err(RangeError::Unsatisfiable);
+    }
+    let rest = value
+        .trim()
+        .strip_prefix("bytes=")
+        .ok_or(RangeError::Malformed)?;
+    if rest.contains(',') {
+        return Err(RangeError::MultipleRanges);
+    }
+    let (start_s, end_s) = rest.split_once('-').ok_or(RangeError::Malformed)?;
+
+    if start_s.is_empty() {
+        // Suffix range: last N bytes.
+        let suffix: u64 = end_s.trim().parse().map_err(|_| RangeError::Malformed)?;
+        if suffix == 0 {
+            return Err(RangeError::Unsatisfiable);
+        }
+        let start = len.saturating_sub(suffix);
+        return Ok(ByteRange {
+            start,
+            end: len - 1,
+        });
+    }
+
+    let start: u64 = start_s.trim().parse().map_err(|_| RangeError::Malformed)?;
+    if start >= len {
+        return Err(RangeError::Unsatisfiable);
+    }
+    let end = if end_s.trim().is_empty() {
+        len - 1
+    } else {
+        end_s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| RangeError::Malformed)?
+            .min(len - 1)
+    };
+    if end < start {
+        return Err(RangeError::Unsatisfiable);
+    }
+    Ok(ByteRange { start, end })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_closed_range() {
+        assert_eq!(
+            parse_range("bytes=0-99", 1000).unwrap(),
+            ByteRange { start: 0, end: 99 }
+        );
+        assert_eq!(parse_range("bytes=10-19", 1000).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn parses_open_ended_range() {
+        assert_eq!(
+            parse_range("bytes=990-", 1000).unwrap(),
+            ByteRange {
+                start: 990,
+                end: 999
+            }
+        );
+    }
+
+    #[test]
+    fn parses_suffix_range() {
+        assert_eq!(
+            parse_range("bytes=-100", 1000).unwrap(),
+            ByteRange {
+                start: 900,
+                end: 999
+            }
+        );
+        assert_eq!(
+            parse_range("bytes=-5000", 1000).unwrap(),
+            ByteRange { start: 0, end: 999 }
+        );
+    }
+
+    #[test]
+    fn clamps_end_to_file_length() {
+        assert_eq!(
+            parse_range("bytes=0-999999", 1000).unwrap(),
+            ByteRange { start: 0, end: 999 }
+        );
+    }
+
+    #[test]
+    fn rejects_bad_ranges() {
+        assert_eq!(parse_range("items=0-1", 1000), Err(RangeError::Malformed));
+        assert_eq!(
+            parse_range("bytes=0-1,5-6", 1000),
+            Err(RangeError::MultipleRanges)
+        );
+        assert_eq!(
+            parse_range("bytes=1000-", 1000),
+            Err(RangeError::Unsatisfiable)
+        );
+        assert_eq!(
+            parse_range("bytes=5-4", 1000),
+            Err(RangeError::Unsatisfiable)
+        );
+        assert_eq!(parse_range("bytes=-", 1000), Err(RangeError::Malformed));
+        assert_eq!(parse_range("bytes=0-1", 0), Err(RangeError::Unsatisfiable));
+    }
+
+    #[test]
+    fn stop_buffer_holds_back_partial_sequences() {
+        let stop = Stop::One("END".into());
+        let mut buffer = StopBuffer::new(Some(&stop));
+        assert_eq!(buffer.push("hello E"), ("hello".to_owned(), false));
+        assert_eq!(buffer.push("ND"), (" ".to_owned(), true));
+    }
+
+    #[test]
+    fn stop_buffer_flushes_tail_when_generation_ends() {
+        let stop = Stop::Many(vec!["STOP".into(), "HALT".into()]);
+        let mut buffer = StopBuffer::new(Some(&stop));
+        assert_eq!(buffer.push("abc"), (String::new(), false));
+        assert_eq!(buffer.flush(), "abc");
+    }
+
+    #[test]
+    fn stop_buffer_without_stop_passes_everything() {
+        let mut buffer = StopBuffer::new(None);
+        assert_eq!(buffer.push("abc"), ("abc".to_owned(), false));
+    }
+
+    #[test]
+    fn stop_buffer_respects_utf8_boundaries() {
+        let stop = Stop::One("END".into());
+        let mut buffer = StopBuffer::new(Some(&stop));
+        assert_eq!(buffer.push("你"), ("你".to_owned(), false));
+    }
+}

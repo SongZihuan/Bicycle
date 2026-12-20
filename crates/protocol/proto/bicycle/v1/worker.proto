@@ -1,0 +1,393 @@
+syntax = "proto3";
+
+package bicycle.v1;
+
+option java_package = "dev.bicycle.protocol.v1";
+option java_multiple_files = true;
+
+// ============================================================================
+// Bicycle worker protocol: PC router <-> phone worker.
+//
+// Connection model: the WORKER dials the ROUTER and opens one long-lived
+// bidirectional session (`Connect`). Every logical request is multiplexed over
+// that session and correlated by `request_id`.
+//
+// Versioning: both ends exchange `protocol_version` in Hello. A mismatch is a
+// fatal handshake error. Breaking changes bump PROTOCOL_VERSION.
+// ============================================================================
+
+service Router {
+  rpc Connect(stream WorkerMessage) returns (stream RouterMessage);
+}
+
+// ---------------------------------------------------------------------------
+// Envelope
+// ---------------------------------------------------------------------------
+
+message WorkerMessage {
+  // Correlates with the RouterMessage that started the request.
+  // Empty for session-level frames (hello, heartbeat, status).
+  string request_id = 1;
+  // Monotonic per request, starting at 1 (streamed events only).
+  uint64 seq = 2;
+  oneof body {
+    Hello hello = 10;
+    Heartbeat heartbeat = 11;
+    DeviceStatus status = 12;
+    ModelWanted model_wanted = 13;
+    SyncProgress sync_progress = 14;
+    ModelState model_state = 15;
+    SwitchEvent switch_event = 16;
+    GenEvent gen_event = 17;
+    RequestError error = 18;
+    RepoListRequest repo_list_request = 19;
+  }
+}
+
+message RouterMessage {
+  string request_id = 1;
+  oneof body {
+    HelloAck hello_ack = 10;
+    Ping ping = 11;
+    SyncRequest sync = 12;
+    LoadRequest load = 13;
+    UnloadRequest unload = 14;
+    SwitchRequest switch = 15;
+    GenerateRequest generate = 16;
+    StopRequest stop = 17;
+    GetStatusRequest get_status = 18;
+    DeleteModelRequest delete_model = 19;
+    RepoModels repo_models = 20;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Common
+// ---------------------------------------------------------------------------
+
+message Empty {}
+
+enum Backend {
+  BACKEND_UNSPECIFIED = 0;
+  BACKEND_CPU = 1;
+  BACKEND_VULKAN = 2;
+  BACKEND_METAL = 3;
+  BACKEND_QNN = 4;
+  BACKEND_COREML = 5;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_UNAUTHORIZED = 1;
+  ERROR_CODE_MODEL_NOT_PRESENT = 2;
+  ERROR_CODE_MODEL_SWITCHING = 3;
+  ERROR_CODE_OUT_OF_MEMORY = 4;
+  ERROR_CODE_QUEUE_FULL = 5;
+  ERROR_CODE_CANCELLED = 6;
+  ERROR_CODE_THERMAL_LIMIT = 7;
+  ERROR_CODE_BATTERY_LOW = 8;
+  ERROR_CODE_INTERNAL = 9;
+  ERROR_CODE_CONTEXT_OVERFLOW = 10;
+  ERROR_CODE_PROTOCOL = 11;
+  ERROR_CODE_SYNC_FAILED = 12;
+}
+
+message RequestError {
+  // request_id comes from the envelope.
+  ErrorCode code = 1;
+  string message = 2;
+  bool retryable = 3;
+}
+
+message Capabilities {
+  repeated string installed_models = 1;
+  uint64 ram_free_bytes = 2;
+  uint64 disk_free_bytes = 3;
+  Backend backend = 4;
+  uint32 max_context = 5;
+  string llama_cpp_build = 6;
+  // Device identity, collected automatically by the app on registration.
+  string platform = 7;      // android | ios | windows | linux | macos
+  string os_version = 8;    // e.g. "Android 14 (SDK 34)"
+  string device_model = 9;  // e.g. "Pixel 8"
+  string manufacturer = 10; // e.g. "Google"
+  string app_version = 11;  // e.g. "0.1.0 (1)"
+  string cpu_abi = 12;      // e.g. "arm64-v8a"
+  // The model the phone would run by default (last loaded, persisted in the
+  // model store). It may not be loaded right now.
+  string default_model = 13;
+}
+
+// ---------------------------------------------------------------------------
+// Handshake / liveness
+// ---------------------------------------------------------------------------
+
+message Hello {
+  string device_id = 1;
+  string client_name = 2;
+  uint32 protocol_version = 3;
+  bytes client_nonce = 4;
+  // Exactly one of the two is set:
+  string pairing_secret = 5; // first contact, from the QR code
+  string device_token = 6;   // every later contact
+  Capabilities caps = 7;
+}
+
+message HelloAck {
+  string router_id = 1;
+  string router_name = 2;
+  uint32 protocol_version = 3;
+  bytes server_nonce = 4;
+  uint32 heartbeat_secs = 5;
+  // Present only on first contact: store this token for reconnects.
+  string issued_device_token = 6;
+}
+
+message Heartbeat {
+  string device_id = 1;
+  uint64 sent_unix_ms = 2;
+}
+
+message Ping {
+  uint64 sent_unix_ms = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+enum RuntimeState {
+  RUNTIME_STATE_UNSPECIFIED = 0;
+  RUNTIME_STATE_UNLOADED = 1;
+  RUNTIME_STATE_LOADING = 2;
+  RUNTIME_STATE_READY = 3;
+  RUNTIME_STATE_UNLOADING = 4;
+  RUNTIME_STATE_FAILED = 5;
+}
+
+message DeviceStatus {
+  string device_id = 1;
+  string active_model = 2;
+  repeated string installed_models = 3;
+  uint64 disk_free_bytes = 4;
+  uint64 ram_free_bytes = 5;
+  float temp_c = 6;
+  uint32 battery_percent = 7;
+  uint32 queue_depth = 8;
+  float tokens_per_sec = 9;
+  Backend backend = 10;
+  RuntimeState runtime_state = 11;
+  uint32 n_ctx = 12;
+}
+
+message GetStatusRequest {}
+
+// ---------------------------------------------------------------------------
+// Model sync (router repository -> phone)
+// ---------------------------------------------------------------------------
+
+message ModelInfo {
+  string id = 1;
+  string display_name = 2;
+  string file = 3;
+  uint64 size_bytes = 4;
+  string sha256 = 5;
+  string quant = 6;
+  uint32 n_ctx_max = 7;
+  uint64 min_ram_mb = 8;
+  uint64 min_free_disk_mb = 9;
+}
+
+message SyncRequest {
+  ModelInfo model = 1;
+  bool wifi_only = 2;
+  bool charging_only = 3;
+  // Router file server URL for the model file.
+  string download_url = 4;
+  // Bearer token for the download (the device token).
+  string download_token = 5;
+}
+
+// Phone-initiated: ask the router to push a model.
+message ModelWanted {
+  string model_id = 1;
+}
+
+// Phone-initiated: ask for the router's model repository listing.
+message RepoListRequest {}
+
+// One entry of the router's model repository, as shown in the phone app.
+message RepoModel {
+  string id = 1;
+  string display_name = 2;
+  string quant = 3;
+  uint64 size_bytes = 4;
+  uint32 n_ctx_max = 5;
+  uint32 n_ctx_default = 6;
+  // The complete GGUF file is present in the PC repository.
+  bool downloaded = 7;
+  // The model is already installed on this phone.
+  bool installed = 8;
+  // PC downloader state: queued | downloading | verifying | done | failed |
+  // cancelled. Empty when the model was never queued.
+  string download_state = 9;
+  string download_error = 10;
+}
+
+// Router reply to RepoListRequest (and a refresh after ModelWanted).
+message RepoModels {
+  repeated RepoModel models = 1;
+  // Set when the request failed (unknown model, download error, ...).
+  string error = 2;
+}
+
+enum SyncPhase {
+  SYNC_PHASE_UNSPECIFIED = 0;
+  SYNC_PHASE_DOWNLOADING = 1;
+  SYNC_PHASE_VERIFYING = 2;
+  SYNC_PHASE_DONE = 3;
+  SYNC_PHASE_FAILED = 4;
+}
+
+message SyncProgress {
+  string model_id = 1;
+  uint64 received_bytes = 2;
+  uint64 total_bytes = 3;
+  SyncPhase phase = 4;
+  string error = 5;
+  repeated string evicted_models = 6;
+}
+
+message DeleteModelRequest {
+  string model_id = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Model lifecycle / switching
+// ---------------------------------------------------------------------------
+
+enum KvType {
+  KV_TYPE_UNSPECIFIED = 0;
+  KV_TYPE_F16 = 1;
+  KV_TYPE_Q8_0 = 2;
+  KV_TYPE_Q4_0 = 3;
+}
+
+message LoadOptions {
+  uint32 n_ctx = 1;
+  uint32 n_threads = 2; // 0 = auto
+  uint32 n_gpu_layers = 3;
+  KvType kv_type = 4;
+  bool use_mmap = 5;
+  bool use_mlock = 6;
+}
+
+message LoadRequest {
+  string model_id = 1;
+  LoadOptions options = 2;
+}
+
+message UnloadRequest {}
+
+message ModelState {
+  string model_id = 1;
+  RuntimeState state = 2;
+  string error = 3;
+}
+
+enum BusyPolicy {
+  BUSY_POLICY_UNSPECIFIED = 0;
+  BUSY_POLICY_DRAIN = 1;
+  BUSY_POLICY_CANCEL = 2;
+  BUSY_POLICY_QUEUE = 3;
+}
+
+enum SwitchPhase {
+  SWITCH_PHASE_UNSPECIFIED = 0;
+  SWITCH_PHASE_DRAINING = 1;
+  SWITCH_PHASE_UNLOADING = 2;
+  SWITCH_PHASE_LOADING = 3;
+  SWITCH_PHASE_WARMUP = 4;
+  SWITCH_PHASE_READY = 5;
+  SWITCH_PHASE_FAILED = 6;
+}
+
+message SwitchRequest {
+  string model_id = 1;
+  BusyPolicy on_busy = 2;
+  bool auto_sync = 3;
+}
+
+message SwitchEvent {
+  string model_id = 1;
+  SwitchPhase phase = 2;
+  string error = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Inference
+// ---------------------------------------------------------------------------
+
+message SamplingParams {
+  float temperature = 1;
+  float top_p = 2;
+  uint32 top_k = 3;
+  float repeat_penalty = 4;
+  uint64 seed = 5; // 0 = random
+  uint32 max_tokens = 6;
+}
+
+message ChatMessage {
+  string role = 1;
+  string content = 2;
+}
+
+message GenerateRequest {
+  string session_id = 1;
+  string model_id = 2;
+  repeated ChatMessage messages = 3;
+  SamplingParams sampling = 4;
+  string grammar_gbnf = 5;
+  string chat_template_override = 6;
+}
+
+message GenStarted {
+  string model_id = 1;
+  uint32 prompt_tokens = 2;
+  bool kv_reused = 3;
+}
+
+message Token {
+  uint32 token_id = 1;
+  // Incremental UTF-8 text.
+  string text = 2;
+}
+
+enum FinishReason {
+  FINISH_REASON_UNSPECIFIED = 0;
+  FINISH_REASON_STOP = 1;
+  FINISH_REASON_LENGTH = 2;
+  FINISH_REASON_CANCELLED = 3;
+  FINISH_REASON_ERROR = 4;
+}
+
+message GenFinished {
+  uint32 prompt_tokens = 1;
+  uint32 completion_tokens = 2;
+  double ttft_ms = 3;
+  double decode_ms = 4;
+  FinishReason finish_reason = 5;
+}
+
+message GenEvent {
+  oneof event {
+    GenStarted started = 1;
+    Token token = 2;
+    GenFinished finished = 3;
+    RequestError error = 4;
+  }
+}
+
+message StopRequest {
+  string target_request_id = 1;
+}

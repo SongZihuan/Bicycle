@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>Bicycle logo preview</title>
+<style>
+  :root { --bg:#0f1115; --raised:#161a21; --text:#e6e9ef; --muted:#8b94a7; --accent:#5b8cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif; }
+  .wrap { display:flex; flex-wrap:wrap; gap:40px; padding:40px; align-items:flex-start; }
+  .card { background:var(--raised); border:1px solid #252c38; border-radius:16px; padding:28px; display:flex; flex-direction:column; gap:18px; align-items:center; }
+  .label { color:var(--muted); font-size:12px; letter-spacing:.08em; text-transform:uppercase; }
+  .big { width:320px; height:320px; }
+  .icon { width:180px; height:180px; border-radius:40px; background:radial-gradient(120% 120% at 30% 20%, #182036 0%, #0f1115 70%); display:grid; place-items:center; box-shadow:0 12px 40px rgba(0,0,0,.45), inset 0 0 0 1px rgba(255,255,255,.04); }
+  .icon svg { width:78%; height:78%; }
+  .sizes { display:flex; gap:20px; align-items:flex-end; }
+  .sizes svg { display:block; }
+  .light { background:#f4f6fb; border-color:#dfe4ee; color:#1a2233; }
+  .light .label { color:#5a6478; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="wheel" x1="88" y1="248" x2="424" y2="392" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#5B8CFF"/>
+      <stop offset="1" stop-color="#3ECF8E"/>
+    </linearGradient>
+    <g id="mark" transform="translate(0 -26)">
+      <circle cx="160" cy="320" r="72" stroke="url(#wheel)" stroke-width="20" fill="none"/>
+      <circle cx="352" cy="320" r="72" stroke="url(#wheel)" stroke-width="20" fill="none"/>
+      <g stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" fill="none">
+        <path d="M160 320 L222 192 L252 320 L318 198 L352 320"/>
+        <path d="M222 192 L318 198"/>
+        <path d="M160 320 L252 320"/>
+        <path d="M206 184 L240 184"/>
+        <path d="M318 198 L326 180"/>
+        <path d="M310 174 L342 182"/>
+      </g>
+      <circle cx="160" cy="320" r="13" fill="currentColor"/>
+      <circle cx="352" cy="320" r="13" fill="currentColor"/>
+      <circle cx="252" cy="320" r="15" fill="#3ECF8E"/>
+    </g>
+  </defs>
+</svg>
+
+<div class="wrap">
+  <div class="card" style="color:#E6E9EF">
+    <div class="label">Primary mark</div>
+    <svg class="big" viewBox="0 0 512 512"><use href="#mark"/></svg>
+  </div>
+
+  <div class="card" style="color:#E6E9EF">
+    <div class="label">App icon</div>
+    <div class="icon"><svg viewBox="0 0 512 512"><use href="#mark"/></svg></div>
+    <div class="sizes">
+      <svg width="64" height="64" viewBox="0 0 512 512"><use href="#mark"/></svg>
+      <svg width="32" height="32" viewBox="0 0 512 512"><use href="#mark"/></svg>
+      <svg width="16" height="16" viewBox="0 0 512 512"><use href="#mark"/></svg>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="label">Icon source file</div>
+    <img src="bicycle-icon.svg" width="200" height="200" alt="Bicycle app icon">
+  </div>
+
+  <div class="card light">
+    <div class="label">On light</div>
+    <svg width="220" height="220" viewBox="0 0 512 512"><use href="#mark"/></svg>
+  </div>
+</div>
+</body>
+</html>

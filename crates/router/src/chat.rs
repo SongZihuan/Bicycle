@@ -1,0 +1,601 @@
+//! Model invocation: place a chat request on a worker, start its generation
+//! and record the turn.
+//!
+//! This is the only place that combines routing, model loading, dispatch and
+//! history persistence; the HTTP surfaces (`/v1` and `/ui`) stay thin.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    http::AppState,
+    scheduler::{RouteError, RouteRequest},
+    session::{MessageMeta, MessageStatus, SessionStore},
+    worker_link::{Generation, LinkError, RequestKind},
+};
+use bicycle_protocol::{
+    openai::Usage,
+    v1::{
+        BusyPolicy, ChatMessage, ErrorCode, GenerateRequest, RequestError, SwitchPhase,
+        SwitchRequest, gen_event, router_message, worker_message,
+    },
+};
+
+/// How many stored messages are replayed as context per request.
+pub const MAX_HISTORY_MESSAGES: usize = 20;
+/// How long a model switch may take before the request gives up.
+pub const MODEL_SWITCH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Extra placements after the first one fails before the first token.
+pub const MAX_PLACEMENT_RETRIES: usize = 1;
+/// How many times a prompt may be trimmed when it overflows the context.
+pub const MAX_CONTEXT_TRIMS: usize = 2;
+
+/// A generation that has produced at least one frame, and its worker.
+pub struct Dispatched {
+    pub generation: Generation,
+    pub device_id: String,
+}
+
+/// Why placing a request failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ChatError {
+    #[error("{0}")]
+    Route(#[from] RouteError),
+    #[error("{0}")]
+    Link(#[from] LinkError),
+    #[error("{message}")]
+    Worker { code: i32, message: String },
+    #[error("{0}")]
+    Load(String),
+    #[error("loading the model timed out")]
+    LoadTimeout,
+    #[error("the worker did not answer in time")]
+    Timeout,
+    #[error("the worker connection closed")]
+    Disconnected,
+}
+
+/// Route a generation and return it once the worker has really started.
+///
+/// Before the first token the request may be re-placed once on another worker,
+/// or re-sent after trimming history that no longer fits the context. After
+/// the first token there is no retry: the partial answer is returned instead.
+pub async fn dispatch_chat(
+    state: &AppState,
+    session_id: &str,
+    request: &GenerateRequest,
+) -> Result<Dispatched, ChatError> {
+    // Local copy: context-overflow recovery may trim the prompt.
+    let mut request = request.clone();
+    let model_id = request.model_id.clone();
+    let mut excluded: Vec<String> = Vec::new();
+    let mut attempts = 0usize;
+    let mut trims = 0usize;
+
+    loop {
+        let (decision, lease) = {
+            let mut scheduler = state.scheduler.lock().await;
+            let decision = scheduler.route_excluding(
+                &RouteRequest {
+                    session_id: session_id.to_owned(),
+                    model_id: model_id.clone(),
+                },
+                &excluded,
+            )?;
+            // Reserve under the same lock so concurrent requests see it.
+            let lease = scheduler.reserve(&decision.device_id);
+            (decision, lease)
+        };
+        let device_id = decision.device_id.clone();
+
+        if decision.needs_load
+            && let Err(err) = ensure_model_ready(state, &device_id, &model_id).await
+        {
+            excluded.push(device_id);
+            state.scheduler.lock().await.release_session(session_id);
+            if no_retry_left(&mut attempts) {
+                return Err(err);
+            }
+            continue;
+        }
+
+        let mut generation = match state
+            .workers
+            .dispatch(
+                &device_id,
+                RequestKind::Generate,
+                router_message::Body::Generate(request.clone()),
+            )
+            .await
+        {
+            Ok(generation) => generation,
+            Err(err) => {
+                excluded.push(device_id);
+                state.scheduler.lock().await.release_session(session_id);
+                if no_retry_left(&mut attempts) {
+                    return Err(ChatError::Link(err));
+                }
+                continue;
+            }
+        };
+        // The lease lives with the generation and is released when it ends.
+        if let Some(lease) = lease {
+            generation.hold(lease);
+        }
+
+        match wait_for_first_frame(&mut generation, state.config.api.ttft_timeout_secs).await {
+            Ok(()) => {
+                return Ok(Dispatched {
+                    generation,
+                    device_id,
+                });
+            }
+            Err(err) => {
+                if let ChatError::Worker { code, .. } = &err
+                    && *code == ErrorCode::ContextOverflow as i32
+                    && trims < MAX_CONTEXT_TRIMS
+                    && trim_oldest(&mut request.messages)
+                {
+                    trims += 1;
+                    tracing::warn!(
+                        trims,
+                        "prompt overflows the context; trimmed old messages and retrying"
+                    );
+                    // The worker did no prefill, so it stays eligible.
+                    continue;
+                }
+                excluded.push(device_id);
+                state.scheduler.lock().await.release_session(session_id);
+                // Dropping the generation sends Stop to the worker.
+                if no_retry_left(&mut attempts) {
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+/// Count one placement attempt; true when no retry is left.
+fn no_retry_left(attempts: &mut usize) -> bool {
+    *attempts += 1;
+    *attempts > MAX_PLACEMENT_RETRIES
+}
+
+/// Drop the oldest non-system messages, keeping the newest one.
+///
+/// Returns `false` when only one non-system message is left (nothing to do).
+fn trim_oldest(messages: &mut Vec<ChatMessage>) -> bool {
+    let first = messages
+        .iter()
+        .position(|message| message.role != "system")
+        .unwrap_or(messages.len());
+    let rest = messages.len() - first;
+    if rest <= 1 {
+        return false;
+    }
+    let drop = (rest / 2).max(1);
+    messages.drain(first..first + drop);
+    // A leading assistant reply without its user message confuses templates.
+    if messages
+        .get(first)
+        .is_some_and(|message| message.role == "assistant")
+    {
+        messages.remove(first);
+    }
+    true
+}
+
+/// Read frames until the generation is provably past its start.
+///
+/// `Started` alone does not prove it: a retryable failure right after it still
+/// belongs to placement. Buffered frames are put back on success.
+async fn wait_for_first_frame(
+    generation: &mut Generation,
+    ttft_secs: u64,
+) -> Result<(), ChatError> {
+    enum Seen {
+        Retry(RequestError),
+        Overflow(RequestError),
+        Ready,
+        Continue,
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(ttft_secs.max(1));
+    let mut buffered = Vec::new();
+    let outcome = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break Err(ChatError::Timeout);
+        }
+        let frame = match tokio::time::timeout(left, generation.next()).await {
+            Err(_) => break Err(ChatError::Timeout),
+            Ok(None) => break Err(ChatError::Disconnected),
+            Ok(Some(frame)) => frame,
+        };
+        let seen = match &frame.body {
+            Some(worker_message::Body::GenEvent(event)) => match &event.event {
+                Some(gen_event::Event::Token(_)) | Some(gen_event::Event::Finished(_)) => {
+                    Seen::Ready
+                }
+                // The caller trims history and retries on the same worker.
+                Some(gen_event::Event::Error(err))
+                    if err.code == ErrorCode::ContextOverflow as i32 =>
+                {
+                    Seen::Overflow(err.clone())
+                }
+                Some(gen_event::Event::Error(err)) if err.retryable => Seen::Retry(err.clone()),
+                // Fatal errors belong to the caller: the stream surfaces them.
+                Some(gen_event::Event::Error(_)) => Seen::Ready,
+                _ => Seen::Continue,
+            },
+            Some(worker_message::Body::Error(err)) if err.retryable => Seen::Retry(err.clone()),
+            Some(worker_message::Body::Error(_)) => Seen::Ready,
+            _ => Seen::Continue,
+        };
+        match seen {
+            Seen::Retry(err) | Seen::Overflow(err) => {
+                break Err(ChatError::Worker {
+                    code: err.code,
+                    message: err.message,
+                });
+            }
+            Seen::Ready => {
+                buffered.push(frame);
+                break Ok(());
+            }
+            Seen::Continue => buffered.push(frame),
+        }
+    };
+
+    for frame in buffered.into_iter().rev() {
+        generation.put_back(frame);
+    }
+    outcome
+}
+
+/// Load `model_id` on `device_id` when it is only present on disk.
+///
+/// The worker is marked as switching for the whole operation so concurrent
+/// requests do not route to it while its previous model is being replaced.
+pub async fn ensure_model_ready(
+    state: &AppState,
+    device_id: &str,
+    model_id: &str,
+) -> Result<(), ChatError> {
+    state.scheduler.lock().await.set_switching(device_id, true);
+    let result = load_model_on_worker(state, device_id, model_id).await;
+    state.scheduler.lock().await.set_switching(device_id, false);
+    result
+}
+
+async fn load_model_on_worker(
+    state: &AppState,
+    device_id: &str,
+    model_id: &str,
+) -> Result<(), ChatError> {
+    let mut generation = state
+        .workers
+        .dispatch(
+            device_id,
+            RequestKind::Switch,
+            router_message::Body::Switch(SwitchRequest {
+                model_id: model_id.to_owned(),
+                // Wait for in-flight work instead of killing other sessions.
+                on_busy: BusyPolicy::Queue as i32,
+                auto_sync: false,
+            }),
+        )
+        .await?;
+
+    loop {
+        let frame = match tokio::time::timeout(MODEL_SWITCH_TIMEOUT, generation.next()).await {
+            Err(_) => return Err(ChatError::LoadTimeout),
+            Ok(None) => return Err(ChatError::Disconnected),
+            Ok(Some(frame)) => frame,
+        };
+        match frame.body {
+            Some(worker_message::Body::SwitchEvent(event)) => {
+                match SwitchPhase::try_from(event.phase) {
+                    Ok(SwitchPhase::Ready) => {
+                        mark_worker_model(state, device_id, Some(&event.model_id)).await;
+                        return Ok(());
+                    }
+                    Ok(SwitchPhase::Failed) => {
+                        let message = if event.error.is_empty() {
+                            format!("failed to load `{model_id}`")
+                        } else {
+                            event.error
+                        };
+                        return Err(ChatError::Load(message));
+                    }
+                    _ => {}
+                }
+            }
+            Some(worker_message::Body::Error(err)) => {
+                return Err(ChatError::Worker {
+                    code: err.code,
+                    message: err.message,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keep the connection status and the scheduler in sync after a load, switch
+/// or unload.
+pub async fn mark_worker_model(state: &AppState, device_id: &str, model: Option<&str>) {
+    state.workers.set_active_model(device_id, model).await;
+    state
+        .scheduler
+        .lock()
+        .await
+        .set_active_model(device_id, model.map(str::to_owned));
+}
+
+/// Persists the user message and the assistant reply of one turn.
+///
+/// Both are written at most once; the assistant text may be partial when the
+/// generation was cancelled or failed.
+pub struct TurnRecorder {
+    sessions: Arc<SessionStore>,
+    session_id: String,
+    model: String,
+    device_id: String,
+    user_text: Option<String>,
+    user_saved: bool,
+    assistant_saved: bool,
+    user_id: Option<i64>,
+    assistant_id: Option<i64>,
+}
+
+impl TurnRecorder {
+    pub fn new(
+        sessions: Arc<SessionStore>,
+        session_id: String,
+        model: String,
+        device_id: String,
+        user_text: Option<String>,
+    ) -> Self {
+        Self {
+            sessions,
+            session_id,
+            model,
+            device_id,
+            user_text,
+            user_saved: false,
+            assistant_saved: false,
+            user_id: None,
+            assistant_id: None,
+        }
+    }
+
+    pub fn set_device(&mut self, device_id: &str) {
+        self.device_id = device_id.to_owned();
+    }
+
+    /// Save the user message once; returns its row id.
+    pub fn begin(&mut self) -> Option<i64> {
+        if self.user_saved {
+            return self.user_id;
+        }
+        self.user_saved = true;
+        let user_text = self.user_text.clone()?;
+        let meta = MessageMeta {
+            model_id: Some(self.model.clone()),
+            device_id: Some(self.device_id.clone()),
+            ..MessageMeta::default()
+        };
+        let result = self
+            .sessions
+            .ensure(&self.session_id, &self.model, &user_text)
+            .and_then(|()| {
+                self.sessions.append_with(
+                    &self.session_id,
+                    "user",
+                    &user_text,
+                    MessageStatus::Complete,
+                    &meta,
+                )
+            });
+        match result {
+            Ok(id) => self.user_id = id,
+            Err(err) => tracing::warn!(%err, "failed to persist the user message"),
+        }
+        self.user_id
+    }
+
+    /// Save the assistant reply once; returns its row id.
+    pub fn finish(
+        &mut self,
+        text: &str,
+        status: MessageStatus,
+        finish_reason: &str,
+        usage: Option<Usage>,
+        error: Option<&str>,
+    ) -> Option<i64> {
+        self.begin();
+        if self.assistant_saved {
+            return self.assistant_id;
+        }
+        if text.is_empty() && error.is_none() {
+            return None;
+        }
+        self.assistant_saved = true;
+        let meta = MessageMeta {
+            model_id: Some(self.model.clone()),
+            device_id: Some(self.device_id.clone()),
+            prompt_tokens: usage.map(|u| u.prompt_tokens),
+            completion_tokens: usage.map(|u| u.completion_tokens),
+            finish_reason: Some(finish_reason.to_owned()),
+            error: error.map(str::to_owned),
+        };
+        match self
+            .sessions
+            .append_with(&self.session_id, "assistant", text, status, &meta)
+        {
+            Ok(id) => self.assistant_id = id,
+            Err(err) => tracing::warn!(%err, "failed to persist the assistant reply"),
+        }
+        self.assistant_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bicycle_protocol::v1::{
+        ChatMessage, ErrorCode, GenEvent, GenStarted, RequestError, Token, WorkerMessage,
+        gen_event, worker_message,
+    };
+
+    use super::*;
+    use crate::worker_link::Generation;
+
+    fn started() -> WorkerMessage {
+        WorkerMessage::event(
+            "r",
+            1,
+            worker_message::Body::GenEvent(GenEvent {
+                event: Some(gen_event::Event::Started(GenStarted {
+                    model_id: "m".into(),
+                    prompt_tokens: 2,
+                    kv_reused: false,
+                })),
+            }),
+        )
+    }
+
+    fn token() -> WorkerMessage {
+        WorkerMessage::event(
+            "r",
+            2,
+            worker_message::Body::GenEvent(GenEvent {
+                event: Some(gen_event::Event::Token(Token {
+                    token_id: 1,
+                    text: "hi".into(),
+                })),
+            }),
+        )
+    }
+
+    fn error(retryable: bool) -> WorkerMessage {
+        WorkerMessage::event(
+            "r",
+            2,
+            worker_message::Body::GenEvent(GenEvent {
+                event: Some(gen_event::Event::Error(RequestError {
+                    code: ErrorCode::Internal as i32,
+                    message: "boom".into(),
+                    retryable,
+                })),
+            }),
+        )
+    }
+
+    fn overflow() -> WorkerMessage {
+        WorkerMessage::event(
+            "r",
+            2,
+            worker_message::Body::GenEvent(GenEvent {
+                event: Some(gen_event::Event::Error(RequestError {
+                    code: ErrorCode::ContextOverflow as i32,
+                    message: "context overflow".into(),
+                    retryable: false,
+                })),
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn context_overflow_is_reported_for_trimming() {
+        let mut generation = Generation::test(vec![started(), overflow()]);
+        match wait_for_first_frame(&mut generation, 1).await {
+            Err(ChatError::Worker { code, .. }) => {
+                assert_eq!(code, ErrorCode::ContextOverflow as i32);
+            }
+            other => panic!("expected a context overflow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trimming_keeps_system_and_the_latest_message() {
+        let mut messages: Vec<ChatMessage> = [
+            ("system", "sys"),
+            ("user", "u1"),
+            ("assistant", "a1"),
+            ("user", "u2"),
+            ("assistant", "a2"),
+            ("user", "u3"),
+        ]
+        .into_iter()
+        .map(|(role, content)| ChatMessage {
+            role: role.into(),
+            content: content.into(),
+        })
+        .collect();
+
+        assert!(trim_oldest(&mut messages));
+        assert_eq!(messages[0].content, "sys");
+        assert_eq!(messages.last().unwrap().content, "u3");
+
+        while trim_oldest(&mut messages) {}
+        assert_eq!(messages.len(), 2, "system + newest");
+        assert_eq!(messages[1].content, "u3");
+    }
+
+    #[tokio::test]
+    async fn retryable_error_before_first_token_is_reported() {
+        let mut generation = Generation::test(vec![started(), error(true)]);
+        let err = wait_for_first_frame(&mut generation, 1).await.unwrap_err();
+        assert!(matches!(err, ChatError::Worker { .. }));
+    }
+
+    #[tokio::test]
+    async fn fatal_error_is_passed_to_the_caller() {
+        let mut generation = Generation::test(vec![error(false)]);
+        wait_for_first_frame(&mut generation, 1).await.unwrap();
+        assert!(matches!(
+            generation.next().await.unwrap().body,
+            Some(worker_message::Body::GenEvent(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn peeked_frames_are_put_back() {
+        let mut generation = Generation::test(vec![started(), token()]);
+        wait_for_first_frame(&mut generation, 1).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                generation.next().await.unwrap().body,
+                Some(worker_message::Body::GenEvent(_))
+            ));
+        }
+        assert!(generation.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn recorder_persists_a_partial_reply_once() {
+        let sessions = Arc::new(SessionStore::open_in_memory().unwrap());
+        let mut recorder = TurnRecorder::new(
+            sessions.clone(),
+            "s1".into(),
+            "m".into(),
+            "phone-1".into(),
+            Some("hi".into()),
+        );
+        assert!(recorder.begin().is_some());
+        let id = recorder.finish("Hel", MessageStatus::Partial, "cancelled", None, None);
+        assert!(id.is_some());
+
+        let messages = sessions.messages("s1").unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].status, MessageStatus::Partial);
+        assert_eq!(messages[1].device_id.as_deref(), Some("phone-1"));
+
+        // A later terminal event for the same turn is ignored.
+        recorder.finish("Hello", MessageStatus::Complete, "stop", None, None);
+        assert_eq!(sessions.messages("s1").unwrap().len(), 2);
+    }
+}

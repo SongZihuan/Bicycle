@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bicycle.local/schemas/model-manifest.schema.json",
+  "title": "Bicycle Model Manifest",
+  "description": "Metadata for one GGUF model in the PC repository. Mirrors crates/protocol/src/manifest.rs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "display_name",
+    "file",
+    "size_bytes",
+    "sha256",
+    "n_ctx_max",
+    "sources"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$",
+      "description": "Stable identifier, e.g. qwen2.5-7b-instruct-q4_k_m"
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "family": {
+      "type": "string"
+    },
+    "params_b": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "quant": {
+      "type": "string",
+      "examples": ["Q4_K_M", "Q5_K_M", "Q8_0"]
+    },
+    "file": {
+      "type": "string",
+      "pattern": "\\.gguf$",
+      "description": "File name inside the model directory"
+    },
+    "size_bytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "n_ctx_max": {
+      "type": "integer",
+      "minimum": 512
+    },
+    "n_ctx_default": {
+      "type": "integer",
+      "minimum": 512
+    },
+    "chat_template": {
+      "type": ["string", "null"],
+      "description": "Overrides the template embedded in GGUF metadata"
+    },
+    "mmproj": {
+      "type": ["string", "null"],
+      "description": "Multimodal projector file (reserved, V3)"
+    },
+    "min_ram_mb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "min_free_disk_mb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "llama_cpp_min_build": {
+      "type": "string"
+    },
+    "license": {
+      "type": "string"
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "url"],
+        "properties": {
+          "kind": {
+            "enum": ["lan", "hf", "local"]
+          },
+          "url": {
+            "type": "string",
+            "minLength": 1
+          },
+          "priority": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "description": "Lower is tried first"
+          }
+        }
+      }
+    }
+  }
+}

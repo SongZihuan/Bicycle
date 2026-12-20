@@ -1,0 +1,17 @@
+[package]
+name = "bicycle-llama-server-sys"
+description = "Raw FFI bindings to the llama.cpp server core (third_party/llama.cpp/tools/server)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[build-dependencies]
+bindgen = "0.73"
+cc = "1"
+cmake = "0.1"

@@ -1,0 +1,303 @@
+//! Model store on the phone: metadata, quota and LRU eviction.
+//!
+//! Actual files live under `<root>/models/<id>/`; this module only tracks
+//! their state so it stays platform-independent and testable.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use bicycle_protocol::state::DiskState;
+use serde::{Deserialize, Serialize};
+
+pub const STATE_FILE: &str = "state.json";
+
+/// Persistent record of one model on the phone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRecord {
+    pub id: String,
+    pub size_bytes: u64,
+    pub state: DiskState,
+    /// Unix seconds, bumped on sync completion and on load.
+    pub last_used: u64,
+    #[serde(default)]
+    pub sha256_verified: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StoreState {
+    models: BTreeMap<String, ModelRecord>,
+    #[serde(default)]
+    active_model: Option<String>,
+}
+
+/// Model store with a disk quota and LRU eviction.
+///
+/// Invariants:
+/// - the active model is never evicted;
+/// - only `Present` models count against the quota;
+/// - state is persisted to `<root>/state.json`.
+#[derive(Debug)]
+pub struct ModelStore {
+    root: PathBuf,
+    quota_bytes: u64,
+    state: StoreState,
+}
+
+impl ModelStore {
+    /// Open the store under `root`, loading `state.json` if present.
+    pub fn open(root: PathBuf, quota_bytes: u64) -> Result<Self, StoreError> {
+        let state = match std::fs::read_to_string(root.join(STATE_FILE)) {
+            Ok(text) => serde_json::from_str(&text)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => StoreState::default(),
+            Err(err) => return Err(StoreError::Io(err)),
+        };
+        Ok(Self { root, quota_bytes, state })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn quota_bytes(&self) -> u64 {
+        self.quota_bytes
+    }
+
+    pub fn active_model(&self) -> Option<&str> {
+        self.state.active_model.as_deref()
+    }
+
+    pub fn get(&self, id: &str) -> Option<&ModelRecord> {
+        self.state.models.get(id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ModelRecord> {
+        self.state.models.values()
+    }
+
+    /// Bytes used by complete models.
+    pub fn used_bytes(&self) -> u64 {
+        self.state
+            .models
+            .values()
+            .filter(|m| m.state == DiskState::Present)
+            .map(|m| m.size_bytes)
+            .sum()
+    }
+
+    /// Reserve space for a sync: evicts LRU models until `size_bytes` fits.
+    ///
+    /// Returns the ids that were evicted (the caller deletes their files).
+    pub fn begin_sync(&mut self, id: &str, size_bytes: u64, now: u64) -> Result<Vec<String>, StoreError> {
+        if self.state.models.get(id).is_some_and(|m| m.state == DiskState::Present) {
+            return Ok(Vec::new());
+        }
+        let evicted = self.evict_until_fits(size_bytes)?;
+        self.state.models.insert(
+            id.to_owned(),
+            ModelRecord {
+                id: id.to_owned(),
+                size_bytes,
+                state: DiskState::Syncing,
+                last_used: now,
+                sha256_verified: false,
+            },
+        );
+        Ok(evicted)
+    }
+
+    /// Mark a sync as complete and verified.
+    pub fn finish_sync(&mut self, id: &str, now: u64) -> Result<(), StoreError> {
+        let record = self.state.models.get_mut(id).ok_or_else(|| StoreError::UnknownModel(id.to_owned()))?;
+        record.state = DiskState::Present;
+        record.sha256_verified = true;
+        record.last_used = now;
+        Ok(())
+    }
+
+    /// Mark a sync as failed (keeps the record so the UI can show it).
+    pub fn fail_sync(&mut self, id: &str) {
+        if let Some(record) = self.state.models.get_mut(id) {
+            record.state = DiskState::Failed;
+        }
+    }
+
+    /// Set (or clear) the active model. It must be present on disk.
+    pub fn set_active(&mut self, id: Option<&str>) -> Result<(), StoreError> {
+        if let Some(id) = id {
+            let record = self.state.models.get(id).ok_or_else(|| StoreError::UnknownModel(id.to_owned()))?;
+            if !record.state.is_installed() {
+                return Err(StoreError::NotInstalled(id.to_owned()));
+            }
+        }
+        self.state.active_model = id.map(str::to_owned);
+        Ok(())
+    }
+
+    /// Bump `last_used` (on load or generation).
+    pub fn touch(&mut self, id: &str, now: u64) {
+        if let Some(record) = self.state.models.get_mut(id) {
+            record.last_used = now;
+        }
+    }
+
+    /// Remove a model record; clears the active pointer when it matches.
+    pub fn remove(&mut self, id: &str) -> Option<ModelRecord> {
+        if self.state.active_model.as_deref() == Some(id) {
+            self.state.active_model = None;
+        }
+        self.state.models.remove(id)
+    }
+
+    /// Persist `state.json` (write-then-rename).
+    pub fn save(&self) -> Result<(), StoreError> {
+        let json = serde_json::to_string_pretty(&self.state)?;
+        std::fs::create_dir_all(&self.root)?;
+        let tmp = self.root.join("state.json.tmp");
+        std::fs::write(&tmp, json)?;
+        // Windows rename does not replace an existing file.
+        let path = self.root.join(STATE_FILE);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    fn evict_until_fits(&mut self, required_bytes: u64) -> Result<Vec<String>, StoreError> {
+        let mut evicted = Vec::new();
+        while self.used_bytes().saturating_add(required_bytes) > self.quota_bytes {
+            let candidate = self
+                .state
+                .models
+                .iter()
+                .filter(|(id, m)| {
+                    m.state == DiskState::Present && Some(id.as_str()) != self.state.active_model.as_deref()
+                })
+                .min_by_key(|(_, m)| m.last_used)
+                .map(|(id, _)| id.clone());
+            match candidate {
+                Some(id) => {
+                    self.state.models.remove(&id);
+                    evicted.push(id);
+                }
+                None => {
+                    return Err(StoreError::QuotaExceeded {
+                        used: self.used_bytes(),
+                        required: required_bytes,
+                        quota: self.quota_bytes,
+                    });
+                }
+            }
+        }
+        Ok(evicted)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid state json: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("unknown model: {0}")]
+    UnknownModel(String),
+    #[error("model is not installed: {0}")]
+    NotInstalled(String),
+    #[error("quota exceeded: used {used} + required {required} > quota {quota}")]
+    QuotaExceeded { used: u64, required: u64, quota: u64 },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("bicycle-store-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn preset(store: &mut ModelStore, id: &str, size: u64, last_used: u64) {
+        store.begin_sync(id, size, last_used).unwrap();
+        store.finish_sync(id, last_used).unwrap();
+    }
+
+    #[test]
+    fn quota_evicts_least_recently_used() {
+        let dir = temp_dir("lru");
+        let mut store = ModelStore::open(dir.clone(), 100).unwrap();
+        preset(&mut store, "old", 30, 1);
+        preset(&mut store, "mid", 30, 2);
+        preset(&mut store, "new", 30, 3);
+        assert_eq!(store.used_bytes(), 90);
+
+        // 90 used, need 20 more -> evict "old" (30) -> 60 + 20 fits.
+        let evicted = store.begin_sync("next", 20, 4).unwrap();
+        assert_eq!(evicted, vec!["old".to_owned()]);
+        assert!(store.get("old").is_none());
+        assert!(store.get("mid").is_some());
+        assert!(store.get("new").is_some());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn active_model_is_never_evicted() {
+        let dir = temp_dir("active");
+        let mut store = ModelStore::open(dir.clone(), 50).unwrap();
+        preset(&mut store, "active", 40, 1);
+        store.set_active(Some("active")).unwrap();
+
+        let err = store.begin_sync("big", 30, 2).unwrap_err();
+        assert!(matches!(err, StoreError::QuotaExceeded { .. }));
+        assert!(store.get("active").is_some());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_active_requires_installed_model() {
+        let dir = temp_dir("setactive");
+        let mut store = ModelStore::open(dir.clone(), 100).unwrap();
+        assert!(matches!(store.set_active(Some("nope")), Err(StoreError::UnknownModel(_))));
+
+        store.begin_sync("partial", 10, 1).unwrap();
+        assert!(matches!(store.set_active(Some("partial")), Err(StoreError::NotInstalled(_))));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persistence_roundtrip() {
+        let dir = temp_dir("persist");
+        {
+            let mut store = ModelStore::open(dir.clone(), 100).unwrap();
+            preset(&mut store, "m1", 10, 5);
+            store.set_active(Some("m1")).unwrap();
+            store.save().unwrap();
+        }
+        let store = ModelStore::open(dir.clone(), 100).unwrap();
+        assert_eq!(store.active_model(), Some("m1"));
+        assert_eq!(store.get("m1").unwrap().size_bytes, 10);
+        assert_eq!(store.used_bytes(), 10);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remove_clears_active_pointer() {
+        let dir = temp_dir("remove");
+        let mut store = ModelStore::open(dir.clone(), 100).unwrap();
+        preset(&mut store, "m1", 10, 5);
+        store.set_active(Some("m1")).unwrap();
+        assert!(store.remove("m1").is_some());
+        assert_eq!(store.active_model(), None);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

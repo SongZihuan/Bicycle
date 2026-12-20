@@ -1,0 +1,246 @@
+export interface RouterInfo {
+  id: string;
+  name: string;
+  protocol_version: number;
+}
+
+export interface WorkerView {
+  device_id: string;
+  name: string;
+  platform: string | null;
+  model: string | null;
+  os_version: string | null;
+  online: boolean;
+  active_model: string | null;
+  installed_models: string[];
+  battery_percent: number;
+  temp_c: number;
+  queue_depth: number;
+  tokens_per_sec: number;
+  backend: string;
+  runtime_state: string;
+  last_addr: string | null;
+  /** The device is in the paired-device registry (rename/remove allowed). */
+  paired: boolean;
+  /** Last registration time, unix seconds as reported by the worker. */
+  last_seen: string | null;
+  /** Worker app version reported at registration. */
+  app_version: string | null;
+  /** Model the phone runs by default (reported even while unloaded). */
+  default_model: string | null;
+}
+
+export interface ModelView {
+  id: string;
+  display_name: string;
+  family: string | null;
+  quant: string | null;
+  params_b: number | null;
+  size_bytes: number;
+  n_ctx_max: number;
+  n_ctx_default: number | null;
+  /** The GGUF file is present in the repository. */
+  downloaded: boolean;
+}
+
+/** Optional per-turn sampling overrides; unset fields use the router defaults. */
+export interface GenerationSettings {
+  temperature?: number;
+  top_p?: number;
+  top_k?: number;
+  max_tokens?: number;
+  repeat_penalty?: number;
+  seed?: number;
+}
+
+export type DownloadState =
+  | "queued"
+  | "downloading"
+  | "verifying"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export interface DownloadSnapshot {
+  model_id: string;
+  state: DownloadState;
+  source: string | null;
+  received_bytes: number;
+  total_bytes: number;
+  error: string | null;
+  updated_at_unix: number;
+}
+
+export interface DownloadList {
+  downloads: DownloadSnapshot[];
+  usage_bytes: number;
+  max_bytes: number;
+}
+
+export interface SyncView {
+  model_id: string;
+  phase: "downloading" | "verifying" | "done" | "failed" | "unknown";
+  received_bytes: number;
+  total_bytes: number;
+  error: string;
+  evicted_models: string[];
+}
+
+export interface SwitchOutcome {
+  device_id: string;
+  model_id: string;
+  state: string;
+  phase: string;
+  error: string;
+}
+
+export interface Overview {
+  router: RouterInfo;
+  workers: WorkerView[];
+  models: ModelView[];
+}
+
+export interface ControlOutcome {
+  device_id: string;
+  model_id: string;
+  state: string;
+  error: string;
+}
+
+export interface PairingInfo {
+  router_id: string;
+  router_name: string;
+  host: string;
+  port: number;
+  endpoint: string;
+  secret: string;
+  expires_unix: number;
+  now_unix: number;
+  payload: string;
+  qr_svg: string;
+  fingerprint: string | null;
+}
+
+export interface ChatMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+/** One persisted conversation, as returned by `/ui/sessions`. */
+export interface SessionSummary {
+  id: string;
+  title: string;
+  model_id: string;
+  created_at: number;
+  updated_at: number;
+  message_count: number;
+}
+
+export interface SessionPage {
+  sessions: SessionSummary[];
+  next_cursor: string | null;
+}
+
+export type MessageStatus = "complete" | "partial" | "error";
+
+/** One persisted message with the metadata of the turn that produced it. */
+export interface StoredMessage {
+  id: number;
+  role: string;
+  content: string;
+  status: MessageStatus;
+  model_id: string | null;
+  device_id: string | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  finish_reason: string | null;
+  error: string | null;
+  created_at: number;
+}
+
+export interface MessagePage {
+  messages: StoredMessage[];
+  next_before: number | null;
+}
+
+export interface SessionDetail {
+  session: SessionSummary;
+  messages: MessagePage;
+}
+
+/** Coarse permission a client API key may carry. */
+export type ApiScope = "inference" | "conversations" | "files";
+
+/** One client key as listed by `/ui/api-keys`; never includes the secret. */
+export interface ApiKeyView {
+  id: string;
+  name: string;
+  /** Leading characters of the secret, for recognizing it. */
+  prefix: string;
+  created_at: number;
+  last_used_at?: number;
+  expires_at?: number;
+  /** Empty means every scope is allowed. */
+  scopes: string[];
+  enabled: boolean;
+}
+
+/** A freshly minted key: the secret is returned exactly once. */
+export interface CreatedApiKey extends ApiKeyView {
+  secret: string;
+}
+
+export interface CreateApiKeyRequest {
+  name?: string;
+  scopes?: ApiScope[];
+  expires_at?: number;
+}
+
+export interface UpdateApiKeyRequest {
+  name?: string;
+  scopes?: ApiScope[];
+  enabled?: boolean;
+  /** `null` clears the expiry; omitting it leaves the value untouched. */
+  expires_at?: number | null;
+}
+
+/** One line of the router's rolling log file. */
+export interface LogLine {
+  /** Timestamp as written by tracing, e.g. `2026-12-20T04:50:32.379042Z`. */
+  ts: string;
+  /** `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR` or `OTHER`. */
+  level: string;
+  message: string;
+}
+
+/** Tail of the newest rolling log file, as returned by `/ui/logs`. */
+export interface LogPage {
+  file: string | null;
+  lines: LogLine[];
+  /** The file held more matching lines than were returned. */
+  truncated: boolean;
+}
+
+/** Frames of the native `/ui/sessions/{id}/messages` SSE stream. */
+export type SessionStreamEvent =
+  | {
+      type: "started";
+      request_id: string;
+      device_id: string;
+      model_id: string;
+      prompt_tokens: number;
+      kv_reused: boolean;
+    }
+  | { type: "token"; text: string }
+  | {
+      type: "finished";
+      prompt_tokens: number;
+      completion_tokens: number;
+      finish_reason: string;
+    }
+  | { type: "error"; code: number; message: string }
+  | {
+      type: "saved";
+      user_message_id: number | null;
+      assistant_message_id: number | null;
+    };

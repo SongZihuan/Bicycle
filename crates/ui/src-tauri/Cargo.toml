@@ -1,0 +1,15 @@
+[package]
+name = "bicycle-ui"
+description = "Bicycle desktop client (Tauri): router control and chat UI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bicycle-router = { workspace = true }
+serde = { workspace = true }
+tauri = { workspace = true }
+
+[build-dependencies]
+tauri-build = { workspace = true }

@@ -1,0 +1,17 @@
+target/
+target-agent/
+target-sub/
+.part
+*.gguf
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+# Vendored llama.cpp checkout (pinned v1.2.0, cloned on demand).
+third_party/llama.cpp/
+# Android build outputs.
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+

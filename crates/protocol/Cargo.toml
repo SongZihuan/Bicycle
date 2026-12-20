@@ -1,0 +1,31 @@
+[package]
+name = "bicycle-protocol"
+description = "Shared wire protocol, model manifest and state types for Bicycle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+jiff = { workspace = true }
+prost = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+
+[build-dependencies]
+# Transport codegen is disabled: it would generate a `connect` constructor on
+# the client that collides with our `Connect` RPC method.
+tonic-prost-build = { version = "0.14", default-features = false }
+# Bundled protoc so builds do not depend on a system install.
+protoc-bin-vendored = "3"
+
+[dev-dependencies]
+# Real OpenAI client types, used only to prove wire compatibility (plan D).
+async-openai = { version = "0.43", default-features = false, features = ["chat-completion-types", "model-types"] }

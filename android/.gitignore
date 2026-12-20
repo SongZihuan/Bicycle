@@ -1,0 +1,8 @@
+# Android build outputs and IDE state (the root .gitignore also covers
+# .gradle, build/ and local.properties for this directory).
+.idea/
+.kotlin/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/

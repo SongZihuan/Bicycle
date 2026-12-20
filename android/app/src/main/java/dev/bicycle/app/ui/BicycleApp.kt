@@ -1,0 +1,212 @@
+package dev.bicycle.app.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Article
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.Article
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalRippleConfiguration
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import dev.bicycle.app.state.WorkerState
+import dev.bicycle.app.ui.components.StatusDot
+import dev.bicycle.app.ui.screens.ConnectScreen
+import dev.bicycle.app.ui.screens.HomeScreen
+import dev.bicycle.app.ui.screens.LogsScreen
+import dev.bicycle.app.ui.screens.ModelsScreen
+import dev.bicycle.app.ui.screens.SettingsScreen
+
+/** Bottom-navigation destinations; the connect flow is a detail route. */
+enum class Destination(
+    val route: String,
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+) {
+    Home("home", "概览", Icons.Filled.Home, Icons.Outlined.Home),
+    Models("models", "模型", Icons.Filled.Memory, Icons.Outlined.Memory),
+    Logs("logs", "日志", Icons.Filled.Article, Icons.Outlined.Article),
+    Settings("settings", "设置", Icons.Filled.Settings, Icons.Outlined.Settings),
+}
+
+private const val ROUTE_CONNECT = "connect"
+
+/**
+ * Single-activity shell: Material 3 [NavigationBar] + Navigation Compose.
+ *
+ * Pages are composable routes, not separate activities, so state lives in
+ * process-wide flows ([dev.bicycle.app.state.WorkerState]) and navigation
+ * keeps its back stack and saved state. Only the camera scanner stays a
+ * separate activity (fullscreen Camera2 surface).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BicycleApp() {
+    val context = LocalContext.current
+    val navController = rememberNavController()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(Unit) {
+        UiMessages.messages.collect { snackbarHostState.showSnackbar(it) }
+    }
+
+    // Android 13+: the foreground-service notification needs this grant.
+    val notificationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) {}
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = backStackEntry?.destination?.route ?: Destination.Home.route
+    val currentTab = Destination.entries.firstOrNull { it.route == currentRoute }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(currentTab?.label ?: "配对与连接") },
+                navigationIcon = {
+                    if (currentTab == null) {
+                        IconButton(onClick = { navController.popBackStack() }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                        }
+                    }
+                },
+                actions = {
+                    // A tab page has no visible connection state of its own;
+                    // this shortcut shows it and opens 配对与连接.
+                    if (currentTab != null) {
+                        RouterStatusAction(
+                            onClick = { navController.navigate(ROUTE_CONNECT) },
+                        )
+                    }
+                },
+            )
+        },
+        bottomBar = {
+            if (currentTab != null) {
+                // No ripple pill behind the bottom items: the bar stays flat.
+                CompositionLocalProvider(LocalRippleConfiguration provides null) {
+                    NavigationBar {
+                        Destination.entries.forEach { destination ->
+                            val selected = currentRoute == destination.route
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = {
+                                    navController.navigate(destination.route) {
+                                        popUpTo(navController.graph.findStartDestination().id) {
+                                            saveState = true
+                                        }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                },
+                                icon = {
+                                    Icon(
+                                        if (selected) destination.selectedIcon else destination.unselectedIcon,
+                                        contentDescription = destination.label,
+                                    )
+                                },
+                                label = { Text(destination.label) },
+                                // No pill behind the selected item: the filled icon
+                                // and the tinted label already mark the selection.
+                                colors = NavigationBarItemDefaults.colors(
+                                    indicatorColor = Color.Transparent,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+    ) { padding ->
+        NavHost(
+            navController = navController,
+            startDestination = Destination.Home.route,
+            modifier = Modifier.padding(padding),
+        ) {
+            composable(Destination.Home.route) {
+                HomeScreen(onOpenConnect = { navController.navigate(ROUTE_CONNECT) })
+            }
+            composable(Destination.Models.route) { ModelsScreen() }
+            composable(Destination.Logs.route) { LogsScreen() }
+            composable(Destination.Settings.route) {
+                SettingsScreen(
+                    onOpenConnect = { navController.navigate(ROUTE_CONNECT) },
+                    onOpenModels = { navController.navigate(Destination.Models.route) },
+                )
+            }
+            composable(ROUTE_CONNECT) {
+                ConnectScreen(onDone = { navController.popBackStack() })
+            }
+        }
+    }
+}
+
+/** Compact router link indicator in the top bar, tappable to open pairing. */
+@Composable
+private fun RouterStatusAction(onClick: () -> Unit) {
+    val status by WorkerState.status.collectAsStateWithLifecycle()
+    val label = when {
+        status.online -> "在线"
+        status.serviceRunning -> "连接中"
+        else -> "离线"
+    }
+    val color = when {
+        status.online -> MaterialTheme.colorScheme.primary
+        status.serviceRunning -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.outline
+    }
+    TextButton(onClick = onClick) {
+        StatusDot(color)
+        Spacer(Modifier.width(6.dp))
+        Text(label, style = MaterialTheme.typography.labelMedium)
+    }
+}

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Paths exposed by the FileProvider (content://dev.bicycle.app.fileprovider/...).
+    Mirrors the storage permissions in AndroidManifest.xml.
+-->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- /sdcard (shared storage); requires MANAGE_EXTERNAL_STORAGE on API 30+ -->
+    <external-path
+        name="sdcard"
+        path="." />
+    <!-- /sdcard/Android/data/dev.bicycle.app/files (fallback model dir) -->
+    <external-files-path
+        name="external_files"
+        path="." />
+    <external-cache-path
+        name="external_cache"
+        path="." />
+    <!-- Internal app storage -->
+    <files-path
+        name="files"
+        path="." />
+    <cache-path
+        name="cache"
+        path="." />
+</paths>

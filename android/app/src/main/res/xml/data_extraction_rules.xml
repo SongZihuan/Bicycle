@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+: same device-bound exclusions as backup_rules.xml, for both
+     cloud backup and direct device-to-device transfer. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="worker.xml" />
+        <exclude domain="file" path="device_token" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="worker.xml" />
+        <exclude domain="file" path="device_token" />
+    </device-transfer>
+</data-extraction-rules>

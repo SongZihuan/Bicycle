@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The worker connects to the paired router over plain HTTP on the local
+    network (http://<lan-ip>:<port>), so cleartext traffic must be allowed.
+    HTTPS endpoints still trust the system CA store.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
