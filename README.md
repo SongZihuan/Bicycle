@@ -1,0 +1,322 @@
+# Bicycle
+
+**把手机变成大模型推理节点，由 PC 统一管理和调度，对外提供 OpenAI 兼容的推理服务。**
+
+Bicycle 是一个局域网内自托管的推理系统：
+
+- **PC 端（Router + 控制台）**：Rust（axum / tonic）+ Tauri + React，负责模型仓库、设备发现、配对、调度、会话历史和对外 API。PC 没有显卡也能用。
+- **手机端（Android Worker）**：Kotlin/Compose 界面 + Rust 核心 + llama.cpp，负责下载/存储模型、加载运行、后台常驻推理。
+- **协议**：手机与 PC 之间走 gRPC（TLS），PC 对应用暴露 OpenAI 兼容的 HTTP API。
+
+![PC 控制台概览](docs/images/pc-console/overview.png)
+
+---
+
+## 目录
+
+- [功能特性](#功能特性)
+- [界面预览](#界面预览)
+- [架构总览](#架构总览)
+- [快速开始](#快速开始)
+- [配置](#配置)
+- [使用示例](#使用示例)
+- [目录结构](#目录结构)
+- [文档](#文档)
+- [常见问题](#常见问题)
+- [许可](#许可)
+
+## 功能特性
+
+- **手机即推理节点**：GGUF 模型在手机上通过 llama.cpp 运行（CPU / Vulkan），PC 只做控制面。
+- **PC 也是 Worker**：默认启用本机 worker（`[local_worker]`），没有手机时也能完整跑通。
+- **模型只在 PC 下载一次**：PC 维护模型仓库，手机通过局域网同步（断点续传 + sha256 校验）。
+- **扫码配对 + 自动重连**：二维码一次性配对，之后 mDNS 自动发现、TLS 指纹校验、断线指数退避重连；mDNS 被屏蔽时可用缓存地址或 UDP 广播兜底。
+- **OpenAI 兼容接口**：`/v1/models`、`/v1/chat/completions`（SSE 流式）、`/v1/conversations` 全套会话 API，可直接接入 OpenAI SDK、脚本和 Agent。
+- **多层鉴权**：`/v1` 用 API key，`/ui` 用配对令牌，手机端用设备令牌，互不复用。
+- **桌面控制台**：设备管理、模型仓库、对话、日志、API 密钥一屏管理。
+
+## 界面预览
+
+### PC 控制台（真实截图）
+
+| 概览 | 设备（配对二维码与设备列表） |
+|---|---|
+| ![概览](docs/images/pc-console/overview.png) | ![设备](docs/images/pc-console/devices.png) |
+| **对话** | **日志** |
+| ![对话](docs/images/pc-console/chat.png) | ![日志](docs/images/pc-console/logs.png) |
+| **模型仓库** | **API 密钥** |
+| ![模型仓库](docs/images/pc-console/models.png) | ![API 密钥](docs/images/pc-console/api-keys.png) |
+| **API 接入** | **命令面板（Ctrl+K）** |
+| ![API 接入](docs/images/pc-console/api-access.png) | ![命令面板](docs/images/pc-console/command-palette.png) |
+
+### Android App（界面示意图）
+
+> 以下为根据当前页面结构绘制的示意图，并非真机截图；实际界面以源码 `android/app/src/main/java/dev/bicycle/app/ui/screens/` 为准。
+
+| 概览 | 配对与连接 |
+|---|---|
+| ![概览](docs/images/android/home.webp) | ![配对与连接](docs/images/android/connect.webp) |
+| **模型** | **日志** |
+| ![模型](docs/images/android/models.webp) | ![日志](docs/images/android/logs.webp) |
+| **设置** | |
+| ![设置](docs/images/android/settings.webp) | （以上均为示意图） |
+
+## 架构总览
+
+```
+┌──────────────────── PC 路由端（Tauri + Rust） ────────────────────┐
+│  控制台 UI（React）                                                │
+│                                                                    │
+│  Router Core（axum + tonic）                                       │
+│  ├─ Device Registry   已配对设备、能力、在线状态                     │
+│  ├─ Discovery         mDNS 浏览/广播 + UDP 广播兜底                  │
+│  ├─ Session Manager   会话 → 设备 → KV 归属（SQLite 持久化）         │
+│  ├─ Model Repository  模型清单、下载、校验                          │
+│  ├─ File Server       局域网分发（HTTP Range + TLS）                │
+│  ├─ Scheduler        V1 单机队列；后续多机路由                       │
+│  └─ Observability    日志、指标、事件推送                            │
+└───────────────────────────────┬────────────────────────────────────┘
+                                │ TLS + gRPC / WebSocket（局域网）
+┌───────────────────────────────▼────────────────────────────────────┐
+│                          Android 手机端                           │
+│  App 进程（Compose UI）                                             │
+│  └─ 前台服务（通知常驻、WakeLock）                                   │
+│      ├─ Discovery Client   发现 PC、自动注册                         │
+│      ├─ Sync Manager       从 PC 拉取模型（续传 + sha256）           │
+│      ├─ Model Store        配额 + LRU 淘汰                           │
+│      └─ Runner            状态机、队列、KV 管理、模型切换            │
+│           │ AIDL/Binder                                            │
+│           ▼                                                        │
+│      :llm 进程 ── llama.cpp（CPU / Vulkan）                          │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+设计原则：控制面与数据面分离、协议先行、把手机当不可靠节点、推理进程隔离。完整设计见 [docs/architecture.md](docs/architecture.md)。
+
+端口约定：
+
+| 端口 | 用途 |
+|---|---|
+| `8443` | Router HTTP API（`/v1`、`/ui`、`/healthz`、模型文件下载） |
+| `8444` | Worker gRPC 链路（手机连接，TLS） |
+| `37020` | UDP 发现兜底 |
+
+## 快速开始
+
+### 环境要求
+
+| 组件 | 要求 |
+|---|---|
+| PC | Windows / Linux / macOS，Rust 1.85+ |
+| 前端 | Node.js 20+（推荐 nvm 管理） |
+| Android | JDK 17+、Android SDK 36、NDK（交叉编译 Rust 时需要） |
+
+### 1. 运行 PC 路由端
+
+```powershell
+# 编译并启动 router（首次运行会在 ~/.bicycle 生成默认配置）
+cargo run -p bicycle-router
+```
+
+启动后：
+
+- HTTP API：`http://127.0.0.1:8443`
+- 配置目录：`%USERPROFILE%\.bicycle`（Windows）或 `~/.bicycle`，可用 `BICYCLE_HOME` 覆盖
+- 配对身份与令牌：`~/.bicycle/pairing.json`
+
+### 2. 运行 PC 控制台
+
+```powershell
+cd crates/ui
+npm install
+npm run tauri dev        # Tauri 窗口 + Vite HMR
+```
+
+只调前端时用 `npm run dev` 打开 `http://localhost:1420`，并在浏览器 localStorage 中设置：
+
+- `bicycle.endpoint`：router 地址，默认 `http://127.0.0.1:8443`
+- `bicycle.token`：`pairing.json` 里的 `token`
+
+### 3. 构建 Android App
+
+```powershell
+# 只编译 Kotlin/Compose（不构建 Rust .so，UI 迭代最快）
+gradlew.bat -p android :app:assembleDebug -PskipRust=true
+
+# 完整 APK（默认 arm64-v8a）
+gradlew.bat -p android :app:assembleDebug
+```
+
+### 4. 配对手机
+
+1. 手机与 PC 连接同一局域网；
+2. 打开 PC 控制台的「设备」页，显示配对二维码；
+3. 在手机 App 中扫码（或手动填写地址与配对令牌）；
+4. 配对成功后手机自动注册上线，之后断线会自动重连。
+
+## 配置
+
+配置文件：`~/.bicycle/config.toml`（不存在时自动生成默认值）。完整字段见 [crates/router/src/config.rs](crates/router/src/config.rs)，常用示例：
+
+```toml
+bind = "0.0.0.0"          # 监听所有网卡，手机才能连进来
+port = 8443              # HTTP API
+worker_port = 8444       # 手机 gRPC
+tls = true               # worker 链路 TLS（仅调试时可关闭）
+router_name = "Bicycle Router"
+mdns = true
+udp_discovery = true
+
+[repo]
+path = "D:/models"       # 模型仓库目录
+max_size_gb = 200
+
+[worker]
+default_ctx = 8192       # 默认上下文长度
+idle_unload_secs = 600   # 空闲自动卸载
+switch_busy_policy = "drain"
+
+[local_worker]
+enabled = true           # PC 自己也当 worker
+n_gpu_layers = 0         # 有显卡时可调大
+
+[api]
+# key = "sk-..."         # 旧式单一 key；新 key 建议在 UI 里创建
+max_body_mb = 16
+default_max_tokens = 4096
+
+[api.sampling]
+temperature = 0.8
+top_p = 0.95
+top_k = 40
+repeat_penalty = 1.1
+
+[log]
+level = "info"
+file = true              # 同时写入 ~/.bicycle/logs/router.<日期>
+max_files = 7
+```
+
+完整示例见 [examples/config.toml](examples/config.toml)。
+
+## 使用示例
+
+以下示例假设 router 运行在 `http://127.0.0.1:8443`。API key 在控制台「API 密钥」页创建（格式 `sk-bicycle-…`）；未创建任何 key 时 `/v1` 在开发模式下保持开放。
+
+### 列出可用模型
+
+```bash
+curl http://127.0.0.1:8443/v1/models \
+  -H "Authorization: Bearer sk-bicycle-..."
+```
+
+只列出在线设备已部署的模型；`?all=true` 返回整个仓库，`?downloaded=true` 只保留 PC 已有权重的模型。
+
+### 对话补全
+
+```bash
+curl http://127.0.0.1:8443/v1/chat/completions \
+  -H "Authorization: Bearer sk-bicycle-..." \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "phi-4-mini-instruct-q4_k_m",
+    "messages": [
+      {"role": "system", "content": "你是一个简洁的中文助手。"},
+      {"role": "user", "content": "用一句话解释什么是 KV cache。"}
+    ]
+  }'
+```
+
+### 流式输出（SSE）
+
+```bash
+curl -N http://127.0.0.1:8443/v1/chat/completions \
+  -H "Authorization: Bearer sk-bicycle-..." \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "phi-4-mini-instruct-q4_k_m",
+    "messages": [{"role": "user", "content": "写一首关于自行车的短诗"}],
+    "stream": true
+  }'
+```
+
+### Python（OpenAI SDK）
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8443/v1",
+    api_key="sk-bicycle-...",
+)
+
+stream = client.chat.completions.create(
+    model="phi-4-mini-instruct-q4_k_m",
+    messages=[{"role": "user", "content": "你好，介绍一下你自己"}],
+    stream=True,
+)
+for chunk in stream:
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="", flush=True)
+```
+
+可运行版本见 [examples/openai_chat.py](examples/openai_chat.py)。
+
+### 会话（Conversations API）
+
+```bash
+# 创建会话
+curl http://127.0.0.1:8443/v1/conversations \
+  -H "Authorization: Bearer sk-bicycle-..." \
+  -H "Content-Type: application/json" \
+  -d '{"metadata": {"title": "调试会话"}}'
+
+# 追加消息
+curl http://127.0.0.1:8443/v1/conversations/<conversation_id>/items \
+  -H "Authorization: Bearer sk-bicycle-..." \
+  -H "Content-Type: application/json" \
+  -d '{"role": "user", "content": [{"type": "input_text", "text": "继续上个话题"}]}'
+```
+
+在 `/v1/chat/completions` 中带上 `conversation_id`（或 `session_id`）即可复用历史。完整端点表见 [docs/http-api.md](docs/http-api.md)。
+
+## 目录结构
+
+```
+bicycle/
+├── crates/
+│   ├── protocol/          # protobuf、共享类型、版本号
+│   ├── router/            # PC 控制面：仓库、文件服务、发现、调度、HTTP API
+│   ├── worker-core/       # 手机端 Rust：同步、存储、状态机、队列、KV
+│   ├── worker-llama/      # LlamaEngine：llama.cpp 的 Engine 实现
+│   ├── worker-android/    # Android JNI 桥
+│   ├── llama-sys/         # llama.cpp / GGUF 原始 FFI 绑定
+│   ├── llama-server-sys/  # llama-server 入口的 C shim 绑定
+│   └── ui/                # Tauri 桌面端（src-tauri + React）
+├── android/               # Gradle 工程：Compose UI、前台服务、通知、权限、NSD
+├── docs/                  # 架构、协议、API、Android App 等文档
+├── examples/              # 配置与调用示例
+└── third_party/llama.cpp   # 固定的 llama.cpp（未提交，见 docs/llama-cpp.md）
+```
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | 总体架构、模型管理、运行、发现配对、调度、容量估算、路线图 |
+| [docs/android-app.md](docs/android-app.md) | Android App 页面结构、状态流、依赖与目录 |
+| [docs/http-api.md](docs/http-api.md) | HTTP API、三层鉴权、API key 设计、会话映射 |
+| [docs/worker-protocol.md](docs/worker-protocol.md) | Worker ↔ Router gRPC 协议 |
+| [docs/chat-sessions.md](docs/chat-sessions.md) | 会话与消息存储 |
+| [docs/llama-cpp.md](docs/llama-cpp.md) | llama.cpp 集成与绑定范围 |
+
+## 常见问题
+
+- **手机连不上 / 设备不在线**：确认同一局域网、PC 防火墙放行 `8443/8444`（首次运行会弹授权），必要时关闭 AP 隔离/访客网络。mDNS 被屏蔽时可在手机端手动填写地址，或依赖 UDP 广播兜底。
+- **`/v1` 返回 401**：已在控制台创建过 API key，请求需带 `Authorization: Bearer <key>`。即使删光 key 也不会回到开放模式（`api_keys.json` 的 `require_auth`）。
+- **`/v1/models` 为空**：默认只列出在线设备已部署的模型。先让手机在线并加载模型，或用 `?all=true` 查看整个仓库。
+- **修改端口后手机连不上**：重新配对或让手机端自动发现新地址；二维码里携带了地址与令牌。
+
+## 许可
+
+Rust 代码遵循 `MIT OR Apache-2.0`（见各 crate 的 `Cargo.toml`）。llama.cpp 及其子模块遵循其上游许可证。

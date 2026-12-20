@@ -1,0 +1,54 @@
+# Bicycle PC 路由端配置示例
+#
+# 位置: ~/.bicycle/config.toml
+#   Windows: %USERPROFILE%\.bicycle\config.toml
+#   Linux/macOS: ~/.bicycle/config.toml
+# 也可以用环境变量 BICYCLE_HOME 指定别的数据目录。
+#
+# 所有字段都有默认值：文件不存在时会自动生成，只需要写想覆盖的项。
+
+bind = "0.0.0.0"          # 监听所有网卡，手机才能连进来
+port = 8443              # HTTP API（/v1、/ui、/healthz、模型下载）
+worker_port = 8444       # 手机 worker 的 gRPC 端口
+tls = true               # worker 链路启用 TLS（仅调试时可关闭）
+router_name = "Bicycle Router"  # 配对时手机上显示的名字
+# advertise_host = "192.168.1.10"  # 二维码里嵌入的地址；默认自动检测局域网地址
+mdns = true              # mDNS 发现（需要网络支持）
+udp_discovery = true     # mDNS 被屏蔽时的 UDP 广播兜底
+# auth_token = "..."     # 保护文件服务与 worker API 的 Bearer token；不设则不校验（仅开发）
+
+[repo]
+path = "D:/models"       # 模型仓库目录（默认 ~/.bicycle/repo）
+max_size_gb = 200        # 下载总量软配额
+
+[worker]
+default_ctx = 8192       # 默认上下文长度
+idle_unload_secs = 600   # 空闲多久自动卸载模型
+switch_busy_policy = "drain"  # 切换模型时处理进行中的请求：drain | cancel | queue
+
+[local_worker]
+enabled = true           # PC 自己也作为 worker 参与推理
+device_id = "pc-local"
+name = ""                # 留空显示为 "<router_name> (PC)"
+n_gpu_layers = 0         # 有显卡/加速后端时可调大
+quota_gb = 200
+
+[api]
+# key = "sk-..."         # 旧式单一 key，仍兼容；新 key 建议在控制台「API 密钥」页创建
+max_body_mb = 16
+default_max_tokens = 4096
+ttft_timeout_secs = 60    # 等待首帧的最长时间
+token_timeout_secs = 30   # 两帧之间的最大间隔
+
+[api.sampling]
+temperature = 0.8
+top_p = 0.95
+top_k = 40
+repeat_penalty = 1.1
+
+[log]
+level = "info"           # RUST_LOG 未设置时使用，例如 debug 或 bicycle_router=debug,info
+file = true              # 同时写入滚动日志文件
+# dir = "C:/Users/me/.bicycle/logs"
+file_prefix = "router"   # 文件名: router.<YYYY-MM-DD>
+max_files = 7            # 保留最近 7 个文件，0 表示全部保留
