@@ -17,6 +17,8 @@
 
 ## 2. 页面结构
 
+界面截图见 [README](../README.md#android-app真机截图)。
+
 底部菜单（Material 3 `NavigationBar`）四个入口：
 
 ```

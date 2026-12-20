@@ -5,6 +5,7 @@ import android.app.Application
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,6 +20,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -41,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -58,6 +65,7 @@ import dev.bicycle.app.state.WorkerState
 import dev.bicycle.app.state.WorkerStatus
 import dev.bicycle.app.ui.UiMessages
 import dev.bicycle.app.ui.components.InfoRow
+import dev.bicycle.app.ui.components.LeadingIcon
 import dev.bicycle.app.ui.components.LinkDiagnostics
 import dev.bicycle.app.ui.components.PollWhileResumed
 import dev.bicycle.app.ui.components.SectionCard
@@ -125,6 +133,10 @@ fun ConnectScreen(onDone: () -> Unit, modifier: Modifier = Modifier) {
         }
     }
 
+    fun openScanner() {
+        scanLauncher.launch(android.content.Intent(context, QrScannerActivity::class.java))
+    }
+
     // A discovered router that matches the saved pairing fills the address.
     LaunchedEffect(discovery.candidates) {
         if (endpoint.isBlank()) {
@@ -155,6 +167,29 @@ fun ConnectScreen(onDone: () -> Unit, modifier: Modifier = Modifier) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        SectionCard("扫码配对") {
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                LeadingIcon(Icons.Filled.QrCodeScanner, boxSize = 64.dp)
+            }
+            Text(
+                "对准 PC 控制台「设备」页上的配对二维码",
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                "扫码后自动保存地址、配对令牌和证书指纹",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedButton(onClick = { openScanner() }, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                Text("  扫描二维码")
+            }
+        }
+
         ConnectionCard(
             status = status,
             paired = store.paired,
@@ -173,7 +208,75 @@ fun ConnectScreen(onDone: () -> Unit, modifier: Modifier = Modifier) {
             },
         )
 
-        SectionCard("路由器发现") {
+        SectionCard("手动连接", icon = Icons.Filled.Edit) {
+            OutlinedTextField(
+                value = endpoint,
+                onValueChange = {
+                    endpoint = it
+                    formError = null
+                },
+                label = { Text("路由端地址") },
+                placeholder = { Text("http://192.168.1.10:8443") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    imeAction = ImeAction.Next,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = payload,
+                onValueChange = {
+                    payload = it
+                    formError = null
+                },
+                label = { Text("配对信息") },
+                placeholder = { Text("{\"v\":1,\"host\":\"…\",\"token\":\"…\"}") },
+                minLines = 3,
+                maxLines = 6,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                trailingIcon = if (payload.isNotEmpty()) {
+                    {
+                        IconButton(onClick = {
+                            payload = ""
+                            formError = null
+                        }) {
+                            Icon(Icons.Filled.Close, contentDescription = "清除配对信息")
+                        }
+                    }
+                } else {
+                    null
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("设备名称") },
+                singleLine = true,
+                supportingText = { Text("留空自动使用机型：${DeviceInfo.defaultName()}") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { saveAndConnect() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            formError?.let { error ->
+                Text(
+                    error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+
+        Button(
+            onClick = { saveAndConnect() },
+            enabled = endpoint.isNotBlank() || payload.isNotBlank(),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(if (store.paired) "保存并重连" else "保存并启动")
+        }
+
+        SectionCard("路由器发现", icon = Icons.Filled.Wifi) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -221,79 +324,6 @@ fun ConnectScreen(onDone: () -> Unit, modifier: Modifier = Modifier) {
                 }
             }
         }
-
-        SectionCard("手动连接") {
-            OutlinedTextField(
-                value = endpoint,
-                onValueChange = {
-                    endpoint = it
-                    formError = null
-                },
-                label = { Text("路由端地址") },
-                placeholder = { Text("http://192.168.1.10:8444") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Uri,
-                    imeAction = ImeAction.Next,
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = payload,
-                onValueChange = {
-                    payload = it
-                    formError = null
-                },
-                label = { Text("配对信息") },
-                placeholder = { Text("{\"v\":1,\"host\":\"…\",\"token\":\"…\"}") },
-                minLines = 3,
-                maxLines = 6,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                trailingIcon = if (payload.isNotEmpty()) {
-                    {
-                        IconButton(onClick = {
-                            payload = ""
-                            formError = null
-                        }) {
-                            Icon(Icons.Filled.Close, contentDescription = "清除配对信息")
-                        }
-                    }
-                } else {
-                    null
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text("设备名称") },
-                singleLine = true,
-                supportingText = { Text("留空自动使用机型：${DeviceInfo.defaultName()}") },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { saveAndConnect() }),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            TextButton(onClick = {
-                scanLauncher.launch(
-                    android.content.Intent(context, QrScannerActivity::class.java),
-                )
-            }) { Text("扫描二维码") }
-            formError?.let { error ->
-                Text(
-                    error,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-        }
-
-        Button(
-            onClick = { saveAndConnect() },
-            enabled = endpoint.isNotBlank() || payload.isNotBlank(),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(if (store.paired) "保存并重连" else "保存并启动")
-        }
     }
 }
 
@@ -310,7 +340,7 @@ private fun ConnectionCard(
     onReconnect: () -> Unit,
     onStop: () -> Unit,
 ) {
-    SectionCard("当前连接") {
+    SectionCard("当前连接", icon = Icons.Filled.Link) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("状态", style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.weight(1f))
@@ -369,7 +399,9 @@ private fun CandidateRow(
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            LeadingIcon(Icons.Filled.Router, boxSize = 36.dp)
             Column(Modifier.weight(1f)) {
                 Text(candidate.name, style = MaterialTheme.typography.titleSmall)
                 Text(

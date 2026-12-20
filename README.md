@@ -49,17 +49,17 @@ Bicycle 是一个局域网内自托管的推理系统：
 | **API 接入** | **命令面板（Ctrl+K）** |
 | ![API 接入](docs/images/pc-console/api-access.png) | ![命令面板](docs/images/pc-console/command-palette.png) |
 
-### Android App（界面示意图）
+### Android App（真机截图）
 
-> 以下为根据当前页面结构绘制的示意图，并非真机截图；实际界面以源码 `android/app/src/main/java/dev/bicycle/app/ui/screens/` 为准。
+> Redmi 22041211AC · Android 14。
 
 | 概览 | 配对与连接 |
 |---|---|
-| ![概览](docs/images/android/home.webp) | ![配对与连接](docs/images/android/connect.webp) |
+| ![概览](docs/images/android/home.png) | ![配对与连接](docs/images/android/connect.png) |
 | **模型** | **日志** |
-| ![模型](docs/images/android/models.webp) | ![日志](docs/images/android/logs.webp) |
+| ![模型](docs/images/android/models.png) | ![日志](docs/images/android/logs.png) |
 | **设置** | |
-| ![设置](docs/images/android/settings.webp) | （以上均为示意图） |
+| ![设置](docs/images/android/settings.png) | |
 
 ## 架构总览
 

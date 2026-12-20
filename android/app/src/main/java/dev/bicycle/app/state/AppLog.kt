@@ -39,7 +39,7 @@ object AppLog {
         fun line(): String = "$timeText ${level.name} $tag: $message"
     }
 
-    private const val CAPACITY = 500
+    const val CAPACITY = 500
 
     private val nextId = AtomicLong(1)
 

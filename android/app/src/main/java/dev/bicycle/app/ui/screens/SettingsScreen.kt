@@ -22,10 +22,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BatteryFull
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -41,6 +53,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -55,7 +68,9 @@ import dev.bicycle.app.state.WorkerState
 import dev.bicycle.app.ui.UiMessages
 import dev.bicycle.app.ui.components.ConfirmDialog
 import dev.bicycle.app.ui.components.InfoRow
+import dev.bicycle.app.ui.components.PageTitle
 import dev.bicycle.app.ui.components.SectionCard
+import dev.bicycle.app.ui.components.SettingsRow
 import dev.bicycle.app.ui.components.StatusChip
 import dev.bicycle.app.ui.components.Tone
 import dev.bicycle.app.ui.components.formatBytes
@@ -155,7 +170,9 @@ fun SettingsScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        SectionCard("设备名称") {
+        PageTitle("设置", "设备、权限与模型优化")
+
+        SectionCard("设备名称", icon = Icons.Filled.PhoneAndroid) {
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },
@@ -175,61 +192,45 @@ fun SettingsScreen(
             ) { Text("保存名称") }
         }
 
-        SectionCard("连接") {
-            InfoRow("路由端地址", status.endpoint.ifEmpty { "未配置" })
-            InfoRow("路由器", status.routerName.ifEmpty { "-" })
-            InfoRow("设备 ID", store.deviceId.take(8) + "…")
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    "连接状态",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                when {
-                    status.online -> StatusChip("已连接", Tone.Ok)
-                    status.serviceRunning -> StatusChip("连接中…", Tone.Warn)
-                    status.paired -> StatusChip("已配对 · 服务未运行", Tone.Neutral)
-                    else -> StatusChip("未配对", Tone.Neutral)
-                }
-            }
-            Button(onClick = onOpenConnect, modifier = Modifier.fillMaxWidth()) {
-                Text("配对与连接")
-            }
-        }
-
-        SectionCard("推理服务") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("自动启动服务", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        "打开 App 或手机开机后自动启动推理服务，并尝试连接已配对的路由端。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        SectionCard("连接与配对", icon = Icons.Filled.Link) {
+            SettingsRow(
+                icon = Icons.Filled.Link,
+                title = "配对与连接",
+                subtitle = status.endpoint.ifEmpty { "未配置地址" },
+                onClick = onOpenConnect,
+                trailing = {
+                    when {
+                        status.online -> StatusChip("已连接", Tone.Ok)
+                        status.serviceRunning -> StatusChip("连接中…", Tone.Warn)
+                        status.paired -> StatusChip("未运行", Tone.Neutral)
+                        else -> StatusChip("未配对", Tone.Neutral)
+                    }
+                },
+            )
+            HorizontalDivider()
+            SettingsRow(
+                icon = Icons.Filled.PowerSettingsNew,
+                title = "自动启动服务",
+                subtitle = "打开 App 或开机后自动运行并连接路由端",
+                trailing = {
+                    Switch(
+                        checked = autoStart,
+                        onCheckedChange = { enabled ->
+                            autoStart = enabled
+                            store.autoStart = enabled
+                            // Turning it on applies now, not only at the next launch.
+                            if (enabled && store.paired && !WorkerService.running) {
+                                WorkerService.start(context)
+                            }
+                        },
                     )
-                }
-                Switch(
-                    checked = autoStart,
-                    onCheckedChange = { enabled ->
-                        autoStart = enabled
-                        store.autoStart = enabled
-                        // Turning it on applies now, not only at the next launch.
-                        if (enabled && store.paired && !WorkerService.running) {
-                            WorkerService.start(context)
-                        }
-                    },
-                )
-            }
+                },
+            )
         }
 
-        SectionCard("保活与权限") {
+        SectionCard("保活与权限", icon = Icons.Filled.Notifications) {
             PermissionRow(
+                icon = Icons.Filled.Notifications,
                 title = "通知",
                 detail = if (notificationGranted) "服务状态会显示在通知栏" else "前台服务需要通知权限",
                 granted = notificationGranted,
@@ -242,14 +243,18 @@ fun SettingsScreen(
                     }
                 },
             )
+            HorizontalDivider()
             PermissionRow(
+                icon = Icons.Filled.BatteryFull,
                 title = "电池优化",
                 detail = if (batteryUnrestricted) "不会被系统休眠" else "建议设为“不限制”，避免后台被杀",
                 granted = batteryUnrestricted,
                 action = "设置",
                 onAction = { requestBatteryUnrestricted(context) },
             )
+            HorizontalDivider()
             PermissionRow(
+                icon = Icons.Filled.Folder,
                 title = "存储访问",
                 detail = if (storageGranted) "可读写共享存储" else "仅当需要访问 /sdcard 文件时开启",
                 granted = storageGranted,
@@ -264,7 +269,7 @@ fun SettingsScreen(
             )
         }
 
-        SectionCard("模型优化") {
+        SectionCard("模型优化", icon = Icons.Filled.Tune) {
             Text(
                 "保存在本机，每次加载模型时应用，重启 App 后仍然有效。",
                 style = MaterialTheme.typography.bodySmall,
@@ -371,24 +376,26 @@ fun SettingsScreen(
             }
         }
 
-        SectionCard("存储") {
+        SectionCard("存储", icon = Icons.Filled.Storage) {
             InfoRow("模型目录", AppConfig.modelsDir(context).absolutePath)
             InfoRow("模型配额", formatBytes(AppConfig.MODEL_QUOTA_BYTES))
         }
 
-        SectionCard("关于") {
+        SectionCard("关于", icon = Icons.Filled.Info) {
             InfoRow("应用版本", appVersion(context))
             InfoRow("Worker", status.version.ifEmpty { "Rust 库未加载" })
             InfoRow("协议", "bicycle.v1")
         }
 
-        SectionCard("危险操作") {
-            OutlinedButton(
-                onClick = { confirmClear = true },
-                colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = MaterialTheme.colorScheme.error,
-                ),
-            ) { Text("清除配对") }
+        OutlinedButton(
+            onClick = { confirmClear = true },
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.outlinedButtonColors(
+                contentColor = MaterialTheme.colorScheme.error,
+            ),
+        ) {
+            Icon(Icons.Filled.Delete, contentDescription = null)
+            Text("  清除配对")
         }
     }
 
@@ -429,27 +436,25 @@ private fun TuningHint(text: String) {
 
 @Composable
 private fun PermissionRow(
+    icon: ImageVector,
     title: String,
     detail: String,
     granted: Boolean,
     action: String,
     onAction: () -> Unit,
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(
-                detail,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        if (granted) {
-            StatusChip("已允许", Tone.Ok)
-        } else {
-            TextButton(onClick = onAction) { Text(action) }
-        }
-    }
+    SettingsRow(
+        icon = icon,
+        title = title,
+        subtitle = detail,
+        trailing = {
+            if (granted) {
+                StatusChip("已允许", Tone.Ok)
+            } else {
+                TextButton(onClick = onAction) { Text(action) }
+            }
+        },
+    )
 }
 
 private fun appVersion(context: Context): String = runCatching {

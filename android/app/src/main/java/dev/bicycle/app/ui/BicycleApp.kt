@@ -38,7 +38,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -110,7 +109,12 @@ fun BicycleApp() {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(currentTab?.label ?: "配对与连接") },
+                title = {
+                    Text(
+                        if (currentTab != null) "Bicycle Worker" else "配对与连接",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                },
                 navigationIcon = {
                     if (currentTab == null) {
                         IconButton(onClick = { navController.popBackStack() }) {
@@ -154,10 +158,10 @@ fun BicycleApp() {
                                     )
                                 },
                                 label = { Text(destination.label) },
-                                // No pill behind the selected item: the filled icon
-                                // and the tinted label already mark the selection.
                                 colors = NavigationBarItemDefaults.colors(
-                                    indicatorColor = Color.Transparent,
+                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    selectedTextColor = MaterialTheme.colorScheme.primary,
                                 ),
                             )
                         }

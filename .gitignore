@@ -14,4 +14,7 @@ android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+# Release signing material: never commit the keystore or its passwords.
+android/keystore/
+android/keystore.properties
 

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -21,9 +22,10 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -31,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -50,6 +53,10 @@ import dev.bicycle.app.state.AppLog
 import dev.bicycle.app.ui.UiMessages
 import dev.bicycle.app.ui.components.ConfirmDialog
 import dev.bicycle.app.ui.components.EmptyState
+import dev.bicycle.app.ui.components.PageTitle
+import dev.bicycle.app.ui.components.SectionCard
+import dev.bicycle.app.ui.components.StatusChip
+import dev.bicycle.app.ui.components.Tone
 import kotlinx.coroutines.launch
 
 /**
@@ -98,6 +105,9 @@ fun LogsScreen(modifier: Modifier = Modifier) {
     }
 
     Column(modifier.fillMaxSize().imePadding()) {
+        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp)) {
+            PageTitle("日志", "本机事件记录")
+        }
         Row(
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -121,12 +131,6 @@ fun LogsScreen(modifier: Modifier = Modifier) {
                 onClick = { copyLogs(context, filtered) },
                 enabled = filtered.isNotEmpty(),
             ) { Icon(Icons.Filled.ContentCopy, contentDescription = "复制日志") }
-            IconButton(
-                onClick = { confirmClear = true },
-                enabled = entries.isNotEmpty(),
-            ) {
-                Icon(Icons.Filled.Delete, contentDescription = "清空日志")
-            }
         }
 
         Row(
@@ -164,6 +168,24 @@ fun LogsScreen(modifier: Modifier = Modifier) {
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(filtered, key = { it.id }) { entry -> LogLine(entry) }
+                    item {
+                        SectionCard {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Filled.Info,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.weight(1f))
+                                TextButton(onClick = { confirmClear = true }) { Text("清空日志") }
+                            }
+                            Text(
+                                "日志只保存在本机内存，最多保留最近 ${AppLog.CAPACITY} 条，清空后无法恢复。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
                 if (!atBottom) {
                     SmallFloatingActionButton(
@@ -221,39 +243,33 @@ private fun copyLogs(context: Context, entries: List<AppLog.Entry>) {
 
 @Composable
 private fun LogLine(entry: AppLog.Entry) {
-    val levelColor = when (entry.level) {
-        AppLog.Level.INFO -> MaterialTheme.colorScheme.primary
-        AppLog.Level.WARN -> MaterialTheme.colorScheme.tertiary
-        AppLog.Level.ERROR -> MaterialTheme.colorScheme.error
+    val tone = when (entry.level) {
+        AppLog.Level.INFO -> Tone.Brand
+        AppLog.Level.WARN -> Tone.Warn
+        AppLog.Level.ERROR -> Tone.Error
     }
-    SelectionContainer {
-        Column(Modifier.fillMaxWidth()) {
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                StatusChip(entry.level.name, tone)
+                Spacer(Modifier.weight(1f))
                 Text(
                     entry.time(),
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Text(
-                    entry.level.name,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = levelColor,
-                )
-                Text(
-                    entry.tag,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            }
+            SelectionContainer {
+                Text(entry.message, style = MaterialTheme.typography.bodyMedium)
             }
             Text(
-                entry.message,
-                style = MaterialTheme.typography.bodySmall,
-                fontFamily = FontFamily.Monospace,
+                entry.tag,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
