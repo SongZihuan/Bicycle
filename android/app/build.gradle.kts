@@ -1,3 +1,4 @@
+import com.android.build.api.variant.impl.VariantOutputImpl
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
 
@@ -110,6 +111,20 @@ if (keystorePropertiesFile.exists()) {
     keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
 }
 
+// Version info shown in the packaged APK name:
+// Bicycle-Worker-v0.1.0-<git hash>-arm64-v8a-release.apk
+val appVersionName = "0.1.0"
+val gitHash: String = runCatching {
+    ProcessBuilder("git", "rev-parse", "--short=7", "HEAD")
+        .directory(repoRoot)
+        .redirectErrorStream(true)
+        .start()
+        .inputStream.bufferedReader()
+        .readText()
+        .trim()
+}.getOrDefault("")
+    .ifEmpty { "nogit" }
+
 android {
     namespace = "dev.bicycle.app"
     compileSdk = 36
@@ -120,7 +135,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = appVersionName
     }
 
     signingConfigs {
@@ -156,6 +171,23 @@ android {
     buildFeatures {
         aidl = true
         compose = true
+    }
+}
+
+// Self-describing APK names: app, version, commit and ABI, e.g.
+// Bicycle-Worker-v0.1.0-39619f8-arm64-v8a-release.apk
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.outputs.forEach { output ->
+            val name = listOf(
+                "Bicycle-Worker",
+                "v$appVersionName",
+                gitHash,
+                rustAbis.joinToString("-"),
+                variant.buildType ?: "unknown",
+            ).joinToString("-") + ".apk"
+            (output as VariantOutputImpl).outputFileName.set(name)
+        }
     }
 }
 
