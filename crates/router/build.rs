@@ -17,8 +17,14 @@ fn main() {
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=BICYCLE_GIT_HASH={hash}");
 
-    // Re-run when the checked-out commit changes (HEAD moves on checkout).
+    // Re-run when the checked-out commit changes: HEAD itself for branch
+    // switches, the branch ref for new commits (and packed-refs for packed refs).
     if let Some(dir) = git(&["rev-parse", "--absolute-git-dir"]) {
-        println!("cargo:rerun-if-changed={}/HEAD", dir.trim());
+        let dir = dir.trim();
+        println!("cargo:rerun-if-changed={dir}/HEAD");
+        println!("cargo:rerun-if-changed={dir}/packed-refs");
+        if let Some(head_ref) = git(&["symbolic-ref", "-q", "HEAD"]) {
+            println!("cargo:rerun-if-changed={dir}/{}", head_ref.trim());
+        }
     }
 }
