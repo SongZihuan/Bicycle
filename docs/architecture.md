@@ -335,7 +335,7 @@ SwitchModel(target):
 | Doze | 前台服务规避大部分；建议申请电池优化白名单 |
 | 厂商杀后台 | 引导用户手动加白名单（小米/华为/OPPO/vivo），App 内给步骤 |
 | 锁屏降频 | 实测；必要时提示插电 |
-| 空闲 | 默认 10 分钟无请求自动卸载 |
+| 空闲 | 模型常驻，不因空闲自动卸载（卸载后才来的任务会触发自动重载） |
 | 开机/重连恢复 | 重连 PC 后按 state.json 恢复，不自动开机运行 |
 
 ### 7.6 资源与温控
@@ -627,7 +627,7 @@ Q4_K_M 大小参考（约 4.5 bit/参数）：
 - 前台服务、通知、WakeLock
 - 单 slot 流式生成、取消
 - 模型切换（设备级 + 会话级，drain）
-- 空闲自动卸载
+- 模型常驻：空闲不卸载，意外卸载后任务到达时自动重载
 - PC Tauri UI：仓库、设备、切换、聊天
 
 **不做**：多手机、流水线并行、NPU、iOS、前缀缓存、KV 迁移、多 slot。
@@ -746,7 +746,6 @@ enabled = true
 
 [worker]
 default_ctx = 8192
-idle_unload_secs = 600
 switch_busy_policy = "drain"
 
 [local_worker]

@@ -125,7 +125,8 @@ class WorkerService : Service() {
 
             ACTION_RESTART -> {
                 promoteToForeground("正在重新连接…")
-                teardownWorker()
+                // Keep the model resident across the reconnect.
+                teardownWorker(keepModel = true)
                 if (!startWorker()) {
                     stopSelf()
                     return START_NOT_STICKY
@@ -195,8 +196,8 @@ class WorkerService : Service() {
             }
         }
 
-        val bridge = LlmBridge(this)
-        this.bridge = bridge
+        // Reuse the bridge kept across a reconnect so the model stays loaded.
+        val bridge = this.bridge ?: LlmBridge(this).also { this.bridge = it }
         val newHandle = runCatching {
             NativeWorker.startRemote(config.toString(), bridge)
         }.getOrElse { err ->
@@ -224,8 +225,14 @@ class WorkerService : Service() {
         return true
     }
 
-    /** Stops the session and releases everything it held. */
-    private fun teardownWorker() {
+    /**
+     * Stops the session and releases everything it held.
+     *
+     * With [keepModel] the `:llm` binding stays open, so the resident model
+     * survives a reconnect or a router address change and a task arriving
+     * right after does not fail with `model_not_present`.
+     */
+    private fun teardownWorker(keepModel: Boolean = false) {
         stopTicker()
         running = false
         val hadSession = handle != 0L
@@ -233,9 +240,11 @@ class WorkerService : Service() {
             NativeWorker.stop(handle)
             handle = 0L
         }
-        // Unbinding lets the :llm process exit, which frees the model memory.
-        bridge?.let { runCatching { it.close() } }
-        bridge = null
+        if (!keepModel) {
+            // Unbinding lets the :llm process exit, which frees model memory.
+            bridge?.let { runCatching { it.close() } }
+            bridge = null
+        }
         releaseWakeLock()
         lastOnline = null
         lastSyncPhase = null
@@ -368,7 +377,8 @@ class WorkerService : Service() {
 
         if (handle != 0L) {
             promoteToForeground("正在重新连接…")
-            teardownWorker()
+            // The router moved, not the model: keep it loaded.
+            teardownWorker(keepModel = true)
         }
         if (!startWorker()) stopSelf()
     }

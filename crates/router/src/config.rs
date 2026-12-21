@@ -88,7 +88,6 @@ pub struct RepoConfig {
 #[serde(default)]
 pub struct WorkerDefaults {
     pub default_ctx: u32,
-    pub idle_unload_secs: u64,
     pub switch_busy_policy: BusyPolicy,
 }
 
@@ -201,7 +200,6 @@ impl Default for WorkerDefaults {
     fn default() -> Self {
         Self {
             default_ctx: 8192,
-            idle_unload_secs: 600,
             switch_busy_policy: BusyPolicy::Drain,
         }
     }

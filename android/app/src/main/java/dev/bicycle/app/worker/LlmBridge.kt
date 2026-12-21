@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
@@ -36,6 +37,8 @@ class LlmBridge(context: Context) {
         private const val TAG = "模型"
         private const val CONNECT_TIMEOUT_MS = 5_000L
         private const val EVENT_QUEUE_CAPACITY = 4096
+        private const val REBIND_MIN_MS = 1_000L
+        private const val REBIND_MAX_MS = 30_000L
     }
 
     private val app = context.applicationContext
@@ -48,52 +51,73 @@ class LlmBridge(context: Context) {
     // lets the startup preload satisfy the router's first load for free.
     private var loadedModel: String? = null
     private var loadedNCtx: Int = 0
+    // Model the worker wants kept resident. It survives a `:llm` process
+    // death so the service can reload it instead of answering the next task
+    // with `model_not_present`.
+    private var desiredModel: String? = null
+    private var desiredNCtx: Int = 0
 
     @Volatile
     private var bound = false
 
+    @Volatile
+    private var closed = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Backoff for rebinding after the `:llm` process died. */
+    private var rebindDelayMs = REBIND_MIN_MS
+
     // Declared before init: bind() runs during construction and needs it.
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val svc = binder?.let { ILlmService.Stub.asInterface(it) }
             synchronized(lock) {
-                service = binder?.let { ILlmService.Stub.asInterface(it) }
-                connected = service != null
+                service = svc
+                connected = svc != null
                 lock.notifyAll()
+            }
+            if (svc != null) {
+                // The process may be a fresh one with an empty engine: put
+                // the model the worker had back in memory.
+                forgetLoaded()
+                restoreDesired()
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            forgetLoaded()
-            synchronized(lock) {
-                service = null
-                connected = false
-                lock.notifyAll()
-            }
+            // Keep the desired model: it is reloaded once the service is back.
+            lost(rebind = true)
         }
 
         override fun onNullBinding(name: ComponentName?) {
             // The service started but returned no binder: stop waiting.
-            runCatching { app.unbindService(this) }
-            bound = false
-            forgetLoaded()
-            synchronized(lock) {
-                service = null
-                connected = false
-                lock.notifyAll()
-            }
+            lost(rebind = false)
         }
 
         override fun onBindingDied(name: ComponentName?) {
-            // The process behind the binding died: unbind so a later
-            // LlmBridge can bind to a fresh instance.
-            runCatching { app.unbindService(this) }
-            bound = false
-            forgetLoaded()
-            synchronized(lock) {
-                service = null
-                connected = false
-                lock.notifyAll()
-            }
+            // The process behind the binding died: unbind and bind again so
+            // later calls reach a fresh instance.
+            lost(rebind = true)
+        }
+    }
+
+    /** Handles a lost binding: drop cached state and optionally rebind. */
+    private fun lost(rebind: Boolean) {
+        forgetLoaded()
+        synchronized(lock) {
+            service = null
+            connected = false
+            lock.notifyAll()
+        }
+        if (!rebind) {
+            unbind()
+            return
+        }
+        mainHandler.post {
+            if (closed) return@post
+            unbind()
+            scheduleRebind()
         }
     }
 
@@ -109,21 +133,43 @@ class LlmBridge(context: Context) {
         bind()
     }
 
-    private fun bind() {
-        if (bound) return
+    private fun bind(): Boolean = synchronized(lock) {
+        if (bound || closed) return bound
         val intent = Intent(app, LlmService::class.java)
         bound = app.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        bound
     }
 
-    fun close() {
-        if (bound) {
+    private fun unbind() {
+        synchronized(lock) {
+            if (!bound) return
             bound = false
             runCatching { app.unbindService(connection) }
         }
+    }
+
+    /** Binds again after a crash, backing off so a crash loop stays cheap. */
+    private fun scheduleRebind() {
+        if (closed) return
+        mainHandler.postDelayed({
+            if (closed || bound) return@postDelayed
+            if (!bind()) scheduleRebind()
+        }, rebindDelayMs)
+        rebindDelayMs = (rebindDelayMs * 2).coerceAtMost(REBIND_MAX_MS)
+    }
+
+    fun close() {
+        closed = true
+        mainHandler.removeCallbacksAndMessages(null)
+        unbind()
         connected = false
         synchronized(lock) {
             service = null
             lock.notifyAll()
+        }
+        synchronized(this) {
+            desiredModel = null
+            desiredNCtx = 0
         }
         forgetLoaded()
         // Wake producers blocked on backpressure and drop buffered events.
@@ -137,14 +183,18 @@ class LlmBridge(context: Context) {
         check(Looper.myLooper() != Looper.getMainLooper()) {
             ":llm calls must not run on the main thread"
         }
+        // A dead `:llm` process unbinds the bridge: bind again so a task that
+        // arrives later still finds a service.
+        bind()
         synchronized(lock) {
             val deadline = SystemClock.uptimeMillis() + CONNECT_TIMEOUT_MS
             while (service == null) {
-                // Fail fast when the binding is gone instead of waiting out
-                // the full timeout on every call.
-                if (!bound) error(":llm service is not bound")
+                if (closed) error(":llm service is closed")
                 val left = deadline - SystemClock.uptimeMillis()
                 if (left <= 0) error(":llm service is not connected")
+                // The binding can be dropped while a rebind is pending: bind
+                // again here instead of failing the task outright.
+                if (!bound && !bind()) error(":llm service is not bound")
                 lock.wait(left)
             }
             return service!!
@@ -157,14 +207,47 @@ class LlmBridge(context: Context) {
             // The startup preload may already hold this exact model+context.
             if (loadedModel == modelId && loadedNCtx == nCtx) return
         }
+        // After a rebind the cache is empty but the process may still hold
+        // the model: adopt it instead of paying a full reload.
+        if (runCatching { svc.activeModel() }.getOrDefault("") == modelId) {
+            remember(modelId, nCtx)
+            return
+        }
         // Persisted app-side tuning is applied on every load, so a restarted
         // service always runs with the saved settings.
         svc.load(modelId, nCtx, EnginePrefs(app).optionsJson())
-        EnginePrefs(app).lastNCtx = nCtx
+        if (nCtx > 0) EnginePrefs(app).lastNCtx = nCtx
+        remember(modelId, nCtx)
+    }
+
+    /** Records the resident model and keeps it as the reload target. */
+    private fun remember(modelId: String, nCtx: Int) {
         synchronized(this) {
             loadedModel = modelId
             loadedNCtx = nCtx
+            desiredModel = modelId
+            desiredNCtx = nCtx
+            // A load that worked resets the rebind backoff.
+            rebindDelayMs = REBIND_MIN_MS
         }
+    }
+
+    /** Reloads the desired model after the `:llm` process restarted. */
+    private fun restoreDesired() {
+        val model: String
+        val nCtx: Int
+        synchronized(this) {
+            model = desiredModel ?: return
+            nCtx = desiredNCtx
+        }
+        Thread({
+            try {
+                load(model, nCtx)
+                AppLog.info(TAG, "已恢复常驻模型：$model")
+            } catch (err: Exception) {
+                AppLog.error(TAG, "恢复常驻模型失败：${err.message ?: err}")
+            }
+        }, "model-restore").start()
     }
 
     /**
@@ -175,6 +258,9 @@ class LlmBridge(context: Context) {
      * the same model, and anything else simply unloads the preloaded model.
      */
     fun preloadDefault() {
+        // A resident model is never replaced by the preload: keeping it
+        // loaded is what lets a sudden task succeed.
+        if (activeModel().isNotEmpty()) return
         val prefs = EnginePrefs(app)
         val model = prefs.defaultModel
         if (model.isEmpty()) return
@@ -196,15 +282,45 @@ class LlmBridge(context: Context) {
     }
 
     fun unload() {
+        synchronized(this) {
+            // Explicit unload: do not reload it behind the router's back.
+            desiredModel = null
+            desiredNCtx = 0
+        }
         runCatching { awaitService().unload() }
         forgetLoaded()
     }
 
     fun activeModel(): String = runCatching { awaitService().activeModel() }.getOrDefault("")
 
+    /**
+     * A task can arrive after the `:llm` process was killed or the model was
+     * dropped: load the model the request names instead of letting the engine
+     * answer with `model_not_present`.
+     */
+    private fun ensureModelLoaded(svc: ILlmService, request: JSONObject?) {
+        val model = request?.optString("model_id").orEmpty()
+        if (model.isEmpty()) return
+        if (runCatching { svc.activeModel() }.getOrDefault("") == model) {
+            synchronized(this) {
+                if (loadedModel != model) {
+                    loadedModel = model
+                    desiredModel = model
+                }
+            }
+            return
+        }
+        val nCtx = synchronized(this) {
+            if (desiredModel == model) desiredNCtx else 0
+        }.takeIf { it > 0 } ?: EnginePrefs(app).lastNCtx
+        AppLog.warn(TAG, "模型不在内存，任务到达时自动加载：$model")
+        svc.load(model, nCtx, EnginePrefs(app).optionsJson())
+        if (nCtx > 0) EnginePrefs(app).lastNCtx = nCtx
+        remember(model, nCtx)
+    }
+
     /** Starts a generation; returns a handle for [pollEvent] / [stop]. */
     fun startGenerate(requestJson: String): Long {
-        val svc = awaitService()
         val handle = nextHandle.getAndIncrement()
         val request = runCatching { JSONObject(requestJson) }.getOrNull()
         val model = request?.optString("model_id").orEmpty().ifEmpty { "未知模型" }
@@ -224,6 +340,10 @@ class LlmBridge(context: Context) {
                 }
             }
             try {
+                // Re-acquire inside the thread: the binding may have died
+                // since the request was queued.
+                val svc = awaitService()
+                ensureModelLoaded(svc, request)
                 val result = svc.generate(
                     requestJson,
                     object : ILlmCallback.Stub() {

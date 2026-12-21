@@ -429,11 +429,11 @@ router 在客户端断开 SSE 时自动发送 Stop。
                     └──────────────┘  └──────────────┘
 ```
 
-- **Runner actor**：拥有全部状态，接收命令（Load/Unload/Switch/Generate/Stop/PeerLost/Idle），串行处理，杜绝竞态；
+- **Runner actor**：拥有全部状态，接收命令（Load/Unload/Switch/Generate/Stop/PeerLost），串行处理，杜绝竞态；
 - **Engine 线程**：阻塞式 decode，通过 `Engine` trait 访问后端；abort 用 `Arc<AtomicBool>`；
 - **Sync task**：独立的 tokio 任务，上报进度；
 - **Watchdog**：每请求截止时间（§7.2），超时发 Stop，最坏强杀引擎进程；
-- **Idle timer**：默认 10 分钟无请求自动卸载（可配置）。
+- **模型常驻**：空闲不卸载模型，避免卸载后突然到达的任务返回 `model_not_present`；只有显式切换/卸载或进程退出才释放。意外卸载后，下一个任务会自动重新加载。
 
 ### 11.2 Engine 抽象
 

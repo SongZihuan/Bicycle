@@ -23,7 +23,6 @@ max_size_gb = 200        # 下载总量软配额
 
 [worker]
 default_ctx = 8192       # 默认上下文长度
-idle_unload_secs = 600   # 空闲多久自动卸载模型
 switch_busy_policy = "drain"  # 切换模型时处理进行中的请求：drain | cancel | queue
 
 [local_worker]

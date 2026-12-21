@@ -176,7 +176,6 @@ Router 端只负责“让同一会话尽量留在同一台设备”，不跨设�
 ```toml
 [worker]
 default_ctx = 8192
-idle_unload_secs = 600
 switch_busy_policy = "drain"
 
 [api]

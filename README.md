@@ -196,7 +196,6 @@ max_size_gb = 200
 
 [worker]
 default_ctx = 8192       # 默认上下文长度
-idle_unload_secs = 600   # 空闲自动卸载
 switch_busy_policy = "drain"
 
 [local_worker]
