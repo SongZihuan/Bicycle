@@ -75,9 +75,9 @@ pub async fn dispatch_chat(
     let mut trims = 0usize;
 
     loop {
-        let (decision, lease) = {
+        let (decision, switch, lease) = {
             let mut scheduler = state.scheduler.lock().await;
-            let decision = scheduler.route_excluding(
+            let (decision, switch) = scheduler.route_and_hold_switch(
                 &RouteRequest {
                     session_id: session_id.to_owned(),
                     model_id: model_id.clone(),
@@ -86,19 +86,25 @@ pub async fn dispatch_chat(
             )?;
             // Reserve under the same lock so concurrent requests see it.
             let lease = scheduler.reserve(&decision.device_id);
-            (decision, lease)
+            (decision, switch, lease)
         };
         let device_id = decision.device_id.clone();
 
-        if decision.needs_load
-            && let Err(err) = ensure_model_ready(state, &device_id, &model_id).await
-        {
-            excluded.push(device_id);
-            state.scheduler.lock().await.release_session(session_id);
-            if no_retry_left(&mut attempts) {
-                return Err(err);
+        if decision.needs_load {
+            // The guard keeps the worker out of routing for the whole load
+            // and releases it even if this request is cancelled mid-load.
+            let result = {
+                let _switch = switch;
+                ensure_model_ready(state, &device_id, &model_id).await
+            };
+            if let Err(err) = result {
+                excluded.push(device_id);
+                state.scheduler.lock().await.release_session(session_id);
+                if no_retry_left(&mut attempts) {
+                    return Err(err);
+                }
+                continue;
             }
-            continue;
         }
 
         let mut generation = match state
@@ -257,17 +263,15 @@ async fn wait_for_first_frame(
 
 /// Load `model_id` on `device_id` when it is only present on disk.
 ///
-/// The worker is marked as switching for the whole operation so concurrent
-/// requests do not route to it while its previous model is being replaced.
+/// The caller must hold a [`SwitchGuard`](crate::scheduler::SwitchGuard) for
+/// the worker: this function only performs the switch, so the reservation
+/// cannot leak when the request is cancelled.
 pub async fn ensure_model_ready(
     state: &AppState,
     device_id: &str,
     model_id: &str,
 ) -> Result<(), ChatError> {
-    state.scheduler.lock().await.set_switching(device_id, true);
-    let result = load_model_on_worker(state, device_id, model_id).await;
-    state.scheduler.lock().await.set_switching(device_id, false);
-    result
+    load_model_on_worker(state, device_id, model_id).await
 }
 
 async fn load_model_on_worker(
@@ -285,6 +289,8 @@ async fn load_model_on_worker(
                 // Wait for in-flight work instead of killing other sessions.
                 on_busy: BusyPolicy::Queue as i32,
                 auto_sync: false,
+                // 0 keeps the context already in use (or the engine default).
+                n_ctx: 0,
             }),
         )
         .await?;
@@ -465,7 +471,7 @@ impl TurnRecorder {
     }
 
     /// Save the user message once; returns its row id.
-    pub fn begin(&mut self) -> Option<i64> {
+    pub async fn begin(&mut self) -> Option<i64> {
         if self.user_saved {
             return self.user_id;
         }
@@ -476,18 +482,24 @@ impl TurnRecorder {
             device_id: Some(self.device_id.clone()),
             ..MessageMeta::default()
         };
-        let result = self
+        let result = match self
             .sessions
             .ensure(&self.session_id, &self.model, &user_text)
-            .and_then(|()| {
-                self.sessions.append_with(
-                    &self.session_id,
-                    "user",
-                    &user_text,
-                    MessageStatus::Complete,
-                    &meta,
-                )
-            });
+            .await
+        {
+            Ok(()) => {
+                self.sessions
+                    .append_with(
+                        &self.session_id,
+                        "user",
+                        &user_text,
+                        MessageStatus::Complete,
+                        &meta,
+                    )
+                    .await
+            }
+            Err(err) => Err(err),
+        };
         match result {
             Ok(id) => self.user_id = id,
             Err(err) => tracing::warn!(%err, "failed to persist the user message"),
@@ -496,7 +508,7 @@ impl TurnRecorder {
     }
 
     /// Save the assistant reply once; returns its row id.
-    pub fn finish(
+    pub async fn finish(
         &mut self,
         text: &str,
         status: MessageStatus,
@@ -504,7 +516,7 @@ impl TurnRecorder {
         usage: Option<Usage>,
         error: Option<&str>,
     ) -> Option<i64> {
-        self.begin();
+        self.begin().await;
         if self.assistant_saved {
             return self.assistant_id;
         }
@@ -523,6 +535,7 @@ impl TurnRecorder {
         match self
             .sessions
             .append_with(&self.session_id, "assistant", text, status, &meta)
+            .await
         {
             Ok(id) => self.assistant_id = id,
             Err(err) => tracing::warn!(%err, "failed to persist the assistant reply"),
@@ -665,7 +678,7 @@ mod tests {
 
     #[tokio::test]
     async fn recorder_persists_a_partial_reply_once() {
-        let sessions = Arc::new(SessionStore::open_in_memory().unwrap());
+        let sessions = Arc::new(SessionStore::open_in_memory().await.unwrap());
         let mut recorder = TurnRecorder::new(
             sessions.clone(),
             "s1".into(),
@@ -673,17 +686,17 @@ mod tests {
             "phone-1".into(),
             Some("hi".into()),
         );
-        assert!(recorder.begin().is_some());
-        let id = recorder.finish("Hel", MessageStatus::Partial, "cancelled", None, None);
+        assert!(recorder.begin().await.is_some());
+        let id = recorder.finish("Hel", MessageStatus::Partial, "cancelled", None, None).await;
         assert!(id.is_some());
 
-        let messages = sessions.messages("s1").unwrap();
+        let messages = sessions.messages("s1").await.unwrap();
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].status, MessageStatus::Partial);
         assert_eq!(messages[1].device_id.as_deref(), Some("phone-1"));
 
         // A later terminal event for the same turn is ignored.
-        recorder.finish("Hello", MessageStatus::Complete, "stop", None, None);
-        assert_eq!(sessions.messages("s1").unwrap().len(), 2);
+        recorder.finish("Hello", MessageStatus::Complete, "stop", None, None).await;
+        assert_eq!(sessions.messages("s1").await.unwrap().len(), 2);
     }
 }

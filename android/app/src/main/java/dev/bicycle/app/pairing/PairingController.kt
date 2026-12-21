@@ -5,6 +5,7 @@ import dev.bicycle.app.NativeWorker
 import dev.bicycle.app.core.DeviceInfo
 import dev.bicycle.app.state.AppLog
 import org.json.JSONObject
+import java.net.URLDecoder
 
 /**
  * Pairing form logic shared by the 配对与连接 page and the QR flow.
@@ -42,13 +43,19 @@ class PairingController(context: Context) {
     }
 
     /**
-     * Applies a scanned QR payload or a bare token.
+     * Applies a scanned QR payload, a `bicycle://pair` link or a bare token.
      *
      * @return an error message, or null on success.
      */
     fun applyPayload(payload: String): String? {
-        val text = payload.trim()
+        val text = try {
+            payloadText(payload)
+        } catch (err: Exception) {
+            return "配对链接无效：${err.message}"
+        }
         if (text.isEmpty()) return "配对信息为空"
+        // A scanned/pasted payload carries a secret: no approval request.
+        store.pairRequest = false
         if (!text.startsWith("{")) {
             if (text.length < MIN_PAIRING_TOKEN) {
                 return "配对 token 至少 $MIN_PAIRING_TOKEN 个字符"
@@ -77,10 +84,46 @@ class PairingController(context: Context) {
         return null
     }
 
+    /**
+     * Endpoint and router id suggested by a payload, without storing anything.
+     *
+     * Lets the page prefill the address field as soon as a link is pasted.
+     */
+    fun preview(payload: String): PairingPreview? {
+        val text = runCatching { payloadText(payload) }.getOrNull() ?: return null
+        if (!text.startsWith("{")) return null
+        val json = runCatching { JSONObject(text) }.getOrNull() ?: return null
+        val host = json.optString("host")
+        val port = json.optInt("port")
+        return PairingPreview(
+            endpoint = if (host.isNotEmpty() && port in 1..65535) "http://$host:$port" else null,
+            routerId = json.optString("router_id"),
+        )
+    }
+
+    data class PairingPreview(val endpoint: String?, val routerId: String)
+
+    /**
+     * JSON text behind a payload: QR JSON, `bicycle://pair?payload=…` link or
+     * a bare token (returned unchanged).
+     */
+    private fun payloadText(payload: String): String {
+        val text = payload.trim()
+        if (!text.startsWith(PAIR_URL_PREFIX)) return text
+        val query = text.removePrefix(PAIR_URL_PREFIX).removePrefix("?")
+        val encoded = query.split('&')
+            .firstOrNull { it.startsWith("payload=") }
+            ?.removePrefix("payload=")
+            ?: throw IllegalArgumentException("链接缺少 payload 参数")
+        return URLDecoder.decode(encoded, Charsets.UTF_8.name())
+    }
+
     /** Scanned QR shortcut: apply, save and connect in one step. */
-    fun connectScanned(qr: String, name: String): String? {
+    fun connectScanned(qr: String, name: String, preferredEndpoint: String? = null): String? {
         applyPayload(qr)?.let { return it }
-        val endpoint = payloadEndpoint.orEmpty()
+        // The discovered address is fresher than the one baked into a link
+        // generated on a PC with several network interfaces.
+        val endpoint = preferredEndpoint?.takeIf { it.isNotBlank() } ?: payloadEndpoint.orEmpty()
         if (endpoint.isEmpty()) return "二维码缺少路由端地址，请手动填写"
         store.endpoint = endpoint
         store.clientName = name.trim().ifEmpty { DeviceInfo.defaultName() }
@@ -127,6 +170,9 @@ class PairingController(context: Context) {
 
         /** Same minimum as `protocol::pairing::MIN_TOKEN_LEN`. */
         const val MIN_PAIRING_TOKEN = 32
+
+        /** Same prefix as `protocol::pairing::PAIR_URL_PREFIX`. */
+        const val PAIR_URL_PREFIX = "bicycle://pair"
 
         val FINGERPRINT = Regex("^sha256:[0-9a-f]{64}$")
     }

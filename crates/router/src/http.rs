@@ -175,6 +175,14 @@ fn ui_routes() -> Router<AppState> {
         .route("/control/pairing", get(control_api::pairing))
         .route("/control/pairing/rotate", post(control_api::rotate_pairing))
         .route(
+            "/control/pairing/requests",
+            get(control_api::pairing_requests),
+        )
+        .route(
+            "/control/pairing/requests/{id}",
+            post(control_api::decide_pairing_request),
+        )
+        .route(
             "/control/downloads",
             get(control_api::list_downloads).delete(control_api::clear_downloads),
         )
@@ -231,6 +239,8 @@ fn ui_routes() -> Router<AppState> {
 fn public_routes() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/models", get(list_repo_models))
+        .route("/model-logos/{id}", get(serve_model_logo))
         .route("/models/{id}/{file}", get(serve_model_file))
 }
 
@@ -493,7 +503,7 @@ async fn chat_completions(
     // A Conversations id must exist (OpenAI semantics). The Bicycle
     // `session_id` extension keeps auto-creating sessions from the turn.
     if req.session_id.is_none() && req.conversation_id.is_some() {
-        match state.sessions.get(&session_id) {
+        match state.sessions.get(&session_id).await {
             Ok(Some(_)) => {}
             Ok(None) => {
                 return openai_error(
@@ -541,6 +551,7 @@ async fn chat_completions(
         match state
             .sessions
             .history(&session_id, chat::MAX_HISTORY_MESSAGES)
+            .await
         {
             Ok(recent) => {
                 let messages = std::mem::take(&mut worker_request.messages);
@@ -571,7 +582,7 @@ async fn chat_completions(
                 "error",
                 None,
                 Some(&err.to_string()),
-            );
+            ).await;
             return chat_error_response(err);
         }
     };
@@ -679,7 +690,7 @@ async fn collect_completion(
             }
             PumpEvent::Finished { usage, finish } => break (Some(usage), finish),
             PumpEvent::Failed { code, message } => {
-                recorder.finish(&text, MessageStatus::Error, "error", None, Some(&message));
+                recorder.finish(&text, MessageStatus::Error, "error", None, Some(&message)).await;
                 return Err(worker_error(code, message));
             }
             PumpEvent::Timeout => {
@@ -689,7 +700,7 @@ async fn collect_completion(
                     "timeout",
                     None,
                     Some("worker_timeout"),
-                );
+                ).await;
                 return Err(openai_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "timeout",
@@ -705,7 +716,7 @@ async fn collect_completion(
                     "error",
                     None,
                     Some("worker_disconnected"),
-                );
+                ).await;
                 return Err(openai_error(
                     StatusCode::BAD_GATEWAY,
                     "server_error",
@@ -730,7 +741,7 @@ async fn collect_completion(
         finish_name(finish),
         usage,
         None,
-    );
+    ).await;
     Ok(Completion {
         text,
         usage,
@@ -806,12 +817,12 @@ fn stream_response(
                                 "cancelled",
                                 None,
                                 None,
-                            );
+                            ).await;
                             break;
                         }
                     }
                     if stopped {
-                        recorder.finish(&emitted, MessageStatus::Complete, "stop", None, None);
+                        recorder.finish(&emitted, MessageStatus::Complete, "stop", None, None).await;
                         let _ = tx
                             .send(Ok(sse_json(
                                 &ChatCompletionChunk::finish(
@@ -843,7 +854,7 @@ fn stream_response(
                         finish_name(finish),
                         Some(usage),
                         None,
-                    );
+                    ).await;
                     // OpenAI order: the finish-reason chunk comes first, then
                     // the usage-only chunk right before `[DONE]`.
                     let _ = tx
@@ -879,7 +890,7 @@ fn stream_response(
                         "error",
                         None,
                         Some(&body.error.message),
-                    );
+                    ).await;
                     let _ = tx.send(Ok(sse_json(&body))).await;
                     break;
                 }
@@ -900,7 +911,7 @@ fn stream_response(
                         "timeout",
                         None,
                         Some("worker_timeout"),
-                    );
+                    ).await;
                     let err = ErrorResponse::new(
                         "timeout",
                         "The worker did not answer in time.",
@@ -927,7 +938,7 @@ fn stream_response(
                         "error",
                         None,
                         Some("worker_disconnected"),
-                    );
+                    ).await;
                     let err = ErrorResponse::new(
                         "server_error",
                         "The worker connection closed before the request finished.",
@@ -1203,6 +1214,80 @@ where
                     Some(code),
                 )
             })
+    }
+}
+
+/// The repository listing for phones and apps (same auth as model files).
+///
+/// Each entry carries the manifest fields, whether the PC has the file, the
+/// router-relative download path and the external sources a phone can use
+/// without the PC.
+async fn list_repo_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    Json(serde_json::json!({ "models": state.repo.entries() })).into_response()
+}
+
+/// Serve a model's local logo image (a `logo` that is a file name).
+///
+/// Public on purpose: an `<img>` tag cannot send the bearer token, and a
+/// logo is not sensitive. The manifest decides which file may be served.
+async fn serve_model_logo(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    // A file shipped with the model wins.
+    match state.repo.resolve_logo(&id) {
+        Ok(Some(path)) => {
+            return match tokio::fs::read(&path).await {
+                Ok(bytes) => (
+                    [
+                        (header::CONTENT_TYPE, logo_content_type(&path)),
+                        (header::CACHE_CONTROL, "public, max-age=3600"),
+                        // An SVG opened directly must not run scripts.
+                        (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    bytes,
+                )
+                    .into_response(),
+                Err(err) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+                }
+            };
+        }
+        Ok(None) => {}
+        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+
+    // Otherwise the builtin family mark (custom, not a brand logo).
+    let Some(manifest) = state.repo.get(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let key = crate::logos::key(manifest.logo.as_deref(), manifest.family.as_deref());
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        crate::logos::builtin(key),
+    )
+        .into_response()
+}
+
+fn logo_content_type(path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "application/octet-stream",
     }
 }
 

@@ -27,6 +27,13 @@ pub struct ModelSource {
     pub priority: u32,
 }
 
+impl ModelSource {
+    /// A URL a phone can fetch over HTTP(S) without the PC's file server.
+    pub fn is_remote_http(&self) -> bool {
+        self.url.starts_with("http://") || self.url.starts_with("https://")
+    }
+}
+
 /// Manifest for a single GGUF model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelManifest {
@@ -57,6 +64,10 @@ pub struct ModelManifest {
     /// Multimodal projector file, if any (V3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mmproj: Option<String>,
+    /// Model logo: an `http(s)` image URL, or a short builtin badge key
+    /// (`qwen`, `llama`, ...) the UI renders itself. Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
     /// Minimum free RAM on the phone to run this model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_ram_mb: Option<u64>,
@@ -78,6 +89,23 @@ impl ModelManifest {
         let manifest: Self = serde_json::from_str(json).map_err(ManifestError::Json)?;
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    /// Whether the model's logo is a local image file name.
+    ///
+    /// A `logo` that is an http(s) URL or a builtin badge key returns `None`.
+    pub fn logo_file(&self) -> Option<&str> {
+        let logo = self.logo.as_deref()?;
+        // Plain token only: a URL or a path is never a local file name.
+        if !logo
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return None;
+        }
+        let ext = logo.rsplit_once('.')?.1.to_ascii_lowercase();
+        matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif")
+            .then_some(logo)
     }
 
     /// Validate all invariants required by the repository and workers.
@@ -107,6 +135,18 @@ impl ModelManifest {
         }
         if self.sources.is_empty() {
             return Err(ManifestError::NoSources);
+        }
+        if let Some(logo) = &self.logo {
+            // A URL is rendered by the UI; anything else is a builtin badge
+            // key, so it must be a plain token (never a path).
+            let url = logo.starts_with("http://") || logo.starts_with("https://");
+            let badge = !logo.is_empty()
+                && logo
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            if !url && !badge {
+                return Err(ManifestError::InvalidLogo(logo.clone()));
+            }
         }
         for source in &self.sources {
             if source.url.trim().is_empty() {
@@ -158,6 +198,8 @@ pub enum ManifestError {
     NoSources,
     #[error("source url must not be empty")]
     EmptySourceUrl,
+    #[error("logo must be an http(s) URL or a plain badge key, got {0:?}")]
+    InvalidLogo(String),
 }
 
 #[cfg(test)]
@@ -184,6 +226,7 @@ mod tests {
             min_free_disk_mb: Some(5500),
             llama_cpp_min_build: Some("b4000".into()),
             license: Some("apache-2.0".into()),
+            logo: Some("qwen".into()),
             sources: vec![
                 ModelSource { kind: SourceKind::Lan, url: "http://pc.local:8443/m.gguf".into(), priority: 0 },
                 ModelSource { kind: SourceKind::Hf, url: "https://huggingface.co/x".into(), priority: 1 },
@@ -225,6 +268,34 @@ mod tests {
         let mut m = sample();
         m.n_ctx_default = Some(m.n_ctx_max + 1);
         assert!(matches!(m.validate(), Err(ManifestError::DefaultContextTooLarge)));
+    }
+
+    #[test]
+    fn logo_accepts_a_badge_or_a_url() {
+        let mut m = sample();
+        m.logo = Some("qwen".into());
+        m.validate().unwrap();
+        m.logo = Some("https://example.com/qwen.png".into());
+        m.validate().unwrap();
+        // Paths and other schemes are rejected: the value is a badge key or
+        // an http(s) URL, never a local path.
+        for bad in ["../escape", "file:///etc/passwd", "", "a/b"] {
+            m.logo = Some(bad.into());
+            assert!(
+                matches!(m.validate(), Err(ManifestError::InvalidLogo(_))),
+                "{bad:?} must be rejected"
+            );
+        }
+
+        // Only a plain image file name is a local logo; URLs and badges are not.
+        m.logo = Some("logo.png".into());
+        m.validate().unwrap();
+        assert_eq!(m.logo_file(), Some("logo.png"));
+        m.logo = Some("qwen".into());
+        assert_eq!(m.logo_file(), None);
+        m.logo = Some("https://example.com/qwen.svg".into());
+        m.validate().unwrap();
+        assert_eq!(m.logo_file(), None, "a URL is not a local file");
     }
 
     #[test]

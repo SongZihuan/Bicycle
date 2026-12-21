@@ -35,7 +35,7 @@ use crate::{
     chat::mark_worker_model,
     downloader::{DownloadError, DownloadSnapshot},
     http::AppState,
-    pairing::constant_time_eq,
+    pairing::{PairingRequest, constant_time_eq},
     worker_link::{LinkError, RequestKind},
 };
 
@@ -101,6 +101,8 @@ pub struct ModelView {
     pub size_bytes: u64,
     pub n_ctx_max: u32,
     pub n_ctx_default: Option<u32>,
+    /// Builtin badge key or image URL, when the manifest sets one.
+    pub logo: Option<String>,
     /// The GGUF file is present in the repository.
     pub downloaded: bool,
 }
@@ -187,6 +189,7 @@ pub async fn overview(
             size_bytes: m.size_bytes,
             n_ctx_max: m.n_ctx_max,
             n_ctx_default: m.n_ctx_default,
+            logo: m.logo.clone(),
             downloaded: state.repo.is_downloaded(&m),
         })
         .collect();
@@ -337,6 +340,9 @@ pub async fn load_worker(
     }
 
     let n_ctx = body.n_ctx.unwrap_or(state.config.worker.default_ctx);
+    // Keep the worker out of routing for the whole operation: the scheduler
+    // only learns the new model when the worker reports it.
+    let _switch = state.scheduler.lock().await.begin_switch(&device_id);
     let mut generation = state
         .workers
         .dispatch(
@@ -410,6 +416,8 @@ pub async fn unload_worker(
 ) -> Result<Json<ControlOutcome>, Response> {
     authorize(&state, &headers)?;
 
+    // Unloading changes the active model: no request may be placed meanwhile.
+    let _switch = state.scheduler.lock().await.begin_switch(&device_id);
     let mut generation = state
         .workers
         .dispatch(
@@ -488,6 +496,9 @@ pub struct SwitchBody {
     /// Let the worker sync the model first when it is missing.
     #[serde(default)]
     pub auto_sync: bool,
+    /// Context size for the target; defaults to `worker.default_ctx`.
+    #[serde(default)]
+    pub n_ctx: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -517,11 +528,19 @@ pub async fn switch_worker(
         return Err(bad_request("model_id is required"));
     }
 
+    // auto_sync: the worker cannot download by itself (the router owns the
+    // repository and the file server), so pull the model first.
+    if body.auto_sync && !worker_has_model(&state, &device_id, &body.model_id).await {
+        sync_before_switch(&state, &device_id, &body.model_id).await?;
+    }
+
     let on_busy = match body.on_busy.as_deref() {
         Some("cancel") => WireBusyPolicy::Cancel as i32,
         Some("queue") => WireBusyPolicy::Queue as i32,
         _ => WireBusyPolicy::Drain as i32,
     };
+    // Keep the worker out of routing until the switch reports its outcome.
+    let _switch = state.scheduler.lock().await.begin_switch(&device_id);
     let mut generation = state
         .workers
         .dispatch(
@@ -531,6 +550,7 @@ pub async fn switch_worker(
                 model_id: body.model_id.clone(),
                 on_busy,
                 auto_sync: body.auto_sync,
+                n_ctx: body.n_ctx.unwrap_or(state.config.worker.default_ctx),
             }),
         )
         .await
@@ -711,45 +731,13 @@ pub async fn sync_worker(
     Json(body): Json<SyncBody>,
 ) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, Response> {
     authorize(&state, &headers)?;
-    let manifest = state
-        .repo
-        .get(&body.model_id)
-        .ok_or_else(|| model_not_found(&body.model_id))?;
-    if !state.repo.is_downloaded(&manifest) {
-        return Err(conflict("the model is not downloaded on the PC yet"));
-    }
-    let download_token = {
-        let registry = state.registry.lock().expect("registry poisoned");
-        registry
-            .get(&device_id)
-            .map(|device| device.token.clone())
-            .ok_or_else(|| conflict(&format!("device {device_id:?} is not paired yet")))?
-    };
-    let download_url = format!(
-        "http://{}:{}/models/{}/{}",
-        advertise_host(&state.config),
-        state.config.port,
-        manifest.id,
-        manifest.file
-    );
-
-    let request = SyncRequest {
-        model: Some(ModelInfo {
-            id: manifest.id.clone(),
-            display_name: manifest.display_name.clone(),
-            file: manifest.file.clone(),
-            size_bytes: manifest.size_bytes,
-            sha256: manifest.sha256.clone(),
-            quant: manifest.quant.clone().unwrap_or_default(),
-            n_ctx_max: manifest.n_ctx_max,
-            min_ram_mb: manifest.min_ram_mb.unwrap_or(0),
-            min_free_disk_mb: manifest.min_free_disk_mb.unwrap_or(0),
-        }),
-        wifi_only: body.wifi_only,
-        charging_only: body.charging_only,
-        download_url,
-        download_token,
-    };
+    let request = build_sync_request(
+        &state,
+        &device_id,
+        &body.model_id,
+        body.wifi_only,
+        body.charging_only,
+    )?;
 
     let mut generation = state
         .workers
@@ -818,6 +806,108 @@ pub async fn sync_worker(
     });
 
     Ok(Sse::new(ReceiverStream::new(rx)))
+}
+
+/// Build the `SyncRequest` that pushes `model_id` to `device_id`.
+fn build_sync_request(
+    state: &AppState,
+    device_id: &str,
+    model_id: &str,
+    wifi_only: bool,
+    charging_only: bool,
+) -> Result<SyncRequest, Response> {
+    let manifest = state
+        .repo
+        .get(model_id)
+        .ok_or_else(|| model_not_found(model_id))?;
+    if !state.repo.is_downloaded(&manifest) {
+        return Err(conflict("the model is not downloaded on the PC yet"));
+    }
+    let download_token = {
+        let registry = state.registry.lock().expect("registry poisoned");
+        registry
+            .get(device_id)
+            .map(|device| device.token.clone())
+            .ok_or_else(|| conflict(&format!("device {device_id:?} is not paired yet")))?
+    };
+    let download_url = format!(
+        "http://{}:{}/models/{}/{}",
+        advertise_host(&state.config),
+        state.config.port,
+        manifest.id,
+        manifest.file
+    );
+    Ok(SyncRequest {
+        model: Some(ModelInfo {
+            id: manifest.id.clone(),
+            display_name: manifest.display_name.clone(),
+            file: manifest.file.clone(),
+            size_bytes: manifest.size_bytes,
+            sha256: manifest.sha256.clone(),
+            quant: manifest.quant.clone().unwrap_or_default(),
+            n_ctx_max: manifest.n_ctx_max,
+            min_ram_mb: manifest.min_ram_mb.unwrap_or(0),
+            min_free_disk_mb: manifest.min_free_disk_mb.unwrap_or(0),
+        }),
+        wifi_only,
+        charging_only,
+        download_url,
+        download_token,
+        mirror_urls: crate::repo::mirror_urls(&manifest),
+    })
+}
+
+/// Whether the connected worker already has `model_id` on disk.
+async fn worker_has_model(state: &AppState, device_id: &str, model_id: &str) -> bool {
+    state
+        .workers
+        .status(device_id)
+        .await
+        .is_some_and(|status| status.installed_models.iter().any(|id| id == model_id))
+}
+
+/// Push a model to the worker and wait for the terminal frame.
+///
+/// Used by `switch` when `auto_sync` is set: switching only makes sense once
+/// the model is on the phone.
+async fn sync_before_switch(
+    state: &AppState,
+    device_id: &str,
+    model_id: &str,
+) -> Result<(), Response> {
+    let request = build_sync_request(state, device_id, model_id, false, false)?;
+    let mut generation = state
+        .workers
+        .dispatch(
+            device_id,
+            RequestKind::Sync,
+            router_message::Body::Sync(request),
+        )
+        .await
+        .map_err(link_error)?;
+    loop {
+        let Some(frame) = generation.next().await else {
+            return Err(conflict("worker disconnected during the model sync"));
+        };
+        match frame.body {
+            Some(worker_message::Body::SyncProgress(progress)) => {
+                match SyncPhase::try_from(progress.phase) {
+                    Ok(SyncPhase::Done) => return Ok(()),
+                    Ok(SyncPhase::Failed) => {
+                        let message = if progress.error.is_empty() {
+                            "model sync failed".to_owned()
+                        } else {
+                            progress.error
+                        };
+                        return Err(conflict(&message));
+                    }
+                    _ => {}
+                }
+            }
+            Some(worker_message::Body::Error(err)) => return Err(conflict(&err.message)),
+            _ => {}
+        }
+    }
 }
 
 // ============================================================================
@@ -1107,6 +1197,8 @@ pub struct PairingView {
     pub now_unix: u64,
     /// The exact QR payload text (JSON).
     pub payload: String,
+    /// Clipboard-friendly `bicycle://pair?payload=…` link for the app.
+    pub pair_url: String,
     /// Rendered QR code, ready to embed as an SVG data URL.
     pub qr_svg: String,
     pub fingerprint: Option<String>,
@@ -1139,11 +1231,43 @@ pub async fn rotate_pairing(
     Ok(Json(pairing_view(&state)))
 }
 
+/// `GET /control/pairing/requests`: phones waiting for console approval.
+pub async fn pairing_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<PairingRequest>>, Response> {
+    authorize(&state, &headers)?;
+    Ok(Json(state.pairing.approvals().list()))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PairingDecisionBody {
+    pub approve: bool,
+}
+
+/// `POST /control/pairing/requests/{id}` with `{ "approve": true }`.
+pub async fn decide_pairing_request(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<PairingDecisionBody>,
+) -> Result<Json<serde_json::Value>, Response> {
+    authorize(&state, &headers)?;
+    if !state.pairing.approvals().decide(&id, body.approve) {
+        return Err(conflict(&format!("pairing request {id:?} is no longer pending")));
+    }
+    Ok(Json(serde_json::json!({
+        "id": id,
+        "approved": body.approve,
+    })))
+}
+
 fn pairing_view(state: &AppState) -> PairingView {
     let host = advertise_host(&state.config);
     let port = state.config.worker_port;
     let payload = state.pairing.qr_payload(host.clone(), port);
     let payload_text = payload.to_qr_string();
+    let pair_url = payload.to_pair_url();
     let (secret, expires_unix) = state.pairing.pairing_secret();
     PairingView {
         router_id: payload.router_id.clone(),
@@ -1154,6 +1278,7 @@ fn pairing_view(state: &AppState) -> PairingView {
         fingerprint: payload.fingerprint.clone(),
         qr_svg: qr_svg(&payload_text),
         payload: payload_text,
+        pair_url,
         secret,
         expires_unix,
         now_unix: crate::pairing::now_unix(),

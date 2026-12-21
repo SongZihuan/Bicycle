@@ -16,8 +16,8 @@ use std::{
     sync::RwLock,
 };
 
-use bicycle_protocol::manifest::ModelManifest;
-use serde::Deserialize;
+use bicycle_protocol::manifest::{ModelManifest, ModelSource};
+use serde::{Deserialize, Serialize};
 
 pub const MODELS_DIR: &str = "models";
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -26,6 +26,46 @@ pub const CATALOG_FILE: &str = "catalog.json";
 /// Catalog shipped inside the binary; written to `<root>/catalog.json` on
 /// first run so the repository starts with usable development data.
 pub const DEFAULT_CATALOG: &str = include_str!("../assets/catalog.json");
+
+/// One repository entry as served to phones and apps.
+///
+/// Flattens the manifest so a client sees the same fields as
+/// `catalog.json`/`manifest.json`, plus what it needs to download the file.
+#[derive(Debug, Clone, Serialize)]
+pub struct RepoEntry {
+    #[serde(flatten)]
+    pub manifest: ModelManifest,
+    /// The complete GGUF is in the PC repository.
+    pub downloaded: bool,
+    /// Router-relative path of the model file (`/models/{id}/{file}`); a
+    /// phone prefixes its router base URL.
+    pub download_path: String,
+    /// Public path of the model's logo (local image or builtin family mark).
+    pub logo_path: String,
+    /// Sources a phone can fetch directly from the internet (HTTP(S)).
+    pub remote_sources: Vec<ModelSource>,
+}
+
+impl ModelRepository {
+    /// Snapshot of every model with the fields phones need.
+    pub fn entries(&self) -> Vec<RepoEntry> {
+        self.read()
+            .values()
+            .map(|manifest| RepoEntry {
+                download_path: format!("/{MODELS_DIR}/{}/{}", manifest.id, manifest.file),
+                logo_path: format!("/model-logos/{}", manifest.id),
+                downloaded: self.is_downloaded(manifest),
+                remote_sources: manifest
+                    .sources
+                    .iter()
+                    .filter(|source| source.is_remote_http())
+                    .cloned()
+                    .collect(),
+                manifest: manifest.clone(),
+            })
+            .collect()
+    }
+}
 
 /// In-memory view of the repository, scanned once at startup.
 ///
@@ -201,6 +241,44 @@ impl ModelRepository {
         }
         Ok(canon_path)
     }
+
+    /// Resolve the model's local logo image, if the manifest names one.
+    ///
+    /// Only a plain image file name inside the model directory is accepted;
+    /// `None` when there is no such logo (URL or builtin badge).
+    pub fn resolve_logo(&self, id: &str) -> Result<Option<PathBuf>, RepoError> {
+        let Some(manifest) = self.get(id) else {
+            return Ok(None);
+        };
+        let Some(file) = manifest.logo_file() else {
+            return Ok(None);
+        };
+        let dir = self.root.join(MODELS_DIR).join(id);
+        let Ok(canon_dir) = dir.canonicalize() else {
+            return Ok(None);
+        };
+        let Ok(canon_path) = dir.join(file).canonicalize() else {
+            return Ok(None);
+        };
+        if !canon_path.starts_with(&canon_dir) || !canon_path.is_file() {
+            return Err(RepoError::PathEscape);
+        }
+        Ok(Some(canon_path))
+    }
+}
+
+/// External HTTP(S) sources a phone can download from directly.
+///
+/// The LAN file server is not in here: the worker gets it as `download_url`
+/// (with the device token). Mirrors never receive that token.
+pub fn mirror_urls(manifest: &ModelManifest) -> Vec<String> {
+    let mut urls = Vec::new();
+    for source in &manifest.sources {
+        if source.is_remote_http() && !urls.contains(&source.url) {
+            urls.push(source.url.clone());
+        }
+    }
+    urls
 }
 
 /// Read every valid `<root>/models/*/manifest.json`.
@@ -220,7 +298,13 @@ fn scan(root: &Path) -> Result<BTreeMap<String, ModelManifest>, RepoError> {
         if !manifest_path.is_file() {
             continue;
         }
-        let json = std::fs::read_to_string(&manifest_path)?;
+        let json = match std::fs::read_to_string(&manifest_path) {
+            Ok(json) => json,
+            Err(err) => {
+                tracing::warn!(path = %manifest_path.display(), %err, "manifest unreadable; skipped");
+                continue;
+            }
+        };
         match ModelManifest::from_json(&json) {
             Ok(manifest) if manifest.id == dir_name => {
                 models.insert(manifest.id.clone(), manifest);
@@ -305,6 +389,7 @@ mod tests {
             min_free_disk_mb: None,
             llama_cpp_min_build: None,
             license: None,
+            logo: None,
             sources: vec![ModelSource {
                 kind: SourceKind::Lan,
                 url: "http://pc/m.gguf".into(),
@@ -381,6 +466,38 @@ mod tests {
 
         let repo = ModelRepository::open(root.clone()).unwrap();
         assert!(repo.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolves_a_local_logo_file() {
+        let root = temp_dir("logo");
+        write_model(&root, "demo");
+        let dir = root.join(MODELS_DIR).join("demo");
+        std::fs::write(dir.join("logo.png"), b"png").unwrap();
+        let mut manifest = sample_manifest("demo", "demo.gguf");
+        manifest.logo = Some("logo.png".into());
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let repo = ModelRepository::open(root.clone()).unwrap();
+        let path = repo.resolve_logo("demo").unwrap().unwrap();
+        assert!(path.ends_with("logo.png"));
+        assert!(repo.resolve_logo("missing").unwrap().is_none());
+
+        // A badge or URL logo has no local file.
+        manifest.logo = Some("qwen".into());
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        let repo = ModelRepository::open(root.clone()).unwrap();
+        assert!(repo.resolve_logo("demo").unwrap().is_none());
+
         std::fs::remove_dir_all(root).unwrap();
     }
 

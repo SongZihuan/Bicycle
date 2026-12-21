@@ -137,6 +137,13 @@ message Hello {
   string pairing_secret = 5; // first contact, from the QR code
   string device_token = 6;   // every later contact
   Capabilities caps = 7;
+  // True when the endpoint was chosen from LAN discovery (mDNS/UDP), not from
+  // the QR code or a pasted pairing link. The router may require its console
+  // to confirm such a first-time pairing.
+  bool discovered = 8;
+  // True when the worker asks to pair without a pairing secret: the router's
+  // console confirms the device instead (discovery pairing only).
+  bool pair_request = 9;
 }
 
 message HelloAck {
@@ -212,6 +219,9 @@ message SyncRequest {
   string download_url = 4;
   // Bearer token for the download (the device token).
   string download_token = 5;
+  // Extra HTTP(S) URLs serving the same file, tried in order when the router
+  // URL fails (external mirrors). The token is never sent to them.
+  repeated string mirror_urls = 6;
 }
 
 // Phone-initiated: ask the router to push a model.
@@ -322,6 +332,9 @@ message SwitchRequest {
   string model_id = 1;
   BusyPolicy on_busy = 2;
   bool auto_sync = 3;
+  // Context size for the new model; 0 keeps the current one (or the
+  // engine default when nothing is loaded).
+  uint32 n_ctx = 4;
 }
 
 message SwitchEvent {

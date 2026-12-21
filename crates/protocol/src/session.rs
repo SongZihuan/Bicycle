@@ -134,6 +134,8 @@ mod tests {
             client_nonce: vec![1, 2, 3],
             pairing_secret: "secret".into(),
             device_token: String::new(),
+            discovered: false,
+            pair_request: false,
             caps: Some(Capabilities {
                 installed_models: vec!["qwen".into()],
                 ram_free_bytes: 1 << 30,

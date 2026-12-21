@@ -43,6 +43,8 @@ pub struct RouterConfig {
     pub advertise_host: Option<String>,
     pub repo: RepoConfig,
     pub worker: WorkerDefaults,
+    /// How phones are allowed to pair.
+    pub pairing: PairingConfig,
     /// Run this PC itself as a worker (local llama.cpp inference).
     pub local_worker: LocalWorkerConfig,
     /// Enable mDNS discovery (requires network support).
@@ -82,6 +84,10 @@ pub struct RepoConfig {
     pub path: PathBuf,
     /// Soft quota for downloaded models.
     pub max_size_gb: u64,
+    /// Extra local directories searched before network sources: a file at
+    /// `<dir>/<model_id>/<file>` is copied instead of downloaded.
+    #[serde(default)]
+    pub local_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +95,38 @@ pub struct RepoConfig {
 pub struct WorkerDefaults {
     pub default_ctx: u32,
     pub switch_busy_policy: BusyPolicy,
+}
+
+/// What to do with a first-time pairing request from a discovered router.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingApproval {
+    /// Wait for the desktop console to decide.
+    #[default]
+    Ask,
+    /// Agree automatically: trusted, console-less deployments.
+    Allow,
+    /// Refuse discovery pairing entirely (QR pairing still works).
+    Deny,
+}
+
+/// Pairing policy for phones joining the router.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PairingConfig {
+    /// What to do when a phone pairs through LAN discovery.
+    pub approval: PairingApproval,
+    /// How long a phone waits for a console decision (`ask` only).
+    pub approval_timeout_secs: u64,
+}
+
+impl Default for PairingConfig {
+    fn default() -> Self {
+        Self {
+            approval: PairingApproval::Ask,
+            approval_timeout_secs: 120,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,8 +200,10 @@ impl Default for RouterConfig {
             repo: RepoConfig {
                 path: data_dir.join("repo"),
                 max_size_gb: 200,
+                local_dirs: Vec::new(),
             },
             worker: WorkerDefaults::default(),
+            pairing: PairingConfig::default(),
             local_worker: LocalWorkerConfig::default(),
             mdns: true,
             udp_discovery: true,
@@ -192,6 +232,7 @@ impl Default for RepoConfig {
         Self {
             path: default_data_dir().join("repo"),
             max_size_gb: 200,
+            local_dirs: Vec::new(),
         }
     }
 }

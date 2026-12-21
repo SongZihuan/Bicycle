@@ -2,6 +2,7 @@ package dev.bicycle.app.ui.screens
 
 import android.app.Activity
 import android.app.Application
+import android.content.ClipboardManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -20,6 +21,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -93,6 +95,8 @@ fun ConnectScreen(onDone: () -> Unit, modifier: Modifier = Modifier) {
     var payload by rememberSaveable { mutableStateOf("") }
     var name by rememberSaveable { mutableStateOf(store.clientName) }
     var formError by remember { mutableStateOf<String?>(null) }
+    // Whether the next QR scan was started from a discovered router.
+    var scanViaDiscovery by remember { mutableStateOf(false) }
 
     // Protocol version this APK speaks; 0 when the native library is absent.
     val localProtocol = remember {
@@ -113,6 +117,44 @@ fun ConnectScreen(onDone: () -> Unit, modifier: Modifier = Modifier) {
         if (WorkerService.running) WorkerService.restart(context) else WorkerService.start(context)
     }
 
+    val clipboard = remember { context.getSystemService(ClipboardManager::class.java) }
+
+    /**
+     * Address discovered on the LAN for [routerId].
+     *
+     * Preferred over the host baked into a pairing link: a PC with several
+     * network interfaces may advertise an address the phone cannot reach.
+     */
+    fun discoveredEndpoint(routerId: String): String? {
+        if (routerId.isEmpty()) return null
+        return discovery.candidates
+            .firstOrNull { it.routerId.isNotEmpty() && it.routerId == routerId }
+            ?.endpoint
+    }
+
+    /** One tap: paste a pairing link/JSON/token and prefill the address. */
+    fun pastePayload() {
+        val text = clipboard
+            ?.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(context)
+            ?.toString()
+            ?.trim()
+            .orEmpty()
+        if (text.isEmpty()) {
+            UiMessages.show("剪贴板为空")
+            return
+        }
+        payload = text
+        formError = null
+        controller.preview(text)?.let { preview ->
+            val preferred = discoveredEndpoint(preview.routerId) ?: preview.endpoint
+            if (preferred != null) endpoint = preferred
+        }
+        UiMessages.show("已粘贴配对信息")
+    }
+
     val scanLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -120,7 +162,10 @@ fun ConnectScreen(onDone: () -> Unit, modifier: Modifier = Modifier) {
         val qr = result.data?.getStringExtra(QrScannerActivity.EXTRA_QR)
             ?: return@rememberLauncherForActivityResult
         payload = qr
-        val error = controller.connectScanned(qr, name)
+        // A pairing started from the discovery list may need PC approval.
+        store.pairingViaDiscovery = scanViaDiscovery
+        val preferred = controller.preview(qr)?.let { discoveredEndpoint(it.routerId) }
+        val error = controller.connectScanned(qr, name, preferred)
         if (error != null) {
             formError = error
             UiMessages.show(error)
@@ -134,7 +179,8 @@ fun ConnectScreen(onDone: () -> Unit, modifier: Modifier = Modifier) {
         }
     }
 
-    fun openScanner() {
+    fun openScanner(viaDiscovery: Boolean = false) {
+        scanViaDiscovery = viaDiscovery
         scanLauncher.launch(android.content.Intent(context, QrScannerActivity::class.java))
     }
 
@@ -147,7 +193,8 @@ fun ConnectScreen(onDone: () -> Unit, modifier: Modifier = Modifier) {
         }
     }
 
-    fun saveAndConnect() {
+    fun saveAndConnect(viaDiscovery: Boolean = false) {
+        store.pairingViaDiscovery = viaDiscovery
         val error = controller.save(endpoint, payload, name)
         if (error != null) {
             formError = error
@@ -232,21 +279,27 @@ fun ConnectScreen(onDone: () -> Unit, modifier: Modifier = Modifier) {
                     formError = null
                 },
                 label = { Text("配对信息") },
-                placeholder = { Text("{\"v\":1,\"host\":\"…\",\"token\":\"…\"}") },
+                placeholder = { Text("bicycle://pair?payload=… 或二维码 JSON") },
+                supportingText = {
+                    Text("支持 PC 控制台复制的配对链接、二维码内容或 pairing token")
+                },
                 minLines = 3,
                 maxLines = 6,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                trailingIcon = if (payload.isNotEmpty()) {
-                    {
-                        IconButton(onClick = {
-                            payload = ""
-                            formError = null
-                        }) {
-                            Icon(Icons.Filled.Close, contentDescription = "清除配对信息")
+                trailingIcon = {
+                    Row {
+                        IconButton(onClick = { pastePayload() }) {
+                            Icon(Icons.Filled.ContentPaste, contentDescription = "粘贴配对信息")
+                        }
+                        if (payload.isNotEmpty()) {
+                            IconButton(onClick = {
+                                payload = ""
+                                formError = null
+                            }) {
+                                Icon(Icons.Filled.Close, contentDescription = "清除配对信息")
+                            }
                         }
                     }
-                } else {
-                    null
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -298,22 +351,89 @@ fun ConnectScreen(onDone: () -> Unit, modifier: Modifier = Modifier) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            // Matched routers first: the one this phone already trusts is
-            // almost always the one the user wants.
+            if (!store.paired) {
+                Text(
+                    "配对信息由 PC 端生成：打开 PC 控制台 →「设备」→ 显示配对二维码，" +
+                        "然后用上方「扫描二维码」，或复制「配对链接」粘贴到下方「手动连接」。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            // Matched routers first, then protocol-compatible ones, then by
+            // name: the router this phone already trusts is almost always the
+            // one the user wants.
             discovery.candidates
-                .sortedByDescending { RouterMatcher.matches(it, store.routerId, store.fingerprint) }
+                .sortedWith(
+                    compareByDescending<RouterCandidate> {
+                        RouterMatcher.matches(it, store.routerId, store.fingerprint)
+                    }.thenByDescending {
+                        localProtocol == 0 ||
+                            it.protocolVersion == 0 ||
+                            it.protocolVersion == localProtocol
+                    }.thenBy { it.name.lowercase() },
+                )
                 .forEach { candidate ->
                     CandidateRow(
                         candidate = candidate,
                         matched = RouterMatcher.matches(candidate, store.routerId, store.fingerprint),
                         paired = store.paired,
                         current = endpoint.trimEnd('/') == candidate.endpoint.trimEnd('/'),
+                        online = status.online,
                         protocolMismatch = localProtocol != 0 &&
                             candidate.protocolVersion != 0 &&
                             candidate.protocolVersion != localProtocol,
                         onUse = {
                             endpoint = candidate.endpoint
                             formError = null
+                            val matched = RouterMatcher.matches(
+                                candidate,
+                                store.routerId,
+                                store.fingerprint,
+                            )
+                            // A bare-token pairing knows no identity to check:
+                            // an explicit tap is then the only trust signal.
+                            val identityKnown =
+                                store.routerId.isNotEmpty() || store.fingerprint.isNotEmpty()
+                            when {
+                                !store.paired -> {
+                                    if (payload.isNotBlank()) {
+                                        // A pasted link carries the secret.
+                                        saveAndConnect(viaDiscovery = true)
+                                    } else {
+                                        // No secret: ask the PC console to
+                                        // confirm this device directly. Pin
+                                        // the fingerprint the router
+                                        // advertises (TOFU) so the TLS link
+                                        // can be established; the console
+                                        // confirmation is the trust anchor.
+                                        store.endpoint = candidate.endpoint
+                                        if (store.fingerprint.isEmpty() &&
+                                            candidate.fingerprint.isNotEmpty()
+                                        ) {
+                                            store.fingerprint = candidate.fingerprint
+                                        }
+                                        if (store.routerId.isEmpty() &&
+                                            candidate.routerId.isNotEmpty()
+                                        ) {
+                                            store.routerId = candidate.routerId
+                                        }
+                                        store.pairingViaDiscovery = true
+                                        store.pairRequest = true
+                                        connectNow()
+                                        UiMessages.show("已请求配对，请在 PC 控制台确认…")
+                                    }
+                                }
+                                identityKnown && !matched ->
+                                    UiMessages.show("该路由端与已保存配对不匹配，建议重新扫码配对")
+                                else -> {
+                                    // One tap: persist the fresher address and
+                                    // (re)connect right away. The saved
+                                    // pairing token is kept as-is.
+                                    store.endpoint = candidate.endpoint
+                                    connectNow()
+                                    UiMessages.show("正在连接 ${candidate.name}…")
+                                }
+                            }
                         },
                     )
                 }
@@ -412,6 +532,7 @@ private fun CandidateRow(
     matched: Boolean,
     paired: Boolean,
     current: Boolean,
+    online: Boolean,
     protocolMismatch: Boolean,
     onUse: () -> Unit,
 ) {
@@ -425,7 +546,8 @@ private fun CandidateRow(
             Column(Modifier.weight(1f)) {
                 Text(candidate.name, style = MaterialTheme.typography.titleSmall)
                 Text(
-                    candidate.endpoint,
+                    candidate.endpoint +
+                        if (candidate.protocolVersion > 0) " · v${candidate.protocolVersion}" else "",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -433,6 +555,7 @@ private fun CandidateRow(
                     when {
                         protocolMismatch ->
                             "协议版本 v${candidate.protocolVersion} 与本机不一致 · 请升级 App 或 PC 端"
+                        matched && current -> "与已保存配对匹配 · 当前地址"
                         matched -> "与已保存配对匹配"
                         paired -> "与已保存配对不匹配"
                         else -> "尚未配对"
@@ -446,8 +569,14 @@ private fun CandidateRow(
                 )
             }
             if (current) StatusChip("当前", Tone.Brand)
-            TextButton(onClick = onUse, enabled = !current) {
-                Text(if (current) "已使用" else "使用")
+            val (label, enabled) = when {
+                protocolMismatch -> "版本不符" to false
+                !paired -> "配对" to true
+                matched -> (if (current && online) "已连接" else "连接") to !(current && online)
+                else -> "填入" to true
+            }
+            TextButton(onClick = onUse, enabled = enabled) {
+                Text(label)
             }
         }
     }

@@ -676,7 +676,7 @@ Bicycle/
 
 | # | 问题 | 倾向 |
 |---|---|---|
-| O1 | SQLite 驱动 | `rusqlite`（同步、简单）或 `sqlx`（异步）；倾向 rusqlite + `spawn_blocking` |
+| O1 | SQLite 驱动 | 已定：`sqlx`（异步 + 连接池，不阻塞 Tokio 线程） |
 | O2 | TLS 证书生成 | `rcgen` + rustls，首次运行生成 |
 | O3 | 生成请求是否支持 `prompt_tokens` 直传（调试/基准） | 加可选字段，正常路径不传 |
 | O4 | 多 worker 时 KV 亲和与负载均衡的权重 | V2 实测后再定 |
@@ -831,6 +831,13 @@ message Hello {
   string pairing_secret = 5; // first contact, from the QR code
   string device_token = 6;   // every later contact
   Capabilities caps = 7;
+  // True when the endpoint was chosen from LAN discovery (mDNS/UDP), not from
+  // the QR code or a pasted pairing link. The router may require its console
+  // to confirm such a first-time pairing.
+  bool discovered = 8;
+  // True when the worker asks to pair without a pairing secret: the router's
+  // console confirms the device instead (discovery pairing only).
+  bool pair_request = 9;
 }
 
 message HelloAck {
@@ -906,6 +913,9 @@ message SyncRequest {
   string download_url = 4;
   // Bearer token for the download (the device token).
   string download_token = 5;
+  // Extra HTTP(S) URLs serving the same file, tried in order when the router
+  // URL fails (external mirrors). The token is never sent to them.
+  repeated string mirror_urls = 6;
 }
 
 // Phone-initiated: ask the router to push a model.
@@ -1011,6 +1021,9 @@ message SwitchRequest {
   string model_id = 1;
   BusyPolicy on_busy = 2;
   bool auto_sync = 3;
+  // Context size for the new model; 0 keeps the current one (or the
+  // engine default when nothing is loaded).
+  uint32 n_ctx = 4;
 }
 
 message SwitchEvent {

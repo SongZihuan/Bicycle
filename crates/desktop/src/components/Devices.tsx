@@ -55,6 +55,7 @@ export function Devices({
   const [renaming, setRenaming] = useState<WorkerView | null>(null);
   const [draft, setDraft] = useState("");
   const [removing, setRemoving] = useState<WorkerView | null>(null);
+  const [pairingOpen, setPairingOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const notify = useToast();
 
@@ -244,8 +245,7 @@ export function Devices({
 
   return (
     <div className="devices-page">
-      <div className="devices-layout">
-        <section className="device-browser">
+      <section className="device-browser">
           <header className="device-browser-head">
             <div className="device-browser-title">
               <h2>设备列表</h2>
@@ -253,15 +253,21 @@ export function Devices({
                 在线 {onlineCount} · 离线 {offlineCount} · 共 {workers.length} 台
               </span>
             </div>
-            <div className="device-counts">
-              <span className="count-pill ok">
-                <span className="dot ok" />
-                {onlineCount} 在线
-              </span>
-              <span className="count-pill">
-                <span className="dot off" />
-                {offlineCount} 离线
-              </span>
+            <div className="device-head-actions">
+              <button className="small" onClick={() => setPairingOpen(true)}>
+                <Icon name="phone" size={13} />
+                配对手机
+              </button>
+              <div className="device-counts">
+                <span className="count-pill ok">
+                  <span className="dot ok" />
+                  {onlineCount} 在线
+                </span>
+                <span className="count-pill">
+                  <span className="dot off" />
+                  {offlineCount} 离线
+                </span>
+              </div>
             </div>
           </header>
 
@@ -305,6 +311,12 @@ export function Devices({
                   ? "用配对二维码添加第一台手机，之后它会一直出现在这里。"
                   : "换个关键词或筛选条件试试。"}
               </p>
+              {workers.length === 0 && (
+                <button className="small" onClick={() => setPairingOpen(true)}>
+                  <Icon name="phone" size={13} />
+                  配对手机
+                </button>
+              )}
             </div>
           ) : (
             <div className="device-groups">
@@ -320,12 +332,13 @@ export function Devices({
               ))}
             </div>
           )}
-        </section>
+      </section>
 
-        <aside className="devices-aside">
+      {pairingOpen && (
+        <Modal title="配对手机" onClose={() => setPairingOpen(false)}>
           <PairingCard />
-        </aside>
-      </div>
+        </Modal>
+      )}
 
       {renaming && (
         <Modal title="重命名设备" onClose={() => (!busy ? setRenaming(null) : undefined)}>

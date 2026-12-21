@@ -180,6 +180,13 @@ struct StartConfig {
     device_token: String,
     #[serde(default)]
     pairing_secret: String,
+    /// Endpoint adopted from LAN discovery (the router may ask its console
+    /// to approve the first pairing).
+    #[serde(default)]
+    discovered: bool,
+    /// Ask the router to pair without a secret (console confirmation).
+    #[serde(default)]
+    pair_request: bool,
     #[serde(default)]
     tls_fingerprint: Option<String>,
     #[serde(default = "default_client_name")]
@@ -402,6 +409,8 @@ fn start_with_engine(json: &str, engine: Option<Box<dyn Engine>>) -> Result<i64,
     session_config.max_context = config.max_context;
     session_config.llama_cpp_build = config.llama_cpp_build.clone();
     session_config.pairing_secret = config.pairing_secret;
+    session_config.discovered = config.discovered;
+    session_config.pair_request = config.pair_request;
     session_config.tls_fingerprint = config.tls_fingerprint;
     session_config.installed_models = config.installed_models;
     session_config.model_dir = PathBuf::from(&config.model_dir);

@@ -20,10 +20,19 @@ udp_discovery = true     # mDNS 被屏蔽时的 UDP 广播兜底
 [repo]
 path = "D:/models"       # 模型仓库目录（默认 ~/.bicycle/repo）
 max_size_gb = 200        # 下载总量软配额
+# local_dirs = ["D:/models-local", "/mnt/models"]  # 下载模型时优先从这些本地目录复制（<dir>/<模型id>/<文件名>）
 
 [worker]
 default_ctx = 8192       # 默认上下文长度
 switch_busy_policy = "drain"  # 切换模型时处理进行中的请求：drain | cancel | queue
+
+[pairing]
+# 发现式首次配对的策略：
+#   ask   - 在 PC 控制台弹窗确认（默认，桌面控制台）
+#   allow - 自动同意（无控制台的可信部署）
+#   deny  - 禁止发现式配对（只用扫码/配对链接）
+# approval = "ask"
+# approval_timeout_secs = 120   # 手机等待确认的最长时间（ask 时）
 
 [local_worker]
 enabled = true           # PC 自己也作为 worker 参与推理

@@ -11,6 +11,8 @@ use std::{
 };
 
 use bicycle_protocol::{
+    config::{KvType, LoadConfig},
+    session::DedupeWindow,
     v1::{
         Backend, Capabilities, DeviceStatus, Heartbeat, Hello, RepoModels, RouterMessage,
         RuntimeState, WorkerMessage, router_client::RouterClient, router_message, worker_message,
@@ -44,6 +46,9 @@ pub const RUNNER_QUEUE: usize = 4;
 /// Reconnect backoff bounds when the session drops.
 pub const RECONNECT_MIN: Duration = Duration::from_secs(1);
 pub const RECONNECT_MAX: Duration = Duration::from_secs(30);
+/// Retried request ids remembered (protocol §7.3: 256 ids / 10 minutes).
+pub const DEDUPE_CAPACITY: usize = 256;
+pub const DEDUPE_TTL: Duration = Duration::from_secs(600);
 
 /// Snapshot of the worker's link to the router, for the UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -152,6 +157,12 @@ pub struct SessionConfig {
     pub device_token: String,
     /// Short-lived secret from the QR code (first contact only).
     pub pairing_secret: String,
+    /// The endpoint was adopted from LAN discovery rather than the QR code or
+    /// a pasted link; the router may ask its console to approve the pairing.
+    pub discovered: bool,
+    /// Ask to pair without a pairing secret: the router's console confirms
+    /// the device instead (discovery pairing only).
+    pub pair_request: bool,
     /// TLS certificate fingerprint to pin; `None` connects in plaintext.
     pub tls_fingerprint: Option<String>,
     pub client_name: String,
@@ -202,6 +213,8 @@ impl SessionConfig {
             device_id: device_id.into(),
             device_token: device_token.into(),
             pairing_secret: String::new(),
+            discovered: false,
+            pair_request: false,
             tls_fingerprint: None,
             client_name: client_name.into(),
             device: DeviceProfile::default(),
@@ -245,6 +258,8 @@ pub struct Session {
     store: Option<Arc<Mutex<ModelStore>>>,
     /// Models installed on the phone (config value plus completed syncs).
     installed: Arc<Mutex<Vec<String>>>,
+    /// Recently handled request ids: a retry is answered, not re-run.
+    dedupe: DedupeWindow,
     /// Cancellation tokens of in-flight syncs, keyed by request id.
     sync_cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
     /// Model id of the sync task in flight; only one sync runs at a time
@@ -292,6 +307,7 @@ impl Session {
             runner: RunnerHandle::spawn(engine, RUNNER_QUEUE),
             store,
             installed,
+            dedupe: DedupeWindow::new(DEDUPE_CAPACITY, DEDUPE_TTL),
             sync_cancels: Arc::new(Mutex::new(HashMap::new())),
             syncing: Arc::new(Mutex::new(None)),
             link: LinkStatus::default(),
@@ -333,7 +349,7 @@ impl Session {
                 Err(err) => {
                     // Kept for the UI even when this attempt is the last one.
                     self.link.failed(&err.to_string());
-                    if !self.config.reconnect {
+                    if !self.config.reconnect || is_permanent(&err) {
                         return Err(err);
                     }
                     // A session that was healthy long enough restarts the
@@ -370,6 +386,8 @@ impl Session {
                 client_nonce: nonce(),
                 pairing_secret: self.config.pairing_secret.clone(),
                 device_token: self.config.device_token.clone(),
+                discovered: self.config.discovered,
+                pair_request: self.config.pair_request,
                 caps: Some(self.capabilities()),
             })))
             .await
@@ -381,7 +399,7 @@ impl Session {
         let (heartbeat_secs, issued_token) = self.handshake(&mut inbound).await?;
         self.link.connected();
         if let Some(token) = issued_token {
-            self.persist_device_token(&token);
+            self.adopt_issued_token(&token);
         }
 
         let heartbeat = tokio::spawn(heartbeat_loop(
@@ -480,6 +498,15 @@ impl Session {
         Ok((ack.heartbeat_secs, issued))
     }
 
+    /// Adopt the token minted on first contact: persist it for the next start
+    /// and use it for reconnects in this process. The pairing secret is spent
+    /// once the router issues a token, so it must not be sent again.
+    fn adopt_issued_token(&mut self, token: &str) {
+        self.config.device_token = token.to_owned();
+        self.config.pairing_secret.clear();
+        self.persist_device_token(token);
+    }
+
     /// Store the token minted on first contact so the next start reconnects
     /// without the (already rotated) pairing secret.
     fn persist_device_token(&self, token: &str) {
@@ -525,6 +552,24 @@ impl Session {
                 },
             };
             let request_id = message.request_id;
+            // A retried request must not run twice (sync/load/switch are not
+            // idempotent on the worker). Stop frames reuse the target's id,
+            // so they are exempt; the retry is answered and dropped.
+            let is_stop = matches!(message.body, Some(router_message::Body::Stop(_)));
+            if !is_stop
+                && !request_id.is_empty()
+                && self.dedupe.check(&request_id, std::time::Instant::now())
+            {
+                send_error(
+                    out_tx,
+                    &request_id,
+                    bicycle_protocol::v1::ErrorCode::Protocol,
+                    "duplicate request id",
+                    false,
+                )
+                .await;
+                continue;
+            }
             match message.body {
                 Some(router_message::Body::Generate(request)) => {
                     if self.runner.is_switching() {
@@ -575,11 +620,11 @@ impl Session {
                     }
                 }
                 Some(router_message::Body::Load(load)) => {
-                    let n_ctx = load.options.map(|o| o.n_ctx).unwrap_or(0);
+                    let options = load_config(load.options);
                     let model_id = load.model_id;
                     if let Err(err) = self
                         .runner
-                        .load(request_id.clone(), model_id.clone(), n_ctx, out_tx.clone())
+                        .load_with_options(request_id.clone(), model_id.clone(), options, out_tx.clone())
                         .await
                     {
                         send_dispatch_error(out_tx, &request_id, &err).await;
@@ -672,6 +717,14 @@ impl Session {
                 Some(router_message::Body::DeleteModel(request)) => match &self.store {
                     Some(store) => {
                         let model_id = request.model_id;
+                        // The store record may still say Present between
+                        // spawning a sync and its first write: the in-memory
+                        // marker is the authoritative one.
+                        let syncing = self
+                            .syncing
+                            .lock()
+                            .expect("syncing model poisoned")
+                            .clone();
                         if !bicycle_protocol::manifest::is_valid_id(&model_id) {
                             send_error(
                                 out_tx,
@@ -692,13 +745,15 @@ impl Session {
                                 false,
                             )
                             .await;
-                        } else if store
-                            .lock()
-                            .expect("model store poisoned")
-                            .get(&model_id)
-                            .is_some_and(|record| {
-                                record.state == bicycle_protocol::state::DiskState::Syncing
-                            })
+                        } else if syncing.as_deref() == Some(model_id.as_str())
+                            || store
+                                .lock()
+                                .expect("model store poisoned")
+                                .get(&model_id)
+                                .is_some_and(|record| {
+                                    record.state
+                                        == bicycle_protocol::state::DiskState::Syncing
+                                })
                         {
                             send_error(
                                 out_tx,
@@ -780,7 +835,21 @@ impl Session {
                     )
                     .await;
                 }
-                None => {}
+                // prost drops unknown oneof variants: a request id with no
+                // body is a request from a newer router. Answer it instead of
+                // letting the peer wait forever; session frames stay ignored.
+                None => {
+                    if !request_id.is_empty() {
+                        send_error(
+                            out_tx,
+                            &request_id,
+                            bicycle_protocol::v1::ErrorCode::Protocol,
+                            "unsupported request",
+                            false,
+                        )
+                        .await;
+                    }
+                }
             }
         }
     }
@@ -931,10 +1000,29 @@ fn nonce() -> Vec<u8> {
     nonce.to_vec()
 }
 
+/// Errors that reconnecting cannot fix: a bad endpoint, credentials or a
+/// protocol mismatch. Retrying forever would hide the real problem from the
+/// UI and hammer the router.
+fn is_permanent(err: &SessionError) -> bool {
+    match err {
+        SessionError::Config(_) => true,
+        SessionError::Status(status) => matches!(
+            status.code(),
+            tonic::Code::Unauthenticated
+                | tonic::Code::PermissionDenied
+                | tonic::Code::FailedPrecondition
+                | tonic::Code::InvalidArgument
+                | tonic::Code::Unimplemented
+        ),
+        SessionError::Handshake(_)
+        | SessionError::Transport(_)
+        | SessionError::Disconnected => false,
+    }
+}
+
 /// Reconnect delay with ±20% jitter, so a fleet of phones does not retry in
 /// lockstep after the router restarts.
-fn jittered(delay: Duration) -> Duration {
-    use rand::Rng as _;
+fn jittered(delay: Duration) -> Duration {    use rand::Rng as _;
     let millis = delay.as_millis() as u64;
     if millis == 0 {
         return delay;
@@ -964,22 +1052,67 @@ fn now_ms() -> u64 {
     bicycle_protocol::time::now_unix_ms().max(0) as u64
 }
 
+/// Map the wire load options to the engine config.
+///
+/// Zero/false values mean "no override": the worker keeps its own tuning
+/// (the app's thread, KV and load-mode settings).
+fn load_config(options: Option<bicycle_protocol::v1::LoadOptions>) -> LoadConfig {
+    use bicycle_protocol::v1;
+
+    let mut config = LoadConfig::no_overrides();
+    let Some(options) = options else {
+        return config;
+    };
+    config.n_ctx = options.n_ctx;
+    config.n_threads = options.n_threads;
+    config.n_gpu_layers = options.n_gpu_layers;
+    config.kv_type = match v1::KvType::try_from(options.kv_type) {
+        Ok(v1::KvType::F16) => KvType::F16,
+        Ok(v1::KvType::Q80) => KvType::Q8_0,
+        Ok(v1::KvType::Q40) => KvType::Q4_0,
+        _ => KvType::Unspecified,
+    };
+    config.use_mmap = options.use_mmap;
+    config.use_mlock = options.use_mlock;
+    config
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn issued_device_token_is_persisted() {
-        let dir = std::env::temp_dir().join(format!("bicycle-token-{}", std::process::id()));
+    fn issued_device_token_is_adopted_and_persisted() {        let dir = std::env::temp_dir().join(format!("bicycle-token-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut config = SessionConfig::new("http://127.0.0.1:1", "phone-1", "", "Pixel");
         config.device_token_file = Some(dir.join("nested/device_token"));
+        config.pairing_secret = "spent-secret".into();
 
-        let session = Session::new(config, Box::new(crate::engine::MockEngine::default()));
-        session.persist_device_token("deadbeef");
+        let mut session = Session::new(config, Box::new(crate::engine::MockEngine::default()));
+        session.adopt_issued_token("deadbeef");
+        // A reconnect in the same process must use the issued token, not the
+        // pairing secret that the router already rotated away.
+        assert_eq!(session.config.device_token, "deadbeef");
+        assert!(session.config.pairing_secret.is_empty());
         let saved = std::fs::read_to_string(dir.join("nested/device_token")).unwrap();
         assert_eq!(saved, "deadbeef");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn permanent_errors_stop_the_reconnect_loop() {
+        assert!(is_permanent(&SessionError::Config("bad endpoint".into())));
+        assert!(is_permanent(&SessionError::Status(
+            tonic::Status::unauthenticated("invalid device token"),
+        )));
+        assert!(is_permanent(&SessionError::Status(
+            tonic::Status::failed_precondition("protocol version mismatch"),
+        )));
+        // Transient failures keep retrying.
+        assert!(!is_permanent(&SessionError::Status(
+            tonic::Status::unavailable("router restarting"),
+        )));
+        assert!(!is_permanent(&SessionError::Disconnected));
     }
 
     fn store_with_model(name: &str, active: Option<&str>) -> PathBuf {

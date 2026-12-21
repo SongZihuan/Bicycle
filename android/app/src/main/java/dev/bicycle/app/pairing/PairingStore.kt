@@ -32,6 +32,23 @@ class PairingStore(context: Context) {
             ?: ""
         set(value) = prefs.edit().putString(KEY_TOKEN, value).apply()
 
+    /**
+     * True when the current endpoint was adopted from LAN discovery rather
+     * than a scanned/pasted pairing payload. The router may ask its console
+     * to approve such a first-time pairing.
+     */
+    var pairingViaDiscovery: Boolean
+        get() = prefs.getBoolean(KEY_DISCOVERED, false)
+        set(value) = prefs.edit().putBoolean(KEY_DISCOVERED, value).apply()
+
+    /**
+     * True when the worker should ask the router to pair it without a secret
+     * (the router console confirms the device instead).
+     */
+    var pairRequest: Boolean
+        get() = prefs.getBoolean(KEY_PAIR_REQUEST, false)
+        set(value) = prefs.edit().putBoolean(KEY_PAIR_REQUEST, value).apply()
+
     /** Path handed to the Rust session so it can save the issued token. */
     fun tokenPath(): String = tokenFile.absolutePath
 
@@ -88,6 +105,8 @@ class PairingStore(context: Context) {
             .remove(KEY_ROUTER_NAME)
             .remove(KEY_ROUTER_ID)
             .remove(KEY_WANTS_RUNNING)
+            .remove(KEY_DISCOVERED)
+            .remove(KEY_PAIR_REQUEST)
             .apply()
         tokenFile.delete()
     }
@@ -119,5 +138,7 @@ class PairingStore(context: Context) {
         const val KEY_DEVICE_ID = "device_id"
         const val KEY_WANTS_RUNNING = "wants_running"
         const val KEY_AUTO_START = "auto_start"
+        const val KEY_DISCOVERED = "pairing_via_discovery"
+        const val KEY_PAIR_REQUEST = "pair_request"
     }
 }

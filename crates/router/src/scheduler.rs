@@ -36,8 +36,13 @@ pub struct WorkerInfo {
     pub backend: Backend,
     /// Relative compute score, `1.0` = baseline phone.
     pub compute_factor: f32,
-    /// A model load/switch is in progress; new requests must not be placed.
-    pub switching: bool,
+    /// Model load/switch operations in progress; new requests must not be
+    /// placed while it is non-zero.
+    ///
+    /// Shared with the [`SwitchGuard`]s handed to callers, so the count is
+    /// updated without the scheduler lock and survives a dropped future.
+    #[serde(skip)]
+    pub switching: Arc<AtomicU32>,
     /// Requests placed on this worker that have not finished yet.
     ///
     /// Shared with the [`WorkerLease`]s handed to dispatchers, so it is
@@ -58,6 +63,19 @@ impl Drop for WorkerLease {
     }
 }
 
+/// Marks a worker as switching for as long as it lives; releases on drop,
+/// including when the request is cancelled or panics mid-load.
+#[derive(Debug)]
+pub struct SwitchGuard {
+    switching: Arc<AtomicU32>,
+}
+
+impl Drop for SwitchGuard {
+    fn drop(&mut self) {
+        self.switching.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl WorkerInfo {
     pub fn new(device_id: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
@@ -72,9 +90,14 @@ impl WorkerInfo {
             tokens_per_sec: 10.0,
             backend: Backend::Cpu,
             compute_factor: 1.0,
-            switching: false,
+            switching: Arc::new(AtomicU32::new(0)),
             inflight: Arc::new(AtomicU32::new(0)),
         }
+    }
+
+    /// A model load/switch is in progress on this worker.
+    pub fn is_switching(&self) -> bool {
+        self.switching.load(Ordering::Relaxed) > 0
     }
 
     /// The model is on this worker's disk (it may still need a load).
@@ -171,10 +194,15 @@ impl Scheduler {
     }
 
     /// Mark a worker as loading/switching, which removes it from routing.
-    pub fn set_switching(&mut self, device_id: &str, switching: bool) {
-        if let Some(worker) = self.workers.get_mut(device_id) {
-            worker.switching = switching;
-        }
+    ///
+    /// The reservation lasts until the returned guard drops, so a cancelled
+    /// request cannot leave the worker unroutable.
+    pub fn begin_switch(&self, device_id: &str) -> Option<SwitchGuard> {
+        let worker = self.workers.get(device_id)?;
+        worker.switching.fetch_add(1, Ordering::Relaxed);
+        Some(SwitchGuard {
+            switching: worker.switching.clone(),
+        })
     }
 
     /// Reserve one request slot on `device_id`.
@@ -199,6 +227,23 @@ impl Scheduler {
         self.route_excluding(req, &[])
     }
 
+    /// Like [`Scheduler::route_excluding`], but when the placement needs a
+    /// model load the worker is reserved for the switch in the same lock
+    /// acquisition, so no second request can slip in before the load starts.
+    pub fn route_and_hold_switch(
+        &mut self,
+        req: &RouteRequest,
+        excluded: &[String],
+    ) -> Result<(RouteDecision, Option<SwitchGuard>), RouteError> {
+        let decision = self.route_excluding(req, excluded)?;
+        let guard = if decision.needs_load {
+            self.begin_switch(&decision.device_id)
+        } else {
+            None
+        };
+        Ok((decision, guard))
+    }
+
     /// Like [`Scheduler::route`], but never picks a device in `excluded`
     /// (used to retry a request on another worker).
     pub fn route_excluding(
@@ -218,7 +263,7 @@ impl Scheduler {
         let healthy: Vec<&WorkerInfo> = capable
             .iter()
             .copied()
-            .filter(|w| w.is_healthy() && !w.switching)
+            .filter(|w| w.is_healthy() && !w.is_switching())
             .collect();
         if healthy.is_empty() {
             let reason = if capable.iter().any(|w| w.is_healthy()) {
@@ -474,7 +519,7 @@ mod tests {
     fn switching_workers_are_skipped() {
         let mut s = Scheduler::default();
         s.upsert_worker(worker("a", "m1", 0, 1.0));
-        s.set_switching("a", true);
+        let guard = s.begin_switch("a").unwrap();
         assert_eq!(
             s.route(&req("s1", "m1")),
             Err(RouteError::AllWorkersBusy("m1".into()))
@@ -482,8 +527,39 @@ mod tests {
 
         s.upsert_worker(worker("b", "m1", 0, 1.0));
         assert_eq!(s.route(&req("s1", "m1")).unwrap().device_id, "b");
-        s.set_switching("a", false);
+        drop(guard);
         assert_eq!(s.route(&req("s2", "m1")).unwrap().device_id, "a");
+    }
+
+    #[test]
+    fn route_and_hold_switch_reserves_the_worker() {
+        let mut s = Scheduler::default();
+        let mut w = worker("a", "m1", 0, 1.0);
+        w.active_model = None;
+        s.upsert_worker(w);
+
+        let (decision, guard) = s.route_and_hold_switch(&req("s1", "m1"), &[]).unwrap();
+        assert!(decision.needs_load);
+        assert!(guard.is_some());
+        // A second request cannot slip in while the load is running.
+        assert_eq!(
+            s.route(&req("s2", "m1")),
+            Err(RouteError::AllWorkersBusy("m1".into()))
+        );
+        drop(guard);
+        assert!(s.route(&req("s2", "m1")).is_ok());
+    }
+
+    #[test]
+    fn a_switch_guard_releases_the_worker_when_dropped() {
+        let mut s = Scheduler::default();
+        s.upsert_worker(worker("a", "m1", 0, 1.0));
+        let guard = s.begin_switch("a").unwrap();
+        let second = s.begin_switch("a").unwrap();
+        drop(guard);
+        assert!(s.worker("a").unwrap().is_switching(), "one reservation is still held");
+        drop(second);
+        assert!(!s.worker("a").unwrap().is_switching());
     }
 
     #[test]

@@ -55,13 +55,14 @@ fn write_model(root: &Path, id: &str) {
     .unwrap();
 }
 
-fn state(dir: &Path) -> AppState {
+async fn state(dir: &Path) -> AppState {
     let config = RouterConfig {
         bind: "127.0.0.1".into(),
         data_dir: dir.to_path_buf(),
         repo: RepoConfig {
             path: dir.join("repo"),
             max_size_gb: 1,
+            local_dirs: Vec::new(),
         },
         ..RouterConfig::default()
     };
@@ -78,7 +79,7 @@ fn state(dir: &Path) -> AppState {
         scheduler: Arc::new(tokio::sync::Mutex::new(Scheduler::default())),
         pairing: Arc::new(PairingManager::load_or_create(dir, "Test-PC").unwrap()),
         api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
-        sessions: Arc::new(SessionStore::open_in_memory().unwrap()),
+        sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     }
@@ -122,7 +123,7 @@ async fn call(
 #[tokio::test]
 async fn v1_requires_api_key() {
     let dir = temp_dir("auth");
-    let mut app_state = state(&dir);
+    let mut app_state = state(&dir).await;
     Arc::get_mut(&mut app_state.config).unwrap().api.key = Some("sk-test".into());
     let app = build_router(app_state);
 
@@ -147,7 +148,7 @@ async fn v1_requires_api_key() {
 #[tokio::test]
 async fn v1_falls_back_to_auth_token() {
     let dir = temp_dir("fallback");
-    let mut app_state = state(&dir);
+    let mut app_state = state(&dir).await;
     Arc::get_mut(&mut app_state.config).unwrap().auth_token = Some("lan-token".into());
     let app = build_router(app_state);
 
@@ -162,7 +163,7 @@ async fn v1_falls_back_to_auth_token() {
 #[tokio::test]
 async fn v1_models_lists_only_usable_models_by_default() {
     let dir = temp_dir("models-filter");
-    let app = build_router(state(&dir));
+    let app = build_router(state(&dir).await);
 
     // No worker is connected, so nothing is usable by default.
     let (status, body) = call(&app, "GET", "/v1/models", None, None).await;
@@ -196,7 +197,7 @@ async fn v1_models_lists_only_usable_models_by_default() {
 #[tokio::test]
 async fn v1_validates_parameters_and_model() {
     let dir = temp_dir("validate");
-    let app = build_router(state(&dir));
+    let app = build_router(state(&dir).await);
 
     let chat = |body: Value| {
         let app = app.clone();

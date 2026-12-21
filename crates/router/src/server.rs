@@ -7,6 +7,7 @@
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -54,7 +55,8 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
     );
     let repo = Arc::new(repo);
     let downloads = DownloadManager::new(repo.clone(), config.repo.max_size_gb)
-        .context("start model downloader")?;
+        .context("start model downloader")?
+        .with_local_dirs(config.repo.local_dirs.clone());
 
     let registry = DeviceRegistry::load(config.data_dir.join("devices.json"))
         .context("load device registry")?;
@@ -139,7 +141,11 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
         base_url: format!("http://{}:{}", advertise_host, config.port),
     };
     let worker_link = WorkerLink::new(pairing.clone(), registry.clone(), scheduler.clone())
-        .with_model_pull(model_pull);
+        .with_model_pull(model_pull)
+        .with_pairing_approval(
+            config.pairing.approval,
+            Duration::from_secs(config.pairing.approval_timeout_secs.max(5)),
+        );
     let workers = worker_link.connections.clone();
     let worker_addr: SocketAddr = format!("{}:{}", config.bind, config.worker_port)
         .parse()
@@ -181,7 +187,9 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
         .parse()
         .context("invalid bind address")?;
     let sessions = Arc::new(
-        SessionStore::open(config.data_dir.join(DB_FILE)).context("open session history")?,
+        SessionStore::open(config.data_dir.join(DB_FILE))
+            .await
+            .context("open session history")?,
     );
     let state = AppState {
         config: Arc::new(config),

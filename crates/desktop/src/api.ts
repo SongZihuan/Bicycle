@@ -12,6 +12,7 @@ import type {
   LogPage,
   Overview,
   PairingInfo,
+  PairingRequest,
   SessionDetail,
   SessionPage,
   SessionStreamEvent,
@@ -27,6 +28,21 @@ interface Access {
 }
 
 let cached: Access | null = null;
+
+/**
+ * Last known router endpoint, for non-fetch consumers such as `<img>` URLs.
+ *
+ * `getAccess` fills the cache on the first API call (the UI always loads the
+ * overview before rendering models); the localStorage fallback covers a
+ * browser-only dev session.
+ */
+export function routerEndpoint(): string {
+  return (
+    cached?.endpoint ??
+    localStorage.getItem("bicycle.endpoint") ??
+    "http://127.0.0.1:8443"
+  );
+}
 
 /**
  * Where the router API lives and the pairing token that guards `/control/*`.
@@ -86,6 +102,15 @@ export const fetchPairing = () => controlFetch<PairingInfo>("/control/pairing");
 
 export const rotatePairing = () =>
   controlFetch<PairingInfo>("/control/pairing/rotate", { method: "POST" });
+
+export const fetchPairingRequests = () =>
+  controlFetch<PairingRequest[]>("/control/pairing/requests");
+
+export const decidePairingRequest = (id: string, approve: boolean) =>
+  controlFetch<{ id: string; approved: boolean }>(
+    `/control/pairing/requests/${encodeURIComponent(id)}`,
+    { method: "POST", body: JSON.stringify({ approve }) },
+  );
 
 // --------------------------------------------------------------- api keys
 

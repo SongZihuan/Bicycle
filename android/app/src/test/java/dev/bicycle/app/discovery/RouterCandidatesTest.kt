@@ -1,67 +1,56 @@
 package dev.bicycle.app.discovery
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RouterCandidatesTest {
     private fun candidate(
-        endpoint: String,
-        routerId: String = "",
-    ) = RouterCandidate(
-        name = "Dev-PC",
-        endpoint = endpoint,
-        routerId = routerId,
-        fingerprint = "",
-        protocolVersion = 1,
-    )
+        name: String = "PC",
+        endpoint: String = "http://192.168.1.10:8444",
+        routerId: String = "r1",
+        fingerprint: String = "sha256:aa",
+        protocolVersion: Int = 2,
+    ) = RouterCandidate(name, endpoint, routerId, fingerprint, protocolVersion)
 
     @Test
-    fun appends_unknown_routers() {
-        val list = RouterCandidates.merge(emptyList(), candidate("http://10.0.0.1:8444", "r1"))
-        val merged = RouterCandidates.merge(list, candidate("http://10.0.0.2:8444", "r2"))
-        assertEquals(2, merged.size)
-        assertEquals(listOf("r1", "r2"), merged.map { it.routerId })
+    fun merges_by_router_id_and_keeps_the_freshest_endpoint() {
+        val first = candidate()
+        val moved = candidate(endpoint = "http://192.168.1.11:8444")
+        val list = RouterCandidates.merge(listOf(first), moved)
+        assertEquals(1, list.size)
+        assertEquals("http://192.168.1.11:8444", list[0].endpoint)
     }
 
     @Test
-    fun repeated_report_updates_instead_of_duplicating() {
-        val first = candidate("http://10.0.0.1:8444", "r1")
-        val list = RouterCandidates.merge(emptyList(), first)
-        val merged = RouterCandidates.merge(list, first)
-        assertEquals(1, merged.size)
-        assertEquals(first, merged.single())
+    fun a_resolve_without_txt_does_not_erase_identity() {
+        val known = candidate()
+        val bare = candidate(routerId = "", fingerprint = "", protocolVersion = 0, name = "")
+        val list = RouterCandidates.merge(listOf(known), bare)
+        assertEquals(1, list.size)
+        assertEquals("r1", list[0].routerId)
+        assertEquals("sha256:aa", list[0].fingerprint)
+        assertEquals(2, list[0].protocolVersion)
+        assertEquals("PC", list[0].name)
     }
 
     @Test
-    fun same_router_at_a_new_address_replaces_the_old_endpoint() {
-        val list = RouterCandidates.merge(
-            emptyList(),
-            candidate("http://10.0.0.1:8444", "r1"),
-        )
-        // DHCP moved the PC: same identity, new address.
-        val moved = candidate("http://10.0.0.9:8444", "r1")
-        val merged = RouterCandidates.merge(list, moved)
-        assertEquals(1, merged.size)
-        assertEquals("http://10.0.0.9:8444", merged.single().endpoint)
+    fun distinct_routers_are_appended_and_removable() {
+        val a = candidate()
+        val b = candidate(endpoint = "http://192.168.1.20:8444", routerId = "r2")
+        val list = RouterCandidates.merge(RouterCandidates.merge(emptyList(), a), b)
+        assertEquals(2, list.size)
+        assertFalse(RouterCandidates.sameRouter(a, b))
+        assertEquals(1, RouterCandidates.remove(list, a).size)
+        assertFalse(RouterCandidates.remove(list, a).any { it.endpoint == a.endpoint })
     }
 
     @Test
-    fun endpoints_are_matched_when_the_id_is_unknown() {
-        val list = RouterCandidates.merge(emptyList(), candidate("http://10.0.0.1:8444"))
-        val merged = RouterCandidates.merge(
-            list,
-            candidate("http://10.0.0.1:8444", "r1"),
-        )
-        assertEquals(1, merged.size)
-        assertEquals("r1", merged.single().routerId)
-    }
-
-    @Test
-    fun remove_drops_only_the_retracted_endpoint() {
-        val a = candidate("http://10.0.0.1:8444", "r1")
-        val b = candidate("http://10.0.0.2:8444", "r2")
-        val list = listOf(a, b)
-        assertEquals(listOf(b), RouterCandidates.remove(list, a))
-        assertEquals(list, RouterCandidates.remove(list, candidate("http://10.0.0.3:8444")))
+    fun same_router_falls_back_to_the_endpoint() {
+        val a = candidate(routerId = "")
+        val b = candidate(routerId = "")
+        assertTrue(RouterCandidates.sameRouter(a, b))
+        assertFalse(RouterCandidates.sameRouter(a, b.copy(endpoint = "http://192.168.1.30:8444")))
     }
 }

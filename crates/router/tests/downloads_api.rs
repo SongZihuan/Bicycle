@@ -114,6 +114,7 @@ async fn download_lifecycle_over_the_control_api() {
         repo: RepoConfig {
             path: dir.join("repo"),
             max_size_gb: 1,
+            local_dirs: Vec::new(),
         },
         ..RouterConfig::default()
     };
@@ -133,7 +134,7 @@ async fn download_lifecycle_over_the_control_api() {
         scheduler: Arc::new(tokio::sync::Mutex::new(Scheduler::default())),
         pairing,
         api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
-        sessions: Arc::new(SessionStore::open_in_memory().unwrap()),
+        sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });

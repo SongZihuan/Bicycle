@@ -509,7 +509,7 @@ message DeviceStatus {
 
 | 层面 | 措施 |
 |---|---|
-| 传输 | TLS，自签 CA，证书指纹固定（pinning） |
+| 传输 | worker gRPC 链路：TLS，自签 CA，证书指纹固定（pinning）；HTTP API 面为局域网明文（已决，不启用 TLS） |
 | 设备身份 | 每设备一对密钥/证书，指纹写入注册表 |
 | 鉴权 | 配对时生成 Bearer token，Hello 时校验 |
 | 重放 | nonce 挑战应答 |

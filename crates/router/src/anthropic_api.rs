@@ -85,6 +85,7 @@ pub async fn messages(
         match state
             .sessions
             .history(&session_id, chat::MAX_HISTORY_MESSAGES)
+            .await
         {
             Ok(recent) => {
                 let messages = std::mem::take(&mut worker_request.messages);
@@ -115,7 +116,7 @@ pub async fn messages(
                 "error",
                 None,
                 Some(&err.to_string()),
-            );
+            ).await;
             return chat_error_response(err);
         }
     };
@@ -240,7 +241,7 @@ async fn collect(
                 break (Usage::new(usage.prompt_tokens, usage.completion_tokens), reason, None);
             }
             PumpEvent::Failed { code, message } => {
-                recorder.finish(&text, MessageStatus::Error, "error", None, Some(&message));
+                recorder.finish(&text, MessageStatus::Error, "error", None, Some(&message)).await;
                 return Err(worker_error(code, message));
             }
             PumpEvent::Timeout => {
@@ -250,7 +251,7 @@ async fn collect(
                     "timeout",
                     None,
                     Some("worker_timeout"),
-                );
+                ).await;
                 return Err(api_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "api_error",
@@ -264,7 +265,7 @@ async fn collect(
                     "error",
                     None,
                     Some("worker_disconnected"),
-                );
+                ).await;
                 return Err(api_error(
                     StatusCode::BAD_GATEWAY,
                     "api_error",
@@ -287,7 +288,7 @@ async fn collect(
 
     let finish = finish_name(stop_reason);
     let record_usage = openai_usage(usage);
-    recorder.finish(&text, MessageStatus::Complete, finish, Some(record_usage), None);
+    recorder.finish(&text, MessageStatus::Complete, finish, Some(record_usage), None).await;
     Ok(Completion {
         text,
         usage,
@@ -384,7 +385,7 @@ fn stream_response(
                                 "cancelled",
                                 None,
                                 None,
-                            );
+                            ).await;
                             break;
                         }
                     }
@@ -545,7 +546,7 @@ async fn finish_stream(
     }
     let finish = finish_name(stop_reason);
     let record_usage = openai_usage(usage);
-    recorder.finish(emitted, MessageStatus::Complete, finish, Some(record_usage), None);
+    recorder.finish(emitted, MessageStatus::Complete, finish, Some(record_usage), None).await;
     let _ = send_event(
         tx,
         &StreamEvent::MessageDelta {
@@ -574,7 +575,7 @@ async fn fail_stream(
     if *block_open {
         let _ = send_event(tx, &StreamEvent::ContentBlockStop { index: 0 }).await;
     }
-    recorder.finish(emitted, MessageStatus::Error, "error", None, Some(record_error));
+    recorder.finish(emitted, MessageStatus::Error, "error", None, Some(record_error)).await;
     let _ = send_event(
         tx,
         &StreamEvent::Error {

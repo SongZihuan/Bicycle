@@ -12,8 +12,8 @@ use bicycle_protocol::v1::{
     router_message, worker_message,
 };
 use bicycle_router::{
-    pairing::PairingManager, registry::DeviceRegistry, scheduler::Scheduler,
-    worker_link::WorkerLink,
+    config::PairingApproval, pairing::PairingManager, registry::DeviceRegistry,
+    scheduler::Scheduler, worker_link::WorkerLink,
 };
 use tokio::sync::Mutex;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -81,6 +81,8 @@ async fn handshake_status_heartbeat_disconnect() {
         client_nonce: vec![1],
         pairing_secret: String::new(),
         device_token: "wrong".into(),
+        discovered: false,
+        pair_request: false,
         caps: None,
     })))
     .await
@@ -102,6 +104,8 @@ async fn handshake_status_heartbeat_disconnect() {
         client_nonce: vec![2],
         pairing_secret,
         device_token: String::new(),
+        discovered: false,
+        pair_request: false,
         caps: Some(Capabilities {
             platform: "android".into(),
             os_version: "Android 14 (SDK 34)".into(),
@@ -189,6 +193,137 @@ async fn handshake_status_heartbeat_disconnect() {
     drop(tx);
     wait_for(|| async { !connections.is_online("phone-1").await }).await;
     assert!(scheduler.lock().await.worker("phone-1").is_none());
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn first_time_pairing_waits_for_console_approval() {
+    let dir = temp_dir("approval");
+    let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
+    let registry = Arc::new(std::sync::Mutex::new(
+        DeviceRegistry::load(dir.join("devices.json")).unwrap(),
+    ));
+    let scheduler = Arc::new(Mutex::new(Scheduler::default()));
+    let link = WorkerLink::new(pairing.clone(), registry.clone(), scheduler)
+        .with_pairing_approval(PairingApproval::Ask, Duration::from_secs(5));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(link.into_server())
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+
+    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = RouterClient::new(channel);
+
+    // One Hello on a fresh stream; the secret is read when the frame is built.
+    let hello = |nonce: u8, discovered: bool| {
+        let secret = pairing.pairing_secret().0;
+        WorkerMessage::session(worker_message::Body::Hello(Hello {
+            device_id: "phone-1".into(),
+            client_name: "Pixel".into(),
+            protocol_version: bicycle_protocol::version::PROTOCOL_VERSION,
+            client_nonce: vec![nonce],
+            pairing_secret: secret,
+            device_token: String::new(),
+            discovered,
+            pair_request: false,
+            caps: None,
+        }))
+    };
+    let decide = |approve: bool| {
+        let approvals = pairing.approvals().clone();
+        tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while approvals.list().is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no approval request appeared"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let id = approvals.list()[0].id.clone();
+            assert!(approvals.decide(&id, approve));
+        })
+    };
+
+    // A scanned/pasted pairing is not gated: the QR already was the
+    // confirmation, so no approval request appears.
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tx.send(hello(1, false)).await.unwrap();
+    let response = client
+        .connect(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap();
+    let ack = response.into_inner().message().await.unwrap().unwrap();
+    let Some(router_message::Body::HelloAck(ack)) = ack.body else {
+        panic!("expected hello ack");
+    };
+    assert!(!ack.issued_device_token.is_empty());
+    assert!(pairing.approvals().list().is_empty());
+
+    // A discovered router waits for the console: a rejection closes the
+    // stream and keeps the (freshly rotated) QR secret usable.
+    let secret = pairing.pairing_secret().0;
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tx.send(hello(2, true)).await.unwrap();
+    decide(false);
+    let status = client
+        .connect(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    assert_eq!(pairing.pairing_secret().0, secret);
+
+    // Approval issues the per-device token and rotates the secret.
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tx.send(hello(3, true)).await.unwrap();
+    decide(true);
+    let response = client
+        .connect(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap();
+    let ack = response.into_inner().message().await.unwrap().unwrap();
+    let Some(router_message::Body::HelloAck(ack)) = ack.body else {
+        panic!("expected hello ack");
+    };
+    assert!(!ack.issued_device_token.is_empty());
+    assert_ne!(pairing.pairing_secret().0, secret, "secret is single use");
+
+    // A phone without any QR secret can still pair: the console confirms it.
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tx.send(WorkerMessage::session(worker_message::Body::Hello(Hello {
+        device_id: "phone-2".into(),
+        client_name: "Tablet".into(),
+        protocol_version: bicycle_protocol::version::PROTOCOL_VERSION,
+        client_nonce: vec![4],
+        pairing_secret: String::new(),
+        device_token: String::new(),
+        discovered: true,
+        pair_request: true,
+        caps: None,
+    })))
+    .await
+    .unwrap();
+    decide(true);
+    let response = client
+        .connect(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap();
+    let ack = response.into_inner().message().await.unwrap().unwrap();
+    let Some(router_message::Body::HelloAck(ack)) = ack.body else {
+        panic!("expected hello ack");
+    };
+    assert!(!ack.issued_device_token.is_empty());
 
     std::fs::remove_dir_all(dir).unwrap();
 }

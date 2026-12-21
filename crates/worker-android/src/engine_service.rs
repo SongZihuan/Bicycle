@@ -125,7 +125,11 @@ pub extern "system" fn Java_dev_bicycle_app_NativeEngine_load(
     };
     let mut engine = engine.lock().expect("engine poisoned");
     engine.set_tuning(tuning);
-    if let Err(err) = engine.load(&model_id, n_ctx.max(0) as u32) {
+    let load = bicycle_protocol::config::LoadConfig {
+        n_ctx: n_ctx.max(0) as u32,
+        ..bicycle_protocol::config::LoadConfig::no_overrides()
+    };
+    if let Err(err) = engine.load(&model_id, &load) {
         throw(&mut env, &err.to_string());
     }
 }
@@ -239,6 +243,7 @@ pub extern "system" fn Java_dev_bicycle_app_NativeEngine_generate(
     let sampling = wire.sampling();
     let input = GenerateInput {
         model_id: &wire.model_id,
+        session_id: &wire.session_id,
         messages: &messages,
         sampling: &sampling,
         grammar: wire.grammar(),
@@ -309,6 +314,7 @@ fn error_event(err: &EngineError) -> serde_json::Value {
             EngineError::NotLoaded | EngineError::ModelMissing(_) => "model_not_present",
             EngineError::Cancelled => "cancelled",
             EngineError::ContextOverflow { .. } => "context_overflow",
+            EngineError::InvalidGrammar => "invalid_grammar",
             EngineError::Unsupported(_) => "not_supported",
             EngineError::Other(_) => "internal",
         },

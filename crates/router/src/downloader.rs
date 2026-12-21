@@ -137,6 +137,8 @@ impl DownloadSnapshot {
 #[derive(Debug, Clone)]
 pub struct DownloadManager {
     inner: Arc<Inner>,
+    /// Local directories searched before network sources.
+    local_dirs: Arc<Vec<PathBuf>>,
 }
 
 #[derive(Debug)]
@@ -152,6 +154,8 @@ struct Inner {
     records_path: PathBuf,
     /// Last progress write, to throttle disk traffic.
     last_persist: StdMutex<Instant>,
+    /// Serializes record writes (two jobs may finish at the same time).
+    persist_lock: StdMutex<()>,
 }
 
 #[derive(Debug)]
@@ -201,8 +205,16 @@ impl DownloadManager {
                 client,
                 records_path,
                 last_persist: StdMutex::new(Instant::now() - RECORD_PERSIST_INTERVAL),
+                persist_lock: StdMutex::new(()),
             }),
+            local_dirs: Arc::new(Vec::new()),
         })
+    }
+
+    /// Search these local directories before network sources.
+    pub fn with_local_dirs(mut self, local_dirs: Vec<PathBuf>) -> Self {
+        self.local_dirs = Arc::new(local_dirs);
+        self
     }
 
     /// Subscribe to progress events (one sender per UI stream).
@@ -268,6 +280,10 @@ impl DownloadManager {
             return Err(DownloadError::AlreadyPresent(manifest.id));
         }
 
+        // The repository walk is slow: measure usage before taking the jobs
+        // lock so the UI's polls are not blocked behind a disk scan.
+        let free = self.inner.max_bytes.saturating_sub(self.usage_bytes());
+
         let mut jobs = self.inner.jobs.lock().expect("download jobs poisoned");
         if jobs
             .get(&manifest.id)
@@ -275,7 +291,6 @@ impl DownloadManager {
         {
             return Err(DownloadError::AlreadyActive(manifest.id));
         }
-        let free = self.inner.max_bytes.saturating_sub(self.usage_bytes());
         if manifest.size_bytes > free {
             return Err(DownloadError::Quota {
                 needed: manifest.size_bytes,
@@ -396,7 +411,7 @@ impl DownloadManager {
         // The semaphore is never closed, so acquisition cannot fail.
         let _permit = permit.expect("download semaphore closed");
 
-        let result = self.inner.download(&manifest, &cancel).await;
+        let result = self.inner.download(&manifest, &cancel, &self.local_dirs).await;
         match result {
             Ok(()) => self.inner.finish(&manifest.id, DownloadState::Done, None),
             Err(JobError::Cancelled) => {
@@ -472,9 +487,14 @@ impl Inner {
                 return;
             }
         };
+        // Two finishing jobs can race; serialize the whole write so one
+        // cannot rename the other's temp file away.
+        let _serialized = self.persist_lock.lock().expect("download records poisoned");
         let tmp = self.records_path.with_extension("json.tmp");
         let written = std::fs::write(&tmp, json).and_then(|()| {
-            // Windows rename does not replace an existing file.
+            // Windows rename does not replace an existing file; POSIX rename
+            // is atomic, so a crash never loses the previous records.
+            #[cfg(windows)]
             if self.records_path.exists() {
                 std::fs::remove_file(&self.records_path)?;
             }
@@ -494,6 +514,7 @@ impl Inner {
         &self,
         manifest: &ModelManifest,
         cancel: &CancellationToken,
+        local_dirs: &[PathBuf],
     ) -> Result<(), JobError> {
         let dir = self
             .repo
@@ -513,7 +534,20 @@ impl Inner {
         let part_path = dir.join(format!("{}{PART_SUFFIX}", manifest.file));
 
         let mut sources = manifest.sources.clone();
-        sources.sort_by_key(|source| source.priority);
+        // A model already present in a configured local directory is copied
+        // instead of downloaded, whatever the manifest's source order says.
+        for dir in local_dirs {
+            let path = dir.join(&manifest.id).join(&manifest.file);
+            if path.is_file() {
+                sources.push(ModelSource {
+                    kind: SourceKind::Local,
+                    url: format!("file://{}", path.display()),
+                    priority: 0,
+                });
+            }
+        }
+        // Local files first (no network), then the manifest's priority order.
+        sources.sort_by_key(|source| (source.kind != SourceKind::Local, source.priority));
 
         let mut last_error = format!("model {} has no usable source", manifest.id);
         for source in &sources {
@@ -602,9 +636,7 @@ impl Inner {
             .await
             .map_err(|err| FetchError::Failed(format!("open {}: {err}", path.display())))?;
 
-        let (mut hasher, offset) = hash_part(part_path)
-            .await
-            .map_err(|err| FetchError::Failed(format!("read {}: {err}", part_path.display())))?;
+        let (mut hasher, offset) = hash_part(part_path, cancel).await?;
         if offset > 0 {
             src.seek(std::io::SeekFrom::Start(offset))
                 .await
@@ -663,9 +695,7 @@ impl Inner {
         expected: u64,
         cancel: &CancellationToken,
     ) -> Result<(Sha256, u64), FetchError> {
-        let (mut hasher, mut offset) = hash_part(part_path)
-            .await
-            .map_err(|err| FetchError::Failed(format!("read {}: {err}", part_path.display())))?;
+        let (mut hasher, mut offset) = hash_part(part_path, cancel).await?;
 
         let mut request = self.client.get(&source.url);
         if offset > 0 {
@@ -759,17 +789,30 @@ fn source_model_id(part_path: &Path) -> String {
 }
 
 /// Hash an existing partial file, returning an empty hash for a missing one.
-async fn hash_part(path: &Path) -> std::io::Result<(Sha256, u64)> {
+///
+/// Checks `cancel` between chunks: hashing a multi-GB resume can take minutes.
+async fn hash_part(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<(Sha256, u64), FetchError> {
     let mut hasher = Sha256::new();
     let mut file = match fs::File::open(path).await {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((hasher, 0)),
-        Err(err) => return Err(err),
+        Err(err) => {
+            return Err(FetchError::Failed(format!("read {}: {err}", path.display())));
+        }
     };
     let mut buffer = vec![0u8; CHUNK_SIZE];
     let mut total = 0u64;
     loop {
-        let n = file.read(&mut buffer).await?;
+        if cancel.is_cancelled() {
+            return Err(FetchError::Cancelled);
+        }
+        let n = file
+            .read(&mut buffer)
+            .await
+            .map_err(|err| FetchError::Failed(format!("read {}: {err}", path.display())))?;
         if n == 0 {
             break;
         }
@@ -1079,6 +1122,7 @@ mod tests {
             min_free_disk_mb: None,
             llama_cpp_min_build: None,
             license: None,
+            logo: None,
             sources,
         }
     }
@@ -1137,6 +1181,37 @@ mod tests {
         assert!(!model_dir.join("demo.gguf.part").exists());
         assert!(model_dir.join(VERIFIED_MARKER).exists());
         assert!(manager.usage_bytes() >= bytes.len() as u64);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_directories_are_preferred_over_the_network() {
+        let dir = temp_dir("local-dir");
+        let bytes = content(50_000);
+        let local = dir.join("local-mirror");
+        std::fs::create_dir_all(local.join("demo")).unwrap();
+        std::fs::write(local.join("demo").join("demo.gguf"), &bytes).unwrap();
+
+        // The manifest only knows an unreachable network source.
+        let manifest = manifest(
+            "demo",
+            "demo.gguf",
+            &bytes,
+            vec![ModelSource {
+                kind: SourceKind::Hf,
+                url: "http://127.0.0.1:1/unreachable.gguf".into(),
+                priority: 0,
+            }],
+        );
+        let manager = open_manager(&dir).with_local_dirs(vec![local]);
+        manager.start(manifest).unwrap();
+        let done = wait_for(&manager, "demo", |s| !s.is_active()).await;
+        assert_eq!(done.state, DownloadState::Done, "{done:?}");
+        assert_eq!(
+            std::fs::read(dir.join("repo/models/demo/demo.gguf")).unwrap(),
+            bytes
+        );
 
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -4,6 +4,12 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import dev.bicycle.app.core.UiPrefs
 import dev.bicycle.app.pairing.PairingStore
 import dev.bicycle.app.ui.BicycleApp
 import dev.bicycle.app.ui.theme.BicycleTheme
@@ -27,8 +33,18 @@ class MainActivity : ComponentActivity() {
             WorkerService.start(this)
         }
         setContent {
-            BicycleTheme {
-                BicycleApp()
+            // Theme is a UI preference: hoisted here so the settings page can
+            // change it live, and persisted so it survives restarts.
+            val prefs = remember { UiPrefs(applicationContext) }
+            var themeMode by remember { mutableStateOf(prefs.themeMode) }
+            BicycleTheme(darkTheme = themeMode.isDark(isSystemInDarkTheme())) {
+                BicycleApp(
+                    themeMode = themeMode,
+                    onThemeModeChange = {
+                        themeMode = it
+                        prefs.themeMode = it
+                    },
+                )
             }
         }
     }

@@ -29,11 +29,16 @@ use bicycle_protocol::{
 use rand::RngCore;
 use tokio::sync::{Mutex, mpsc};
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::{
+    config::PairingApproval,
     downloader::{DownloadError, DownloadManager, DownloadState},
-    pairing::{PairingError, PairingManager, TOKEN_BYTES, constant_time_eq, now_unix, random_hex},
+    pairing::{
+        PairingError, PairingManager, PairingRequest, TOKEN_BYTES, constant_time_eq, now_unix,
+        random_hex,
+    },
     registry::{DeviceEntry, DeviceRegistry},
     repo::ModelRepository,
     scheduler::{Scheduler, WorkerInfo, WorkerLease},
@@ -57,6 +62,12 @@ const PC_DOWNLOAD_WAIT: Duration = Duration::from_secs(3600);
 pub const NONCE_TTL: Duration = Duration::from_secs(600);
 /// Nonces remembered per device.
 pub const NONCE_CAPACITY: usize = 32;
+/// Longest accepted device id: it keys in-memory tables.
+pub const MAX_DEVICE_ID_LEN: usize = 128;
+/// Longest accepted client nonce (real nonces are 16 bytes).
+pub const MAX_CLIENT_NONCE_LEN: usize = 64;
+/// Devices tracked by the replay cache and the auth-failure table.
+pub const MAX_TRACKED_DEVICES: usize = 256;
 
 // ============================================================================
 // Connection table
@@ -96,6 +107,9 @@ struct WorkerHandle {
     /// the replaced connection must not unregister its successor when its
     /// read loop finally ends.
     connection_id: u64,
+    /// Cancelled when a newer connection for the same device replaces this
+    /// one, so the old read loop stops mutating shared state.
+    cancel: CancellationToken,
 }
 
 /// Handle to every currently connected worker, shared by the gRPC service and
@@ -112,10 +126,16 @@ impl ConnectionManager {
     }
 
     /// Insert (or replace) a worker connection; returns its connection id.
+    ///
+    /// A replaced connection is cancelled first: its read loop must not keep
+    /// delivering frames or updating status under the same device id.
     async fn register(&self, device_id: String, mut handle: WorkerHandle) -> u64 {
         let connection_id = self.next_connection_id.fetch_add(1, Ordering::Relaxed);
         handle.connection_id = connection_id;
-        self.inner.lock().await.insert(device_id, handle);
+        let mut inner = self.inner.lock().await;
+        if let Some(previous) = inner.insert(device_id, handle) {
+            previous.cancel.cancel();
+        }
         connection_id
     }
 
@@ -251,6 +271,11 @@ impl ConnectionManager {
     }
 
     /// Route a worker frame to the request waiting for it.
+    ///
+    /// This runs on the single read loop, so it must never wait: a consumer
+    /// that cannot keep up with its bounded channel is cancelled (the
+    /// documented flow-control policy) instead of stalling every other
+    /// request, heartbeat and status frame on the connection.
     async fn deliver(&self, device_id: &str, message: WorkerMessage) {
         let tx = {
             let mut inner = self.inner.lock().await;
@@ -267,10 +292,33 @@ impl ConnectionManager {
                     .map(|p| p.tx.clone())
             }
         };
-        if let Some(tx) = tx {
-            // A closed receiver means the caller went away; the request is
-            // simply dropped and the worker's terminal frame is discarded.
-            let _ = tx.send(message).await;
+        let Some(tx) = tx else { return };
+        match tx.try_send(message) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(message)) => {
+                let mut inner = self.inner.lock().await;
+                if let Some(worker) = inner.get_mut(device_id)
+                    && worker.pending.remove(&message.request_id).is_some()
+                {
+                    tracing::warn!(
+                        %device_id,
+                        request_id = %message.request_id,
+                        "request consumer too slow; cancelling it"
+                    );
+                    let _ = worker.tx.try_send(RouterMessage::request(
+                        message.request_id.clone(),
+                        router_message::Body::Stop(StopRequest {
+                            target_request_id: message.request_id,
+                        }),
+                    ));
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(message)) => {
+                // The caller went away: forget the request so it cannot leak.
+                if let Some(worker) = self.inner.lock().await.get_mut(device_id) {
+                    worker.pending.remove(&message.request_id);
+                }
+            }
         }
     }
 }
@@ -339,7 +387,20 @@ impl Drop for Generation {
                 target_request_id: self.request_id.clone(),
             }),
         );
-        let _ = self.worker_tx.try_send(stop);
+        match self.worker_tx.try_send(stop) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(stop)) => {
+                // Cancellation must not be lost when the outbound queue is
+                // full: wait for a slot in a task instead of dropping it.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let tx = self.worker_tx.clone();
+                    handle.spawn(async move {
+                        let _ = tx.send(stop).await;
+                    });
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
         // Release the worker slot last.
         self.lease.take();
     }
@@ -555,6 +616,7 @@ async fn push_sync(
             manifest.file
         ),
         download_token: token,
+        mirror_urls: crate::repo::mirror_urls(&manifest),
     };
 
     match connections
@@ -589,6 +651,10 @@ pub struct WorkerLink {
     pub scheduler: Arc<Mutex<Scheduler>>,
     /// Repository access for phone-initiated pulls; `None` disables them.
     pull: Option<ModelPull>,
+    /// What to do with a first-time discovery pairing.
+    approval: PairingApproval,
+    /// How long a phone waits for that decision.
+    approval_timeout: Duration,
     replay: Arc<StdMutex<ReplayCache>>,
     failures: Arc<StdMutex<HashMap<String, FailureState>>>,
 }
@@ -669,9 +735,23 @@ impl WorkerLink {
             registry,
             scheduler,
             pull: None,
+            // Direct pairing by default; the server sets the configured policy.
+            approval: PairingApproval::Allow,
+            approval_timeout: Duration::from_secs(120),
             replay: Arc::new(StdMutex::new(ReplayCache::default())),
             failures: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    /// Set how first-time pairing from LAN discovery is handled.
+    pub fn with_pairing_approval(
+        mut self,
+        approval: PairingApproval,
+        timeout: Duration,
+    ) -> Self {
+        self.approval = approval;
+        self.approval_timeout = timeout;
+        self
     }
 
     /// Enable phone-initiated repository browsing and model pulls.
@@ -687,12 +767,22 @@ impl WorkerLink {
 
     /// Check version, nonce and credentials. First contact exchanges the
     /// pairing secret for a per-device token.
-    fn authenticate(&self, hello: &Hello, peer: Option<SocketAddr>) -> Result<Auth, Status> {
+    async fn authenticate(
+        &self,
+        hello: &Hello,
+        peer: Option<SocketAddr>,
+    ) -> Result<Auth, Status> {
         if hello.device_id.is_empty() {
             return Err(Status::invalid_argument("hello: missing device_id"));
         }
+        if hello.device_id.len() > MAX_DEVICE_ID_LEN {
+            return Err(Status::invalid_argument("hello: device_id too long"));
+        }
         if hello.client_nonce.is_empty() {
             return Err(Status::invalid_argument("hello: missing client_nonce"));
+        }
+        if hello.client_nonce.len() > MAX_CLIENT_NONCE_LEN {
+            return Err(Status::invalid_argument("hello: client_nonce too long"));
         }
         if hello.protocol_version != PROTOCOL_VERSION {
             return Err(Status::failed_precondition(format!(
@@ -712,7 +802,7 @@ impl WorkerLink {
             .failures
             .lock()
             .expect("failures poisoned")
-            .get(&hello.device_id)
+            .get(&failure_key(&hello.device_id, peer))
             .and_then(|state| state.cooldown_until)
             .is_some_and(|until| Instant::now() < until)
         {
@@ -746,49 +836,42 @@ impl WorkerLink {
                 }
                 None => Err(Status::unauthenticated("invalid device token")),
             }
-        } else {
+        } else if !hello.pairing_secret.is_empty() {
+            // Verify first (no consume): when the console must approve, the
+            // QR stays valid until the user decides.
             match self.pairing.verify_pairing_secret(&hello.pairing_secret) {
                 Ok(()) => {
-                    let token = random_hex(TOKEN_BYTES);
-                    let mut entry = DeviceEntry {
-                        id: hello.device_id.clone(),
-                        name: hello.client_name.clone(),
-                        fingerprint: String::new(),
-                        token: token.clone(),
-                        platform: None,
-                        model: None,
-                        os_version: None,
-                        app_version: None,
-                        default_model: None,
-                        last_addr: peer.map(|addr| addr.to_string()),
-                        last_seen: Some(now_unix().to_string()),
-                        name_locked: false,
+                    let confirmed = if hello.discovered {
+                        self.confirm_pairing(hello, &reported, peer).await
+                    } else {
+                        Ok(())
                     };
-                    reported.apply_to(&mut entry);
-                    if entry.name.is_empty() {
-                        entry.name = entry
-                            .model
-                            .clone()
-                            .unwrap_or_else(|| hello.device_id.clone());
+                    match confirmed {
+                        Ok(()) => match self
+                            .pairing
+                            .verify_and_consume_pairing_secret(&hello.pairing_secret)
+                        {
+                            // Consume atomically: a concurrent Hello carrying
+                            // the same QR secret cannot also get a token.
+                            Ok(()) => self.issue_device_token(hello, &reported, peer),
+                            Err(err) => Err(map_pairing_error(err)),
+                        },
+                        Err(status) => Err(status),
                     }
-                    let saved = {
-                        let mut registry = self.registry.lock().expect("registry poisoned");
-                        registry.upsert(entry);
-                        registry.save()
-                    };
-                    if let Err(err) = saved {
-                        return Err(Status::internal(format!("save device registry: {err}")));
-                    }
-                    self.pairing
-                        .consume_pairing_secret()
-                        .map_err(|err| Status::internal(format!("rotate pairing secret: {err}")))?;
-                    Ok(Auth::Issued(token))
                 }
                 Err(PairingError::PairingExpired) => {
                     Err(Status::unauthenticated("pairing secret expired"))
                 }
                 Err(err) => Err(map_pairing_error(err)),
             }
+        } else if hello.pair_request {
+            // No secret: the console's confirmation is the trust anchor.
+            match self.confirm_pairing(hello, &reported, peer).await {
+                Ok(()) => self.issue_device_token(hello, &reported, peer),
+                Err(status) => Err(status),
+            }
+        } else {
+            Err(Status::unauthenticated("invalid pairing secret"))
         };
 
         match &outcome {
@@ -796,12 +879,24 @@ impl WorkerLink {
                 self.failures
                     .lock()
                     .expect("failures poisoned")
-                    .remove(&hello.device_id);
+                    .remove(&failure_key(&hello.device_id, peer));
             }
             Err(_) => {
                 let mut failures = self.failures.lock().expect("failures poisoned");
-                let state = failures.entry(hello.device_id.clone()).or_default();
+                let key = failure_key(&hello.device_id, peer);
+                // Bound the table: device ids are attacker-chosen before auth.
+                if !failures.contains_key(&key) && failures.len() >= MAX_TRACKED_DEVICES {
+                    let oldest = failures
+                        .iter()
+                        .min_by_key(|(_, state)| state.last_failure)
+                        .map(|(key, _)| key.clone());
+                    if let Some(oldest) = oldest {
+                        failures.remove(&oldest);
+                    }
+                }
+                let state = failures.entry(key).or_default();
                 state.count += 1;
+                state.last_failure = Some(Instant::now());
                 if state.count >= MAX_AUTH_FAILURES {
                     state.count = 0;
                     state.cooldown_until = Some(Instant::now() + AUTH_COOLDOWN);
@@ -809,6 +904,104 @@ impl WorkerLink {
             }
         }
         outcome
+    }
+}
+
+/// Auth-failure key: the device claim plus the peer address, so an attacker
+/// cannot lock a real phone out by sending bad Hellos with its device id.
+fn failure_key(device_id: &str, peer: Option<SocketAddr>) -> String {
+    match peer {
+        Some(addr) => format!("{device_id}@{}", addr.ip()),
+        None => device_id.to_owned(),
+    }
+}
+
+impl WorkerLink {
+    /// Apply the configured policy to a first-time discovery pairing.
+    ///
+    /// `Ask` shows the request in the desktop console and waits for its
+    /// decision; `Allow`/`Deny` answer immediately.
+    async fn confirm_pairing(
+        &self,
+        hello: &Hello,
+        reported: &ReportedDevice,
+        peer: Option<SocketAddr>,
+    ) -> Result<(), Status> {
+        match self.approval {
+            PairingApproval::Allow => Ok(()),
+            PairingApproval::Deny => Err(Status::permission_denied(
+                "discovery pairing is disabled on this router",
+            )),
+            PairingApproval::Ask => {
+                let approvals = self.pairing.approvals();
+                let view = PairingRequest {
+                    id: bicycle_protocol::session::new_request_id(),
+                    device_id: hello.device_id.clone(),
+                    name: hello.client_name.clone(),
+                    platform: reported.platform.clone().unwrap_or_default(),
+                    model: reported.model.clone().unwrap_or_default(),
+                    app_version: reported.app_version.clone().unwrap_or_default(),
+                    peer: peer.map(|addr| addr.to_string()).unwrap_or_default(),
+                    requested_at_unix: now_unix(),
+                };
+                let request_id = view.id.clone();
+                let decision = approvals.request(view);
+                tracing::info!(
+                    %request_id,
+                    device_id = %hello.device_id,
+                    "pairing approval requested"
+                );
+                match tokio::time::timeout(self.approval_timeout, decision).await {
+                    Ok(Ok(true)) => Ok(()),
+                    Ok(Ok(false)) => Err(Status::permission_denied("pairing rejected on the PC")),
+                    Ok(Err(_)) => Err(Status::aborted("pairing request withdrawn")),
+                    Err(_) => {
+                        approvals.withdraw(&request_id);
+                        Err(Status::deadline_exceeded("pairing approval timed out"))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mint the device token, register the device and report it.
+    fn issue_device_token(
+        &self,
+        hello: &Hello,
+        reported: &ReportedDevice,
+        peer: Option<SocketAddr>,
+    ) -> Result<Auth, Status> {
+        let token = random_hex(TOKEN_BYTES);
+        let mut entry = DeviceEntry {
+            id: hello.device_id.clone(),
+            name: hello.client_name.clone(),
+            fingerprint: String::new(),
+            token: token.clone(),
+            platform: None,
+            model: None,
+            os_version: None,
+            app_version: None,
+            default_model: None,
+            last_addr: peer.map(|addr| addr.to_string()),
+            last_seen: Some(now_unix().to_string()),
+            name_locked: false,
+        };
+        reported.apply_to(&mut entry);
+        if entry.name.is_empty() {
+            entry.name = entry
+                .model
+                .clone()
+                .unwrap_or_else(|| hello.device_id.clone());
+        }
+        let saved = {
+            let mut registry = self.registry.lock().expect("registry poisoned");
+            registry.upsert(entry);
+            registry.save()
+        };
+        if let Err(err) = saved {
+            return Err(Status::internal(format!("save device registry: {err}")));
+        }
+        Ok(Auth::Issued(token))
     }
 }
 
@@ -845,6 +1038,18 @@ impl ReplayCache {
 
     /// Record `nonce`; returns `false` when it was already seen (a replay).
     pub fn check(&mut self, device_id: &str, nonce: &[u8], now: Instant) -> bool {
+        // Bound the table: device ids are attacker-chosen before auth, so
+        // new ids must evict the least recently active device.
+        if !self.seen.contains_key(device_id) && self.seen.len() >= MAX_TRACKED_DEVICES {
+            let oldest = self
+                .seen
+                .iter()
+                .min_by_key(|(_, queue)| queue.front().map(|(_, at)| *at))
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                self.seen.remove(&oldest);
+            }
+        }
         let queue = self.seen.entry(device_id.to_owned()).or_default();
         while let Some((_, at)) = queue.front() {
             if now.duration_since(*at) > self.ttl {
@@ -868,6 +1073,7 @@ impl ReplayCache {
 struct FailureState {
     count: u32,
     cooldown_until: Option<Instant>,
+    last_failure: Option<Instant>,
 }
 
 #[tonic::async_trait]
@@ -893,7 +1099,7 @@ impl Router for WorkerLink {
         let Some(worker_message::Body::Hello(hello)) = first.body else {
             return Err(Status::invalid_argument("first frame must be hello"));
         };
-        let auth = self.authenticate(&hello, peer)?;
+        let auth = self.authenticate(&hello, peer).await?;
         let (router_id, router_name) = {
             let identity = self.pairing.identity();
             (identity.router_id.clone(), identity.router_name.clone())
@@ -932,6 +1138,7 @@ impl Router for WorkerLink {
         tracing::info!(%device_id, client = %hello.client_name, "worker connected");
         // A reconnect replaces the previous handle for the same device; the
         // returned id lets the old read loop detect that it was replaced.
+        let cancel = CancellationToken::new();
         let connection_id = self
             .connections
             .register(
@@ -943,6 +1150,7 @@ impl Router for WorkerLink {
                     last_seen: Instant::now(),
                     pending: HashMap::new(),
                     connection_id: 0,
+                    cancel: cancel.clone(),
                 },
             )
             .await;
@@ -959,6 +1167,7 @@ impl Router for WorkerLink {
                 scheduler.clone(),
                 pull,
                 registry,
+                cancel,
             )
             .await;
             // Only the live connection may unregister: a rapid reconnect
@@ -979,7 +1188,8 @@ impl Router for WorkerLink {
     }
 }
 
-/// Pump inbound worker frames until the connection ends or goes silent.
+/// Pump inbound worker frames until the connection ends, goes silent or is
+/// replaced by a newer connection.
 async fn read_loop(
     mut inbound: Streaming<WorkerMessage>,
     device_id: String,
@@ -987,11 +1197,15 @@ async fn read_loop(
     scheduler: Arc<Mutex<Scheduler>>,
     pull: Option<ModelPull>,
     registry: Arc<StdMutex<DeviceRegistry>>,
+    cancel: CancellationToken,
 ) {
     loop {
-        let message = match tokio::time::timeout(IDLE_TIMEOUT, inbound.message()).await {
-            Ok(Ok(Some(message))) => message,
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+        let message = tokio::select! {
+            _ = cancel.cancelled() => break,
+            result = tokio::time::timeout(IDLE_TIMEOUT, inbound.message()) => match result {
+                Ok(Ok(Some(message))) => message,
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+            },
         };
 
         if message.request_id.is_empty() {
@@ -1181,6 +1395,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replaced_connection_is_cancelled() {
+        let connections = ConnectionManager::new();
+        let handle = |tx, cancel| WorkerHandle {
+            tx,
+            status: DeviceStatus::default(),
+            supports_embeddings: false,
+            last_seen: Instant::now(),
+            pending: HashMap::new(),
+            connection_id: 0,
+            cancel,
+        };
+
+        let first_cancel = CancellationToken::new();
+        let (first_tx, _first_rx) = mpsc::channel(1);
+        connections
+            .register("phone".into(), handle(first_tx, first_cancel.clone()))
+            .await;
+        assert!(!first_cancel.is_cancelled());
+
+        let (second_tx, _second_rx) = mpsc::channel(1);
+        connections
+            .register("phone".into(), handle(second_tx, CancellationToken::new()))
+            .await;
+        assert!(
+            first_cancel.is_cancelled(),
+            "the replaced read loop must stop mutating shared state"
+        );
+    }
+
+    #[tokio::test]
     async fn a_replaced_connection_cannot_unregister_its_successor() {
         let connections = ConnectionManager::new();
         let handle = |tx| WorkerHandle {
@@ -1190,6 +1434,7 @@ mod tests {
             last_seen: Instant::now(),
             pending: HashMap::new(),
             connection_id: 0,
+            cancel: CancellationToken::new(),
         };
 
         let (first_tx, _first_rx) = mpsc::channel(1);
@@ -1224,5 +1469,24 @@ mod tests {
         assert!(cache.check("d1", b"a", now));
         // ...but age always wins.
         assert!(cache.check("d1", b"c", now + ttl + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn replay_cache_stays_bounded_across_devices() {
+        let mut cache = ReplayCache::new(Duration::from_secs(60), 2);
+        let now = Instant::now();
+        for i in 0..(MAX_TRACKED_DEVICES + 10) {
+            assert!(cache.check(&format!("d{i}"), b"n", now));
+        }
+        assert!(cache.seen.len() <= MAX_TRACKED_DEVICES);
+    }
+
+    #[test]
+    fn failure_keys_are_per_peer() {
+        let a: SocketAddr = "192.168.1.10:5000".parse().unwrap();
+        let b: SocketAddr = "192.168.1.20:5000".parse().unwrap();
+        assert_ne!(failure_key("phone", Some(a)), failure_key("phone", Some(b)));
+        assert_eq!(failure_key("phone", Some(a)), failure_key("phone", Some(a)));
+        assert_eq!(failure_key("phone", None), "phone");
     }
 }

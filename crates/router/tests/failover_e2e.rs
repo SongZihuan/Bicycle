@@ -78,6 +78,7 @@ fn install_repo_model(repo_root: &Path) {
         min_free_disk_mb: None,
         llama_cpp_min_build: None,
         license: None,
+        logo: None,
         sources: vec![ModelSource {
             kind: SourceKind::Local,
             url: "local".into(),
@@ -172,6 +173,7 @@ async fn retries_on_another_worker_when_the_first_fails_before_tokens() {
         repo: RepoConfig {
             path: repo_root,
             max_size_gb: 1,
+            local_dirs: Vec::new(),
         },
         ..RouterConfig::default()
     };
@@ -184,7 +186,7 @@ async fn retries_on_another_worker_when_the_first_fails_before_tokens() {
         workers: connections.clone(),
         scheduler,
         pairing,
-        sessions: Arc::new(SessionStore::open_in_memory().unwrap()),
+        sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
         downloads,

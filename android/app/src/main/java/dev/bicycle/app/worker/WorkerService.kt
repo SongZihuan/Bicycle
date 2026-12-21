@@ -159,7 +159,10 @@ class WorkerService : Service() {
             updateNotification("Rust 库未加载（只构建了 Kotlin）")
             return false
         }
-        if (!store.paired) {
+        // Without a credential the worker may still ask the router to pair it
+        // (the router console confirms the device).
+        val pairRequest = !store.paired && store.pairRequest && store.endpoint.isNotEmpty()
+        if (!store.paired && !pairRequest) {
             updateNotification("未配对：请先在应用里填写路由地址和配对信息")
             return false
         }
@@ -178,6 +181,10 @@ class WorkerService : Service() {
             put("device_token", token)
             // Once the router has issued a token the pairing secret is spent.
             put("pairing_secret", if (token.isEmpty()) store.pairingSecret else "")
+            // Lets the router require console approval for discovery pairing.
+            put("discovered", store.pairingViaDiscovery)
+            // No secret: ask the router console to confirm this device.
+            put("pair_request", pairRequest)
             put("device_token_file", store.tokenPath())
             if (store.fingerprint.isNotEmpty()) {
                 put("tls_fingerprint", store.fingerprint)
@@ -373,6 +380,9 @@ class WorkerService : Service() {
         Log.i(TAG, "router ${candidate.name} moved to $endpoint")
         AppLog.info("发现", "路由器地址更新：$endpoint")
         store.endpoint = endpoint
+        // This address came from discovery: the router may ask its console to
+        // approve a first pairing.
+        store.pairingViaDiscovery = true
         stopDiscovery()
 
         if (handle != 0L) {

@@ -38,7 +38,7 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn state(dir: &Path) -> AppState {
+async fn state(dir: &Path) -> AppState {
     let config = RouterConfig {
         bind: "127.0.0.1".into(),
         data_dir: dir.to_path_buf(),
@@ -56,7 +56,7 @@ fn state(dir: &Path) -> AppState {
         scheduler: Arc::new(tokio::sync::Mutex::new(Scheduler::default())),
         pairing: Arc::new(PairingManager::load_or_create(dir, "Test-PC").unwrap()),
         api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
-        sessions: Arc::new(SessionStore::open_in_memory().unwrap()),
+        sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     }
@@ -100,7 +100,7 @@ async fn call(
 #[tokio::test]
 async fn conversations_and_items_crud() {
     let dir = temp_dir("crud");
-    let app = build_router(state(&dir));
+    let app = build_router(state(&dir).await);
 
     // Create with metadata and one user item.
     let (status, created) = call(
@@ -222,7 +222,7 @@ async fn conversations_and_items_crud() {
 #[tokio::test]
 async fn v1_conversations_require_a_key_when_configured() {
     let dir = temp_dir("auth");
-    let mut app_state = state(&dir);
+    let mut app_state = state(&dir).await;
     Arc::get_mut(&mut app_state.config).unwrap().api.key = Some("sk-test".into());
     let app = build_router(app_state);
 
@@ -265,7 +265,7 @@ async fn chat_rejects_unknown_conversation_id() {
         .unwrap(),
     )
     .unwrap();
-    let app = build_router(state(&dir));
+    let app = build_router(state(&dir).await);
 
     let (status, body) = call(
         &app,

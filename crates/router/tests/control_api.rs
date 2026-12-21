@@ -119,6 +119,7 @@ async fn overview_auth_and_worker_model_control() {
         repo: bicycle_router::config::RepoConfig {
             path: dir.join("repo"),
             max_size_gb: 10,
+            local_dirs: Vec::new(),
         },
         ..RouterConfig::default()
     };
@@ -178,7 +179,7 @@ async fn overview_auth_and_worker_model_control() {
         scheduler,
         pairing,
         api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
-        sessions: Arc::new(SessionStore::open_in_memory().unwrap()),
+        sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });
@@ -267,6 +268,23 @@ async fn overview_auth_and_worker_model_control() {
     )
     .unwrap();
     assert_eq!(payload.token, pairing["secret"].as_str().unwrap());
+
+    // Pairing approval endpoints: nothing pending, unknown ids are a 409.
+    let (status, pending) =
+        call(&app, "GET", "/control/pairing/requests", Some(&control_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pending, json!([]));
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/control/pairing/requests/nope",
+        Some(&control_token),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(&app, "GET", "/control/pairing/requests", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // Rotating invalidates the old QR.
     let (status, rotated) = call(&app, "POST", "/control/pairing/rotate", Some(&control_token), None).await;

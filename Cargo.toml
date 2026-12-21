@@ -29,9 +29,9 @@ bicycle-router = { path = "crates/router" }
 mdns-sd = "0.23"
 rand = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
-rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "time", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }

@@ -66,6 +66,7 @@ fn install_repo_model(repo_root: &PathBuf) {
         min_free_disk_mb: None,
         llama_cpp_min_build: None,
         license: None,
+        logo: None,
         sources: vec![ModelSource {
             kind: SourceKind::Local,
             url: "local".into(),
@@ -109,6 +110,7 @@ async fn pc_registers_as_a_worker() {
         repo: RepoConfig {
             path: repo_root.clone(),
             max_size_gb: 1,
+            local_dirs: Vec::new(),
         },
         worker_port: addr.port(),
         tls: false,

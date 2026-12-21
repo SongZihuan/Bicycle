@@ -11,6 +11,9 @@ use crate::{manifest::is_valid_sha256, version::PROTOCOL_VERSION};
 /// Minimum accepted token length in characters.
 pub const MIN_TOKEN_LEN: usize = 32;
 
+/// Prefix of the clipboard-friendly pairing URL.
+pub const PAIR_URL_PREFIX: &str = "bicycle://pair";
+
 /// QR payload: where the router is and how to trust it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingPayload {
@@ -67,12 +70,79 @@ impl PairingPayload {
         serde_json::to_string(self).expect("pairing payload is always serializable")
     }
 
-    /// Parse and validate a scanned QR string.
+    /// Encode as `bicycle://pair?payload=<percent-encoded JSON>`.
+    ///
+    /// Used when scanning the QR is inconvenient: the PC console copies this
+    /// URL and the user pastes it into the app's pairing field.
+    pub fn to_pair_url(&self) -> String {
+        format!("{PAIR_URL_PREFIX}?payload={}", percent_encode(&self.to_qr_string()))
+    }
+
+    /// Parse and validate a scanned QR string or a [`Self::to_pair_url`] link.
     pub fn from_qr_string(value: &str) -> Result<Self, PairingError> {
-        let payload: Self = serde_json::from_str(value).map_err(PairingError::Json)?;
+        let text = decode_pair_url(value.trim())?;
+        let payload: Self = serde_json::from_str(&text).map_err(PairingError::Json)?;
         payload.validate()?;
         Ok(payload)
     }
+}
+
+/// JSON text carried by a QR payload or a pairing URL (unchanged for JSON).
+fn decode_pair_url(value: &str) -> Result<String, PairingError> {
+    let Some(rest) = value.strip_prefix(PAIR_URL_PREFIX) else {
+        return Ok(value.to_owned());
+    };
+    let query = rest.strip_prefix('?').unwrap_or(rest);
+    let encoded = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("payload="))
+        .ok_or_else(|| PairingError::Url("missing payload parameter".into()))?;
+    percent_decode(encoded)
+}
+
+/// Percent-encode everything outside the URL unreserved set.
+fn percent_encode(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0xf) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Decode `%XX` escapes; `+` means space, as in query strings.
+fn percent_decode(value: &str) -> Result<String, PairingError> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let hex = value
+                    .get(index + 1..index + 3)
+                    .ok_or_else(|| PairingError::Url("truncated % escape".into()))?;
+                let byte = u8::from_str_radix(hex, 16)
+                    .map_err(|_| PairingError::Url(format!("invalid % escape %{hex}")))?;
+                out.push(byte);
+                index += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| PairingError::Url("payload is not UTF-8".into()))
 }
 
 /// `sha256:` followed by 64 lowercase hex characters.
@@ -84,6 +154,8 @@ pub fn is_valid_fingerprint(value: &str) -> bool {
 pub enum PairingError {
     #[error("invalid pairing payload: {0}")]
     Json(serde_json::Error),
+    #[error("invalid pairing link: {0}")]
+    Url(String),
     #[error("unsupported protocol version {0}")]
     UnsupportedVersion(u32),
     #[error("{0} must not be empty")]
@@ -120,6 +192,34 @@ mod tests {
         payload.validate().unwrap();
         let qr = payload.to_qr_string();
         assert_eq!(PairingPayload::from_qr_string(&qr).unwrap(), payload);
+    }
+
+    #[test]
+    fn pair_url_roundtrip() {
+        let payload = sample();
+        let url = payload.to_pair_url();
+        assert!(url.starts_with("bicycle://pair?payload="));
+        // The URL carries no raw JSON punctuation.
+        assert!(!url.contains('{'));
+        assert_eq!(PairingPayload::from_qr_string(&url).unwrap(), payload);
+    }
+
+    #[test]
+    fn pair_url_rejects_bad_links() {
+        assert!(matches!(
+            PairingPayload::from_qr_string("bicycle://pair?v=1"),
+            Err(PairingError::Url(_))
+        ));
+        assert!(matches!(
+            PairingPayload::from_qr_string("bicycle://pair?payload=%zz"),
+            Err(PairingError::Url(_))
+        ));
+    }
+
+    #[test]
+    fn percent_helpers_roundtrip() {
+        let text = "{\"name\":\"中文 名称\",\"fp\":\"sha256:ab+c\"}";
+        assert_eq!(percent_decode(&percent_encode(text)).unwrap(), text);
     }
 
     #[test]

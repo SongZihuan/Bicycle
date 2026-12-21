@@ -8,6 +8,8 @@ use crate::error::{ErrorCode, ProtocolError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvType {
+    /// Keep whatever the worker is tuned to (nothing requested).
+    Unspecified,
     F16,
     Q8_0,
     Q4_0,
@@ -21,12 +23,14 @@ impl Default for KvType {
 }
 
 /// Options passed to the worker when loading a model.
+///
+/// Zero values mean "no override": the worker keeps its own tuning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadConfig {
     pub n_ctx: u32,
     /// Worker threads; `0` means auto (big cores minus one).
     pub n_threads: u32,
-    /// Layers offloaded to the GPU backend.
+    /// Layers offloaded to the GPU backend; `0` keeps the worker's choice.
     pub n_gpu_layers: u32,
     pub kv_type: KvType,
     pub use_mmap: bool,
@@ -36,6 +40,20 @@ pub struct LoadConfig {
 impl Default for LoadConfig {
     fn default() -> Self {
         Self { n_ctx: 8192, n_threads: 0, n_gpu_layers: 0, kv_type: KvType::default(), use_mmap: true, use_mlock: false }
+    }
+}
+
+impl LoadConfig {
+    /// A config that requests nothing: the worker keeps its own tuning.
+    pub fn no_overrides() -> Self {
+        Self {
+            n_ctx: 0,
+            n_threads: 0,
+            n_gpu_layers: 0,
+            kv_type: KvType::Unspecified,
+            use_mmap: false,
+            use_mlock: false,
+        }
     }
 }
 

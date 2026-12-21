@@ -18,7 +18,7 @@ import java.io.File
  */
 object AppConfig {
     /** Soft quota for downloaded models (docs/architecture.md, decision D4). */
-    const val MODEL_QUOTA_BYTES = 50L * 1024 * 1024 * 1024
+    const val MODEL_QUOTA_BYTES = 20L * 1024 * 1024 * 1024
 
     /** Folder under the shared storage root. */
     private const val MODEL_DIR = "Bicycle/models"

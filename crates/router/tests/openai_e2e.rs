@@ -78,6 +78,7 @@ fn install_repo_model(repo_root: &PathBuf) {
         min_free_disk_mb: None,
         llama_cpp_min_build: None,
         license: None,
+        logo: None,
         sources: vec![ModelSource {
             kind: SourceKind::Local,
             url: "local".into(),
@@ -171,10 +172,11 @@ async fn openai_chat_completions_end_to_end() {
         repo: RepoConfig {
             path: repo_root,
             max_size_gb: 1,
+            local_dirs: Vec::new(),
         },
         ..RouterConfig::default()
     };
-    let sessions = Arc::new(SessionStore::open_in_memory().unwrap());
+    let sessions = Arc::new(SessionStore::open_in_memory().await.unwrap());
     let repo = Arc::new(ModelRepository::open(dir.join("repo")).unwrap());
     let downloads = DownloadManager::new(repo.clone(), 1).unwrap();
     let app = build_router(AppState {
@@ -215,7 +217,7 @@ async fn openai_chat_completions_end_to_end() {
     assert_eq!(response["usage"]["completion_tokens"], 4);
 
     // The exchange is persisted for the session (default when `user` is unset).
-    let stored = sessions.messages("default").unwrap();
+    let stored = sessions.messages("default").await.unwrap();
     assert_eq!(stored.len(), 2, "user + assistant are persisted");
     assert_eq!(stored[0].role, "user");
     assert_eq!(stored[1].content, "Hello from mock!");
@@ -269,7 +271,7 @@ async fn openai_chat_completions_end_to_end() {
     assert!(saw_usage, "include_usage should emit a usage chunk");
 
     // Native session stream: placement, tokens, usage and saved ids.
-    let session = sessions.create(MODEL, "native").unwrap();
+    let session = sessions.create(MODEL, "native").await.unwrap();
     let (status, body) = post_to(
         &app,
         &format!("/control/sessions/{}/messages", session.id),
@@ -307,7 +309,7 @@ async fn openai_chat_completions_end_to_end() {
         );
     }
 
-    let stored = sessions.messages(&session.id).unwrap();
+    let stored = sessions.messages(&session.id).await.unwrap();
     assert_eq!(stored.len(), 2, "the native turn is persisted");
     assert_eq!(stored[1].content, "Hello from mock!");
     assert_eq!(stored[1].device_id.as_deref(), Some("phone-1"));

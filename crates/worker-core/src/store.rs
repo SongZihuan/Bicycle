@@ -23,6 +23,12 @@ pub struct ModelRecord {
     pub last_used: u64,
     #[serde(default)]
     pub sha256_verified: bool,
+    /// Bytes already on disk for an unfinished transfer (`.part` files).
+    ///
+    /// Counted against the quota so failed syncs cannot silently fill the
+    /// disk; recomputed from the filesystem when a sync starts or fails.
+    #[serde(default)]
+    pub partial_bytes: u64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -36,7 +42,7 @@ struct StoreState {
 ///
 /// Invariants:
 /// - the active model is never evicted;
-/// - only `Present` models count against the quota;
+/// - complete models count by size, unfinished ones by their `.part` bytes;
 /// - state is persisted to `<root>/state.json`.
 #[derive(Debug)]
 pub struct ModelStore {
@@ -76,13 +82,15 @@ impl ModelStore {
         self.state.models.values()
     }
 
-    /// Bytes used by complete models.
+    /// Bytes used by complete models and by unfinished `.part` transfers.
     pub fn used_bytes(&self) -> u64 {
         self.state
             .models
             .values()
-            .filter(|m| m.state == DiskState::Present)
-            .map(|m| m.size_bytes)
+            .map(|m| match m.state {
+                DiskState::Present => m.size_bytes,
+                _ => m.partial_bytes,
+            })
             .sum()
     }
 
@@ -93,7 +101,10 @@ impl ModelStore {
         if self.state.models.get(id).is_some_and(|m| m.state == DiskState::Present) {
             return Ok(Vec::new());
         }
-        let evicted = self.evict_until_fits(size_bytes)?;
+        // A leftover `.part` is resumed, not downloaded again: only the
+        // missing bytes need to fit.
+        let partial = self.refresh_partial(id);
+        let evicted = self.evict_until_fits(size_bytes.saturating_sub(partial), id)?;
         self.state.models.insert(
             id.to_owned(),
             ModelRecord {
@@ -102,6 +113,7 @@ impl ModelStore {
                 state: DiskState::Syncing,
                 last_used: now,
                 sha256_verified: false,
+                partial_bytes: partial,
             },
         );
         Ok(evicted)
@@ -113,14 +125,45 @@ impl ModelStore {
         record.state = DiskState::Present;
         record.sha256_verified = true;
         record.last_used = now;
+        record.partial_bytes = 0;
         Ok(())
     }
 
-    /// Mark a sync as failed (keeps the record so the UI can show it).
+    /// Mark a sync as failed (keeps the record so the UI can show it) and
+    /// account the bytes left in `.part` files for a later resume.
     pub fn fail_sync(&mut self, id: &str) {
+        let partial = self.refresh_partial(id);
         if let Some(record) = self.state.models.get_mut(id) {
             record.state = DiskState::Failed;
+            record.partial_bytes = partial;
         }
+    }
+
+    /// Recompute the bytes held by `.part` files of one model.
+    ///
+    /// Returns 0 when the directory does not exist (nothing to resume).
+    fn refresh_partial(&mut self, id: &str) -> u64 {
+        let dir = self.root.join(id);
+        let bytes = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .ends_with(".part")
+                    })
+                    .filter_map(|entry| entry.metadata().ok())
+                    .filter(|meta| meta.is_file())
+                    .map(|meta| meta.len())
+                    .sum()
+            })
+            .unwrap_or(0);
+        if let Some(record) = self.state.models.get_mut(id) {
+            record.partial_bytes = bytes;
+        }
+        bytes
     }
 
     /// Set (or clear) the active model. It must be present on disk.
@@ -156,8 +199,10 @@ impl ModelStore {
         std::fs::create_dir_all(&self.root)?;
         let tmp = self.root.join("state.json.tmp");
         std::fs::write(&tmp, json)?;
-        // Windows rename does not replace an existing file.
+        // Windows rename does not replace an existing file; on POSIX the
+        // rename is atomic, so a crash can never lose the old state.
         let path = self.root.join(STATE_FILE);
+        #[cfg(windows)]
         if path.exists() {
             std::fs::remove_file(&path)?;
         }
@@ -165,7 +210,12 @@ impl ModelStore {
         Ok(())
     }
 
-    fn evict_until_fits(&mut self, required_bytes: u64) -> Result<Vec<String>, StoreError> {
+    /// Evict until `required_bytes` fit, never touching `exclude` (the model
+    /// being synced) nor the active model.
+    ///
+    /// Complete models go first (LRU); only when none is left are failed
+    /// partial transfers dropped, since their `.part` files also hold space.
+    fn evict_until_fits(&mut self, required_bytes: u64, exclude: &str) -> Result<Vec<String>, StoreError> {
         let mut evicted = Vec::new();
         while self.used_bytes().saturating_add(required_bytes) > self.quota_bytes {
             let candidate = self
@@ -173,10 +223,20 @@ impl ModelStore {
                 .models
                 .iter()
                 .filter(|(id, m)| {
-                    m.state == DiskState::Present && Some(id.as_str()) != self.state.active_model.as_deref()
+                    m.state == DiskState::Present
+                        && id.as_str() != exclude
+                        && Some(id.as_str()) != self.state.active_model.as_deref()
                 })
                 .min_by_key(|(_, m)| m.last_used)
-                .map(|(id, _)| id.clone());
+                .map(|(id, _)| id.clone())
+                .or_else(|| {
+                    self.state
+                        .models
+                        .iter()
+                        .filter(|(id, m)| m.state == DiskState::Failed && id.as_str() != exclude)
+                        .min_by_key(|(_, m)| m.last_used)
+                        .map(|(id, _)| id.clone())
+                });
             match candidate {
                 Some(id) => {
                     self.state.models.remove(&id);
@@ -290,8 +350,41 @@ mod tests {
     }
 
     #[test]
-    fn remove_clears_active_pointer() {
-        let dir = temp_dir("remove");
+    fn partial_transfers_count_against_the_quota() {
+        let dir = temp_dir("partial");
+        let mut store = ModelStore::open(dir.clone(), 100).unwrap();
+        store.begin_sync("half", 80, 1).unwrap();
+        std::fs::create_dir_all(dir.join("half")).unwrap();
+        std::fs::write(dir.join("half/m.gguf.part"), vec![0u8; 80]).unwrap();
+        store.fail_sync("half");
+        assert_eq!(store.used_bytes(), 80);
+
+        // A new sync evicts the failed partial when nothing else fits.
+        let evicted = store.begin_sync("next", 30, 2).unwrap();
+        assert_eq!(evicted, vec!["half".to_owned()]);
+        assert_eq!(store.used_bytes(), 0);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resuming_a_partial_only_reserves_the_missing_bytes() {
+        let dir = temp_dir("resume");
+        let mut store = ModelStore::open(dir.clone(), 100).unwrap();
+        store.begin_sync("half", 80, 1).unwrap();
+        std::fs::create_dir_all(dir.join("half")).unwrap();
+        std::fs::write(dir.join("half/m.gguf.part"), vec![0u8; 80]).unwrap();
+        store.fail_sync("half");
+
+        let evicted = store.begin_sync("half", 100, 2).unwrap();
+        assert!(evicted.is_empty());
+        assert_eq!(store.used_bytes(), 80);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remove_clears_active_pointer() {        let dir = temp_dir("remove");
         let mut store = ModelStore::open(dir.clone(), 100).unwrap();
         preset(&mut store, "m1", 10, 5);
         store.set_active(Some("m1")).unwrap();

@@ -83,7 +83,7 @@ async fn sessions_crud_pagination_and_auth() {
     };
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
     let token = pairing.identity().token.clone();
-    let sessions = Arc::new(SessionStore::open_in_memory().unwrap());
+    let sessions = Arc::new(SessionStore::open_in_memory().await.unwrap());
     let repo = Arc::new(ModelRepository::open(dir.join("repo")).unwrap());
     let downloads = DownloadManager::new(repo.clone(), 1).unwrap();
 
@@ -139,6 +139,7 @@ async fn sessions_crud_pagination_and_auth() {
             MessageStatus::Complete,
             &MessageMeta::default(),
         )
+        .await
         .unwrap();
     sessions
         .append_with(
@@ -153,6 +154,7 @@ async fn sessions_crud_pagination_and_auth() {
                 ..MessageMeta::default()
             },
         )
+        .await
         .unwrap();
 
     // List.

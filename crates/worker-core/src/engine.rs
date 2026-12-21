@@ -4,11 +4,17 @@
 //! are blocking and cooperative (they check `abort` between tokens).
 
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use bicycle_protocol::v1::{ChatMessage, FinishReason, SamplingParams};
+use bicycle_protocol::{
+    config::LoadConfig,
+    v1::{ChatMessage, FinishReason, SamplingParams},
+};
 
 /// One decoded token.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +61,8 @@ pub enum EngineError {
     ContextOverflow { prompt_tokens: u32, n_ctx: u32 },
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
+    #[error("invalid GBNF grammar")]
+    InvalidGrammar,
     #[error("engine error: {0}")]
     Other(String),
 }
@@ -66,6 +74,7 @@ impl EngineError {
             Self::NotLoaded | Self::ModelMissing(_) => ErrorCode::ModelNotPresent,
             Self::Cancelled => ErrorCode::Cancelled,
             Self::ContextOverflow { .. } => ErrorCode::ContextOverflow,
+            Self::InvalidGrammar => ErrorCode::Protocol,
             Self::Unsupported(_) | Self::Other(_) => ErrorCode::Internal,
         }
     }
@@ -78,6 +87,8 @@ impl EngineError {
 /// Everything an engine needs for one generation, borrowed from the request.
 pub struct GenerateInput<'a> {
     pub model_id: &'a str,
+    /// Chat session the request belongs to: KV reuse must not cross sessions.
+    pub session_id: &'a str,
     pub messages: &'a [ChatMessage],
     pub sampling: &'a SamplingParams,
     pub grammar: Option<&'a str>,
@@ -102,7 +113,7 @@ pub struct EmbedStats {
 /// Backend interface. Implementations: `MockEngine` (desktop tests),
 /// `LlamaEngine` (llama.cpp FFI), `RemoteEngine` (Android `:llm` process).
 pub trait Engine: Send {
-    fn load(&mut self, model_id: &str, n_ctx: u32) -> Result<(), EngineError>;
+    fn load(&mut self, model_id: &str, config: &LoadConfig) -> Result<(), EngineError>;
     fn unload(&mut self);
     /// Optional post-load warmup (a tiny prefill). Default: nothing to do.
     fn warmup(&mut self) -> Result<(), EngineError> {
@@ -151,6 +162,10 @@ pub struct MockEngine {
     pub load_delay: Duration,
     /// When set, warmup fails after a successful load.
     pub warmup_fails: bool,
+    /// Counts `unload` calls; shared with clones so tests can observe them.
+    pub unloads: Arc<AtomicU32>,
+    /// Options passed to the last successful `load`.
+    pub last_load: Arc<Mutex<LoadConfig>>,
 }
 
 impl MockEngine {
@@ -163,6 +178,8 @@ impl MockEngine {
             fail_load: None,
             load_delay: Duration::ZERO,
             warmup_fails: false,
+            unloads: Arc::new(AtomicU32::new(0)),
+            last_load: Arc::new(Mutex::new(LoadConfig::default())),
         }
     }
 
@@ -202,7 +219,7 @@ impl Default for MockEngine {
 }
 
 impl Engine for MockEngine {
-    fn load(&mut self, model_id: &str, _n_ctx: u32) -> Result<(), EngineError> {
+    fn load(&mut self, model_id: &str, config: &LoadConfig) -> Result<(), EngineError> {
         if !self.load_delay.is_zero() {
             std::thread::sleep(self.load_delay);
         }
@@ -211,11 +228,13 @@ impl Engine for MockEngine {
             return Err(EngineError::ModelMissing(model_id.to_owned()));
         }
         self.loaded = Some(model_id.to_owned());
+        *self.last_load.lock().expect("last load poisoned") = config.clone();
         Ok(())
     }
 
     fn unload(&mut self) {
         self.loaded = None;
+        self.unloads.fetch_add(1, Ordering::Relaxed);
     }
 
     fn warmup(&mut self) -> Result<(), EngineError> {
@@ -345,8 +364,14 @@ mod tests {
 
     use super::*;
 
-    fn input() -> GenerateInput<'static> {
-        // Leak-free defaults for the test: static slices.
+    fn load_config(n_ctx: u32) -> LoadConfig {
+        LoadConfig {
+            n_ctx,
+            ..LoadConfig::default()
+        }
+    }
+
+    fn input() -> GenerateInput<'static> {        // Leak-free defaults for the test: static slices.
         static MESSAGES: std::sync::OnceLock<Vec<ChatMessage>> = std::sync::OnceLock::new();
         static SAMPLING: std::sync::OnceLock<SamplingParams> = std::sync::OnceLock::new();
         let messages = MESSAGES.get_or_init(|| {
@@ -358,6 +383,7 @@ mod tests {
         let sampling = SAMPLING.get_or_init(SamplingParams::default);
         GenerateInput {
             model_id: "m",
+            session_id: "s1",
             messages,
             sampling,
             grammar: None,
@@ -374,7 +400,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, EngineError::NotLoaded);
 
-        engine.load("m", 4096).unwrap();
+        engine.load("m", &load_config(4096)).unwrap();
         let stats = engine
             .generate(input(), &abort, &mut |_| {}, &mut |_| true)
             .unwrap();
@@ -385,7 +411,7 @@ mod tests {
     #[test]
     fn mock_respects_max_tokens() {
         let mut engine = MockEngine::default();
-        engine.load("m", 4096).unwrap();
+        engine.load("m", &load_config(4096)).unwrap();
         let abort = AtomicBool::new(false);
         let mut sampling = SamplingParams::default();
         sampling.max_tokens = 2;
@@ -395,6 +421,7 @@ mod tests {
         }];
         let input = GenerateInput {
             model_id: "m",
+            session_id: "s1",
             messages: &messages,
             sampling: &sampling,
             grammar: None,
@@ -410,7 +437,7 @@ mod tests {
     #[test]
     fn abort_stops_generation() {
         let mut engine = MockEngine::default().slow(Duration::from_millis(5));
-        engine.load("m", 4096).unwrap();
+        engine.load("m", &load_config(4096)).unwrap();
         let abort = AtomicBool::new(false);
         let mut seen = 0;
         let result = engine.generate(input(), &abort, &mut |_| {}, &mut |_| {
@@ -425,7 +452,7 @@ mod tests {
     #[test]
     fn consumer_gone_stops_generation() {
         let mut engine = MockEngine::default();
-        engine.load("m", 4096).unwrap();
+        engine.load("m", &load_config(4096)).unwrap();
         let abort = AtomicBool::new(false);
         let result = engine.generate(input(), &abort, &mut |_| {}, &mut |_| false);
         assert_eq!(result.unwrap_err(), EngineError::Cancelled);

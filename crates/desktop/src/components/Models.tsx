@@ -8,6 +8,7 @@ import {
   startDownload,
 } from "../api";
 import { Icon } from "./Icon";
+import { ModelLogo } from "./ModelLogo";
 import type { DownloadList, DownloadSnapshot, DownloadState, ModelView } from "../types";
 
 const GB = 1024 ** 3;
@@ -252,14 +253,19 @@ export function Models({
               return (
                 <tr key={model.id}>
                   <td className="model-cell">
-                    <div className="model-name">{model.display_name}</div>
-                    <div className="model-id mono" title={model.id}>
-                      {model.id}
-                    </div>
-                    <div className="chips">
-                      {model.family && <span className="chip">{model.family}</span>}
-                      {model.quant && <span className="chip">{model.quant}</span>}
-                      {model.params_b != null && <span className="chip">{model.params_b}B</span>}
+                    <div className="model-row">
+                      <ModelLogo model={model} />
+                      <div className="model-text">
+                        <div className="model-name">{model.display_name}</div>
+                        <div className="model-id mono" title={model.id}>
+                          {model.id}
+                        </div>
+                        <div className="chips">
+                          {model.family && <span className="chip">{model.family}</span>}
+                          {model.quant && <span className="chip">{model.quant}</span>}
+                          {model.params_b != null && <span className="chip">{model.params_b}B</span>}
+                        </div>
+                      </div>
                     </div>
                   </td>
 

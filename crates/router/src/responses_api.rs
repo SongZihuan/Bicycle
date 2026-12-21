@@ -123,6 +123,7 @@ pub async fn responses(
         match state
             .sessions
             .history(&session_id, chat::MAX_HISTORY_MESSAGES)
+            .await
         {
             Ok(recent) => {
                 let current = std::mem::take(&mut worker_request.messages);
@@ -154,7 +155,7 @@ pub async fn responses(
                 "error",
                 None,
                 Some(&err.to_string()),
-            );
+            ).await;
             return chat_error_response(err);
         }
     };
@@ -285,7 +286,7 @@ async fn collect(
             }
             PumpEvent::Finished { usage, finish } => break (usage, finish),
             PumpEvent::Failed { code, message } => {
-                recorder.finish(&text, MessageStatus::Error, "error", None, Some(&message));
+                recorder.finish(&text, MessageStatus::Error, "error", None, Some(&message)).await;
                 return Err(worker_error(code, message));
             }
             PumpEvent::Timeout => {
@@ -295,7 +296,7 @@ async fn collect(
                     "timeout",
                     None,
                     Some("worker_timeout"),
-                );
+                ).await;
                 return Err(openai_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "timeout",
@@ -311,7 +312,7 @@ async fn collect(
                     "error",
                     None,
                     Some("worker_disconnected"),
-                );
+                ).await;
                 return Err(openai_error(
                     StatusCode::BAD_GATEWAY,
                     "server_error",
@@ -344,7 +345,7 @@ async fn collect(
         finish_name,
         Some(usage),
         None,
-    );
+    ).await;
     Ok(Completion {
         request_id,
         text,
@@ -434,7 +435,7 @@ fn stream_response(
                                 "cancelled",
                                 None,
                                 None,
-                            );
+                            ).await;
                             break 'stream;
                         }
                     }
@@ -585,7 +586,7 @@ async fn finish_response(
         finish_name,
         Some(usage),
         None,
-    );
+    ).await;
 
     let mut item = OutputMessage::new(message_id);
     item.status = "completed".into();
@@ -631,7 +632,7 @@ async fn fail_response(
         "error",
         None,
         Some(record_error),
-    );
+    ).await;
     response.status = ResponseStatus::Failed;
     response.error = Some(serde_json::json!({
         "message": record_error,

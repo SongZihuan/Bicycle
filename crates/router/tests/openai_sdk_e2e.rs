@@ -85,6 +85,7 @@ fn install_repo_model(repo_root: &PathBuf) {
         min_free_disk_mb: None,
         llama_cpp_min_build: None,
         license: None,
+        logo: None,
         sources: vec![ModelSource {
             kind: SourceKind::Local,
             url: "local".into(),
@@ -160,6 +161,7 @@ async fn fixture(name: &str) -> Fixture {
         repo: RepoConfig {
             path: repo_root,
             max_size_gb: 1,
+            local_dirs: Vec::new(),
         },
         api: bicycle_router::config::ApiConfig {
             key: Some("sk-bicycle-sdk-test".into()),
@@ -177,7 +179,7 @@ async fn fixture(name: &str) -> Fixture {
         scheduler: scheduler.clone(),
         pairing,
         api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
-        sessions: Arc::new(SessionStore::open_in_memory().unwrap()),
+        sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });

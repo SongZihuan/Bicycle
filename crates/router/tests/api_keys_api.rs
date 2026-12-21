@@ -39,7 +39,7 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn state(dir: &Path) -> AppState {
+async fn state(dir: &Path) -> AppState {
     let config = RouterConfig {
         bind: "127.0.0.1".into(),
         data_dir: dir.to_path_buf(),
@@ -57,7 +57,7 @@ fn state(dir: &Path) -> AppState {
         scheduler: Arc::new(tokio::sync::Mutex::new(Scheduler::default())),
         pairing: Arc::new(PairingManager::load_or_create(dir, "Test-PC").unwrap()),
         api_keys: Arc::new(ApiKeyStore::in_memory()),
-        sessions: Arc::new(SessionStore::open_in_memory().unwrap()),
+        sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     }
@@ -101,7 +101,7 @@ async fn call(
 #[tokio::test]
 async fn keys_are_minted_listed_rotated_and_revoked() {
     let dir = temp_dir("lifecycle");
-    let app_state = state(&dir);
+    let app_state = state(&dir).await;
     let admin = app_state.pairing.identity().token.clone();
     let app = build_router(app_state);
 
@@ -203,7 +203,7 @@ async fn keys_are_minted_listed_rotated_and_revoked() {
 #[tokio::test]
 async fn conversation_only_key_cannot_run_inference() {
     let dir = temp_dir("scopes");
-    let app_state = state(&dir);
+    let app_state = state(&dir).await;
     let admin = app_state.pairing.identity().token.clone();
     let app = build_router(app_state);
 

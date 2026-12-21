@@ -14,7 +14,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use bicycle_protocol::v1::{ChatMessage, FinishReason, SamplingParams};
+use bicycle_protocol::{
+    config::LoadConfig,
+    v1::{ChatMessage, FinishReason, SamplingParams},
+};
 use bicycle_worker_core::engine::{Engine, GenerateInput};
 use bicycle_worker_llama::LlamaEngine;
 
@@ -29,6 +32,13 @@ fn temp_dir(name: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn test_load_config() -> LoadConfig {
+    LoadConfig {
+        n_ctx: 512,
+        ..LoadConfig::default()
+    }
 }
 
 #[test]
@@ -48,7 +58,7 @@ fn loads_and_generates_with_a_real_model() {
     std::fs::copy(&model, model_dir.join("model.gguf")).unwrap();
 
     let mut engine = LlamaEngine::new(&models);
-    engine.load("test-model", 512).expect("load model");
+    engine.load("test-model", &test_load_config()).expect("load model");
     assert_eq!(engine.active_model(), Some("test-model"));
     assert!(engine.n_ctx() >= 512);
 
@@ -68,6 +78,7 @@ fn loads_and_generates_with_a_real_model() {
     };
     let input = GenerateInput {
         model_id: "test-model",
+        session_id: "test-session",
         messages: &messages,
         sampling: &sampling,
         grammar: None,
@@ -118,6 +129,7 @@ fn loads_and_generates_with_a_real_model() {
         .generate(
             GenerateInput {
                 model_id: "test-model",
+                session_id: "test-session",
                 messages: &follow_up,
                 sampling: &sampling,
                 grammar: None,
@@ -140,7 +152,7 @@ fn loads_and_generates_with_a_real_model() {
 fn missing_model_is_reported() {
     let dir = temp_dir("missing");
     let mut engine = LlamaEngine::new(&dir);
-    let err = engine.load("nope", 512).unwrap_err();
+    let err = engine.load("nope", &test_load_config()).unwrap_err();
     assert!(matches!(
         err,
         bicycle_worker_core::engine::EngineError::ModelMissing(_)

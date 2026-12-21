@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bicycle_protocol::v1::FinishReason;
+use bicycle_protocol::{config::LoadConfig, v1::FinishReason};
 use bicycle_worker_core::engine::{
     Engine, EngineError, EngineToken, GenStart, GenStats, GenerateInput,
 };
@@ -90,7 +90,7 @@ fn call<'local>(
 }
 
 impl Engine for RemoteEngine {
-    fn load(&mut self, model_id: &str, n_ctx: u32) -> Result<(), EngineError> {
+    fn load(&mut self, model_id: &str, config: &LoadConfig) -> Result<(), EngineError> {
         let mut env = self.env()?;
         let model = env.new_string(model_id).map_err(jni_err)?;
         let model: &JObject = &model;
@@ -99,7 +99,7 @@ impl Engine for RemoteEngine {
             &self.bridge,
             "load",
             "(Ljava/lang/String;I)V",
-            &[JValue::Object(model), JValue::Int(n_ctx as i32)],
+            &[JValue::Object(model), JValue::Int(config.n_ctx as i32)],
         )?
         .v()
         .map_err(jni_err)?;
@@ -217,6 +217,7 @@ impl Engine for RemoteEngine {
                         "model_not_present" => {
                             EngineError::ModelMissing(input.model_id.to_owned())
                         }
+                        "invalid_grammar" => EngineError::InvalidGrammar,
                         _ => EngineError::Other(message),
                     });
                 }

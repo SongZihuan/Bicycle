@@ -18,6 +18,9 @@ pub enum ErrorCode {
     ThermalLimit,
     BatteryLow,
     Internal,
+    ContextOverflow,
+    Protocol,
+    SyncFailed,
 }
 
 impl ErrorCode {
@@ -33,6 +36,9 @@ impl ErrorCode {
             Self::ThermalLimit => "thermal_limit",
             Self::BatteryLow => "battery_low",
             Self::Internal => "internal",
+            Self::ContextOverflow => "context_overflow",
+            Self::Protocol => "protocol",
+            Self::SyncFailed => "sync_failed",
         }
     }
 
@@ -40,7 +46,12 @@ impl ErrorCode {
     pub const fn is_retryable(self) -> bool {
         matches!(
             self,
-            Self::ModelSwitching | Self::OutOfMemory | Self::QueueFull | Self::ThermalLimit | Self::BatteryLow
+            Self::ModelSwitching
+                | Self::OutOfMemory
+                | Self::QueueFull
+                | Self::ThermalLimit
+                | Self::BatteryLow
+                | Self::SyncFailed
         )
     }
 }
@@ -79,8 +90,11 @@ mod tests {
     #[test]
     fn retryable_codes() {
         assert!(ErrorCode::ModelSwitching.is_retryable());
+        assert!(ErrorCode::SyncFailed.is_retryable());
         assert!(!ErrorCode::Unauthorized.is_retryable());
         assert!(!ErrorCode::Cancelled.is_retryable());
+        assert!(!ErrorCode::ContextOverflow.is_retryable());
+        assert!(!ErrorCode::Protocol.is_retryable());
     }
 
     #[test]

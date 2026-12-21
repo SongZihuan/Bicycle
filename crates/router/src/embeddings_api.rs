@@ -115,9 +115,9 @@ async fn dispatch_embed(
     let mut attempts = 0usize;
 
     loop {
-        let (decision, lease) = {
+        let (decision, switch, lease) = {
             let mut scheduler = state.scheduler.lock().await;
-            let decision = scheduler.route_excluding(
+            let (decision, switch) = scheduler.route_and_hold_switch(
                 &RouteRequest {
                     session_id: EMBED_SESSION_ID.to_owned(),
                     model_id: model_id.clone(),
@@ -125,7 +125,7 @@ async fn dispatch_embed(
                 &excluded,
             )?;
             let lease = scheduler.reserve(&decision.device_id);
-            (decision, lease)
+            (decision, switch, lease)
         };
         let device_id = decision.device_id.clone();
 
@@ -149,20 +149,26 @@ async fn dispatch_embed(
             continue;
         }
 
-        if decision.needs_load
-            && let Err(err) = ensure_model_ready(state, &device_id, &model_id).await
-        {
-            excluded.push(device_id);
-            state
-                .scheduler
-                .lock()
-                .await
-                .release_session(EMBED_SESSION_ID);
-            if attempts >= MAX_PLACEMENT_RETRIES {
-                return Err(err);
+        if decision.needs_load {
+            // Held across the load so the worker stays unroutable even if
+            // this request is cancelled.
+            let result = {
+                let _switch = switch;
+                ensure_model_ready(state, &device_id, &model_id).await
+            };
+            if let Err(err) = result {
+                excluded.push(device_id);
+                state
+                    .scheduler
+                    .lock()
+                    .await
+                    .release_session(EMBED_SESSION_ID);
+                if attempts >= MAX_PLACEMENT_RETRIES {
+                    return Err(err);
+                }
+                attempts += 1;
+                continue;
             }
-            attempts += 1;
-            continue;
         }
 
         let mut generation = match state

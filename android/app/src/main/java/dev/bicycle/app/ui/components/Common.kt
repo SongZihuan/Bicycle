@@ -4,7 +4,6 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import dev.bicycle.app.ui.theme.LocalDarkTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -83,7 +83,7 @@ enum class Tone { Neutral, Brand, Ok, Warn, Error }
  */
 @Composable
 fun StatusChip(text: String, tone: Tone, modifier: Modifier = Modifier) {
-    val dark = isSystemInDarkTheme()
+    val dark = LocalDarkTheme.current
     val (containerTarget, contentTarget) = when (tone) {
         Tone.Neutral -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
         Tone.Brand -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
@@ -266,8 +266,13 @@ fun InfoRow(
     value: String,
     modifier: Modifier = Modifier,
     valueColor: Color = Color.Unspecified,
+    // Optional action after the value (copy button, link…).
+    trailing: (@Composable RowScope.() -> Unit)? = null,
 ) {
-    Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(
             text = label,
             style = MaterialTheme.typography.bodyMedium,
@@ -283,6 +288,7 @@ fun InfoRow(
             textAlign = TextAlign.End,
             modifier = Modifier.weight(1f),
         )
+        trailing?.invoke(this)
     }
 }
 

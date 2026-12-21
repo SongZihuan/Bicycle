@@ -57,8 +57,8 @@ class RouterDiscovery(
     @Volatile
     private var udpSocket: DatagramSocket? = null
 
-    /** Endpoints already reported by either discovery path this session. */
-    private val seen = mutableSetOf<String>()
+    /** Last reported candidate per endpoint (either discovery path). */
+    private val seen = mutableMapOf<String, RouterCandidate>()
 
     /** mDNS service name -> candidate last reported for it (for LOST). */
     private val serviceCandidates = mutableMapOf<String, RouterCandidate>()
@@ -150,12 +150,17 @@ class RouterDiscovery(
     }
 
     private fun emit(candidate: RouterCandidate) {
-        val isNew = synchronized(seen) { seen.add(candidate.endpoint) }
-        if (isNew) onFound(candidate)
+        // Re-emit when the endpoint is new *or* its identity got enriched by
+        // a later resolve; identical repeats (UDP offers every 2s) are dropped.
+        synchronized(seen) {
+            if (seen[candidate.endpoint] == candidate) return
+            seen[candidate.endpoint] = candidate
+        }
+        onFound(candidate)
     }
 
     private fun retract(candidate: RouterCandidate) {
-        val wasReported = synchronized(seen) { seen.remove(candidate.endpoint) }
+        val wasReported = synchronized(seen) { seen.remove(candidate.endpoint) != null }
         if (wasReported) onLost(candidate)
     }
 

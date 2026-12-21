@@ -136,6 +136,8 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = appVersionName
+        // Shown on the settings page so a tester can tell builds apart.
+        buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
     }
 
     signingConfigs {
@@ -171,6 +173,8 @@ android {
     buildFeatures {
         aidl = true
         compose = true
+        // GIT_HASH is exposed through BuildConfig.
+        buildConfig = true
     }
 }
 

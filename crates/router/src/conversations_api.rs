@@ -72,7 +72,7 @@ pub async fn create_conversation(
         .unwrap_or(DEFAULT_TITLE);
     let model = request.model.as_deref().unwrap_or_default();
 
-    let session = match state.sessions.create(model, title) {
+    let session = match state.sessions.create(model, title).await {
         Ok(session) => session,
         Err(err) => return internal(err),
     };
@@ -80,19 +80,20 @@ pub async fn create_conversation(
         && let Err(err) = state
             .sessions
             .set_metadata(&session.id, &Value::Object(metadata))
+            .await
     {
         return internal(err);
     }
 
     if let Some(items) = request.items
-        && let Err(response) = append_items(&state, &session.id, items)
+        && let Err(response) = append_items(&state, &session.id, items).await
     {
         // Do not leave an empty conversation behind a failed create.
-        let _ = state.sessions.delete(&session.id);
+        let _ = state.sessions.delete(&session.id).await;
         return response;
     }
 
-    match conversation(&state, &session.id) {
+    match conversation(&state, &session.id).await {
         Ok(Some(conversation)) => Json(conversation).into_response(),
         Ok(None) => not_found("conversation", &session.id),
         Err(err) => internal(err),
@@ -109,14 +110,14 @@ pub async fn list_conversations(
         query.after.as_deref(),
         query.q.as_deref(),
         ascending(query.order.as_deref()),
-    ) {
+    ).await {
         Ok(page) => page,
         Err(err) => return internal(err),
     };
     let has_more = page.next_cursor.is_some();
     let mut data = Vec::with_capacity(page.sessions.len());
     for session in page.sessions {
-        match conversation_from_summary(&state, session) {
+        match conversation_from_summary(&state, session).await {
             Ok(conversation) => data.push(conversation),
             Err(err) => return internal(err),
         }
@@ -126,7 +127,7 @@ pub async fn list_conversations(
 
 /// `GET /v1/conversations/{id}`
 pub async fn get_conversation(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match conversation(&state, &id) {
+    match conversation(&state, &id).await {
         Ok(Some(conversation)) => Json(conversation).into_response(),
         Ok(None) => not_found("conversation", &id),
         Err(err) => internal(err),
@@ -139,7 +140,7 @@ pub async fn update_conversation(
     Path(id): Path<String>,
     Json(request): Json<ConversationUpdateRequest>,
 ) -> Response {
-    match state.sessions.get(&id) {
+    match state.sessions.get(&id).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found("conversation", &id),
         Err(err) => return internal(err),
@@ -150,15 +151,19 @@ pub async fn update_conversation(
             Err(response) => return response,
         };
         if let Some(title) = metadata.get("title").and_then(Value::as_str)
-            && let Err(err) = state.sessions.rename(&id, title)
+            && let Err(err) = state.sessions.rename(&id, title).await
         {
             return internal(err);
         }
-        if let Err(err) = state.sessions.set_metadata(&id, &Value::Object(metadata)) {
+        if let Err(err) = state
+            .sessions
+            .set_metadata(&id, &Value::Object(metadata))
+            .await
+        {
             return internal(err);
         }
     }
-    match conversation(&state, &id) {
+    match conversation(&state, &id).await {
         Ok(Some(conversation)) => Json(conversation).into_response(),
         Ok(None) => not_found("conversation", &id),
         Err(err) => internal(err),
@@ -170,7 +175,7 @@ pub async fn delete_conversation(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.sessions.delete(&id) {
+    match state.sessions.delete(&id).await {
         Ok(true) => {
             state.scheduler.lock().await.release_session(&id);
             Json(ConversationDeleted::new(id)).into_response()
@@ -190,7 +195,7 @@ pub async fn create_items(
     Path(id): Path<String>,
     Json(request): Json<ItemCreateRequest>,
 ) -> Response {
-    match state.sessions.get(&id) {
+    match state.sessions.get(&id).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found("conversation", &id),
         Err(err) => return internal(err),
@@ -198,7 +203,7 @@ pub async fn create_items(
     if request.items.is_empty() {
         return bad_request("items is required", "items", "missing_required_parameter");
     }
-    let created = match append_items(&state, &id, request.items) {
+    let created = match append_items(&state, &id, request.items).await {
         Ok(created) => created,
         Err(response) => return response,
     };
@@ -211,7 +216,7 @@ pub async fn list_items(
     Path(id): Path<String>,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    match state.sessions.get(&id) {
+    match state.sessions.get(&id).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found("conversation", &id),
         Err(err) => return internal(err),
@@ -225,7 +230,7 @@ pub async fn list_items(
         cursor,
         page_limit(query.limit),
         ascending(query.order.as_deref()),
-    ) {
+    ).await {
         Ok(page) => page,
         Err(err) => return internal(err),
     };
@@ -244,7 +249,7 @@ pub async fn get_item(
         Ok(None) => return not_found("item", &item_id),
         Err(response) => return response,
     };
-    match state.sessions.message(&id, message_id) {
+    match state.sessions.message(&id, message_id).await {
         Ok(Some(message)) => Json(item_from_message(&message)).into_response(),
         Ok(None) => not_found("item", &item_id),
         Err(err) => internal(err),
@@ -261,7 +266,7 @@ pub async fn delete_item(
         Ok(None) => return not_found("item", &item_id),
         Err(response) => return response,
     };
-    match state.sessions.delete_message(&id, message_id) {
+    match state.sessions.delete_message(&id, message_id).await {
         Ok(true) => Json(json!({
             "id": item_id,
             "object": "conversation.item.deleted",
@@ -278,7 +283,7 @@ pub async fn delete_item(
 // ============================================================================
 
 /// Append conversation items as stored messages, in order.
-fn append_items(
+async fn append_items(
     state: &AppState,
     session_id: &str,
     items: Vec<ConversationItemInput>,
@@ -313,11 +318,13 @@ fn append_items(
                 MessageStatus::Complete,
                 &MessageMeta::default(),
             )
+            .await
             .map_err(internal)?
             .ok_or_else(|| not_found("conversation", session_id))?;
         let stored = state
             .sessions
             .message(session_id, id)
+            .await
             .map_err(internal)?
             .ok_or_else(|| not_found("item", &item_id(id)))?;
         created.push(item_from_message(&stored));
@@ -325,23 +332,24 @@ fn append_items(
     Ok(created)
 }
 
-fn conversation(
+async fn conversation(
     state: &AppState,
     id: &str,
 ) -> Result<Option<Conversation>, crate::session::SessionError> {
-    match state.sessions.get(id)? {
-        Some(summary) => Ok(Some(conversation_from_summary(state, summary)?)),
+    match state.sessions.get(id).await? {
+        Some(summary) => Ok(Some(conversation_from_summary(state, summary).await?)),
         None => Ok(None),
     }
 }
 
-fn conversation_from_summary(
+async fn conversation_from_summary(
     state: &AppState,
     summary: SessionSummary,
 ) -> Result<Conversation, crate::session::SessionError> {
     let metadata = state
         .sessions
-        .metadata(&summary.id)?
+        .metadata(&summary.id)
+        .await?
         .unwrap_or_else(|| json!({}));
     let metadata = with_title(metadata, &summary.title);
     Ok(Conversation::new(

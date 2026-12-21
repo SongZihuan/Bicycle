@@ -92,6 +92,7 @@ pub async fn list_sessions(
     state
         .sessions
         .list_page(limit, query.cursor.as_deref(), query.q.as_deref())
+        .await
         .map(Json)
         .map_err(internal)
 }
@@ -110,6 +111,7 @@ pub async fn create_session(
     let session = state
         .sessions
         .create(&body.model_id, title)
+        .await
         .map_err(internal)?;
     Ok((StatusCode::CREATED, Json(session)))
 }
@@ -125,12 +127,14 @@ pub async fn session_detail(
     let session = state
         .sessions
         .get(&id)
+        .await
         .map_err(internal)?
         .ok_or_else(|| not_found(&id))?;
     let limit = query.limit.unwrap_or(MESSAGE_PAGE).clamp(1, MAX_PAGE);
     let messages = state
         .sessions
         .messages_page(&id, query.before, limit)
+        .await
         .map_err(internal)?;
     Ok(Json(SessionDetail { session, messages }))
 }
@@ -145,7 +149,7 @@ pub async fn update_session(
     authorize(&state, &headers)?;
 
     if let Some(title) = body.title {
-        if !state.sessions.rename(&id, &title).map_err(internal)? {
+        if !state.sessions.rename(&id, &title).await.map_err(internal)? {
             return Err(not_found(&id));
         }
     }
@@ -153,7 +157,7 @@ pub async fn update_session(
         if model_id.trim().is_empty() {
             return Err(bad_request("model_id must not be empty"));
         }
-        if !state.sessions.set_model(&id, &model_id).map_err(internal)? {
+        if !state.sessions.set_model(&id, &model_id).await.map_err(internal)? {
             return Err(not_found(&id));
         }
         // The old placement (and its KV) no longer belongs to this session.
@@ -163,6 +167,7 @@ pub async fn update_session(
     let session = state
         .sessions
         .get(&id)
+        .await
         .map_err(internal)?
         .ok_or_else(|| not_found(&id))?;
     Ok(Json(session))
@@ -175,7 +180,7 @@ pub async fn delete_session(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, Response> {
     authorize(&state, &headers)?;
-    if !state.sessions.delete(&id).map_err(internal)? {
+    if !state.sessions.delete(&id).await.map_err(internal)? {
         return Err(not_found(&id));
     }
     state.scheduler.lock().await.release_session(&id);
@@ -253,6 +258,7 @@ pub async fn send_message(
     let session = state
         .sessions
         .get(&id)
+        .await
         .map_err(internal)?
         .ok_or_else(|| not_found(&id))?;
     let model_id = body
@@ -281,13 +287,14 @@ pub async fn send_message(
         String::new(),
         Some(body.content.clone()),
     );
-    let user_message_id = recorder.begin();
+    let user_message_id = recorder.begin().await;
 
     // The store is the source of truth for the prompt: the UI only sends the
     // new message.
     let history = state
         .sessions
         .history(&id, chat::MAX_HISTORY_MESSAGES)
+        .await
         .map_err(internal)?;
     let messages: Vec<ChatMessage> = history
         .into_iter()
@@ -323,7 +330,7 @@ pub async fn send_message(
                 "error",
                 None,
                 Some(&err.to_string()),
-            );
+            ).await;
             return Err(chat_error(err));
         }
     };
@@ -351,7 +358,7 @@ pub async fn send_message(
                         "timeout",
                         None,
                         Some("worker_timeout"),
-                    );
+                    ).await;
                     let _ = send_event(
                         &tx,
                         &SessionEvent::Error {
@@ -370,7 +377,7 @@ pub async fn send_message(
                         "error",
                         None,
                         Some("worker_disconnected"),
-                    );
+                    ).await;
                     let _ = send_event(
                         &tx,
                         &SessionEvent::Error {
@@ -411,7 +418,7 @@ pub async fn send_message(
                                 "cancelled",
                                 None,
                                 None,
-                            );
+                            ).await;
                             break;
                         }
                     }
@@ -424,7 +431,7 @@ pub async fn send_message(
                             finish,
                             Some(usage),
                             None,
-                        );
+                        ).await;
                         let _ = send_event(
                             &tx,
                             &SessionEvent::Finished {
@@ -444,7 +451,7 @@ pub async fn send_message(
                             "error",
                             None,
                             Some(&err.message),
-                        );
+                        ).await;
                         let _ = send_event(
                             &tx,
                             &SessionEvent::Error {
@@ -465,7 +472,7 @@ pub async fn send_message(
                         "error",
                         None,
                         Some(&err.message),
-                    );
+                    ).await;
                     let _ = send_event(
                         &tx,
                         &SessionEvent::Error {

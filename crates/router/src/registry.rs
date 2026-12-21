@@ -95,19 +95,10 @@ impl DeviceRegistry {
         self.devices.remove(id)
     }
 
-    /// Persist to disk (write-then-rename).
+    /// Persist to disk (atomic replace, owner-only permissions).
     pub fn save(&self) -> Result<(), RegistryError> {
         let json = serde_json::to_string_pretty(&self.devices).map_err(RegistryError::Json)?;
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        // Windows rename does not replace an existing file.
-        if self.path.exists() {
-            std::fs::remove_file(&self.path)?;
-        }
-        std::fs::rename(&tmp, &self.path)?;
+        crate::private_file::write_private(&self.path, json.as_bytes())?;
         Ok(())
     }
 }

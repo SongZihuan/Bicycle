@@ -15,6 +15,7 @@ use std::{
 };
 
 use bicycle_protocol::{
+    config::LoadConfig,
     session::Seq,
     v1::{
         BusyPolicy, EmbedRequest, EmbedResponse, Embedding, ErrorCode, GenEvent, GenFinished,
@@ -32,6 +33,10 @@ use crate::{
 
 /// How long a token may wait for a consumer before the generation is aborted.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a terminal frame may wait for a consumer. Short: the runner must
+/// not stay busy on a client that stopped reading.
+pub const TERMINAL_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long a switch waits for in-flight work before force-cancelling it
 /// (`BusyPolicy::Drain`).
@@ -71,7 +76,7 @@ enum RunnerCommand {
     Load {
         request_id: String,
         model_id: String,
-        n_ctx: u32,
+        options: LoadConfig,
         events: mpsc::Sender<WorkerMessage>,
     },
     Unload {
@@ -194,11 +199,31 @@ impl RunnerHandle {
         n_ctx: u32,
         events: mpsc::Sender<WorkerMessage>,
     ) -> Result<(), DispatchError> {
+        self.load_with_options(
+            request_id,
+            model_id,
+            LoadConfig {
+                n_ctx,
+                ..LoadConfig::default()
+            },
+            events,
+        )
+        .await
+    }
+
+    /// Load with the full option set sent by the router.
+    pub async fn load_with_options(
+        &self,
+        request_id: String,
+        model_id: String,
+        options: LoadConfig,
+        events: mpsc::Sender<WorkerMessage>,
+    ) -> Result<(), DispatchError> {
         self.tx
             .try_send(RunnerCommand::Load {
                 request_id,
                 model_id,
-                n_ctx,
+                options,
                 events,
             })
             .map_err(map_send_error)
@@ -368,14 +393,14 @@ fn runner_loop(
     switching: Arc<AtomicUsize>,
 ) {
     let mut lifecycle = Lifecycle::Unloaded;
-    let mut active_n_ctx = 0u32;
+    let mut active_load = LoadConfig::default();
 
     while let Some(command) = rx.blocking_recv() {
         match command {
             RunnerCommand::Load {
                 request_id,
                 model_id,
-                n_ctx,
+                options,
                 events,
             } => {
                 let mut seq = Seq::default();
@@ -411,9 +436,9 @@ fn runner_loop(
                 publish(&status, lifecycle, None, &*engine);
                 let _ = events.blocking_send(state(&model_id, RuntimeState::Loading, ""));
 
-                match engine.load(&model_id, n_ctx) {
+                match engine.load(&model_id, &options) {
                     Ok(()) => {
-                        active_n_ctx = n_ctx;
+                        active_load = options;
                         lifecycle = transition(lifecycle, LifecycleEvent::LoadSucceeded)
                             .unwrap_or(lifecycle);
                         publish(&status, lifecycle, None, &*engine);
@@ -449,12 +474,14 @@ fn runner_loop(
                             error: String::new(),
                         }),
                     ));
-                    engine.unload();
-                    active_n_ctx = 0;
-                    lifecycle = transition(lifecycle, LifecycleEvent::UnloadSucceeded)
-                        .unwrap_or(Lifecycle::Unloaded);
-                    publish(&status, lifecycle, None, &*engine);
                 }
+                // A failed load may still hold engine resources even though the
+                // lifecycle says Failed: unload unconditionally, then report.
+                engine.unload();
+                active_load = LoadConfig::default();
+                lifecycle = transition(lifecycle, LifecycleEvent::UnloadSucceeded)
+                    .unwrap_or(Lifecycle::Unloaded);
+                publish(&status, lifecycle, None, &*engine);
                 let _ = events.blocking_send(WorkerMessage::event(
                     &request_id,
                     seq.next(),
@@ -525,7 +552,7 @@ fn runner_loop(
                 switch_model(
                     &mut *engine,
                     &mut lifecycle,
-                    &mut active_n_ctx,
+                    &mut active_load,
                     &request_id,
                     request,
                     &events,
@@ -646,6 +673,7 @@ fn generate(
         .then_some(request.chat_template_override.as_str());
     let input = GenerateInput {
         model_id: &request.model_id,
+        session_id: &request.session_id,
         messages: &request.messages,
         sampling: &sampling,
         grammar,
@@ -709,7 +737,7 @@ fn generate(
                     })),
                 }),
             );
-            let _ = events.try_send(frame);
+            let _ = send_terminal(events, frame);
         }
         Err(err) => {
             let message = if stalled {
@@ -733,7 +761,7 @@ fn generate(
                     })),
                 }),
             );
-            let _ = events.try_send(frame);
+            let _ = send_terminal(events, frame);
         }
     }
 }
@@ -746,7 +774,7 @@ fn generate(
 fn switch_model(
     engine: &mut dyn Engine,
     lifecycle: &mut Lifecycle,
-    active_n_ctx: &mut u32,
+    active_load: &mut LoadConfig,
     request_id: &str,
     request: SwitchRequest,
     events: &mpsc::Sender<WorkerMessage>,
@@ -756,16 +784,23 @@ fn switch_model(
 ) {
     let mut seq = Seq::default();
     let target = request.model_id;
+    let requested_ctx = request.n_ctx;
 
     // A previous failed load may have left the engine in an unknown state.
     if *lifecycle == Lifecycle::Failed {
         engine.unload();
         *lifecycle = Lifecycle::Unloaded;
-        *active_n_ctx = 0;
+        *active_load = LoadConfig::default();
     }
 
     let previous = engine.active_model().map(str::to_owned);
-    let previous_ctx = *active_n_ctx;
+    let previous_load = active_load.clone();
+    // Keep the current context only when the router did not ask for one:
+    // inheriting a small context for a bigger model can OOM the phone.
+    let mut switch_load = previous_load.clone();
+    if requested_ctx > 0 {
+        switch_load.n_ctx = requested_ctx;
+    }
 
     // Switching to the serving model is a no-op, but still terminal for the
     // request's event stream.
@@ -828,7 +863,7 @@ fn switch_model(
         }
         publish(status, *lifecycle, Some(machine.phase()), engine);
         engine.unload();
-        *active_n_ctx = 0;
+        *active_load = LoadConfig::default();
         unloaded = true;
         *lifecycle =
             transition(*lifecycle, LifecycleEvent::UnloadSucceeded).unwrap_or(Lifecycle::Unloaded);
@@ -840,9 +875,9 @@ fn switch_model(
             let message = rollback(
                 engine,
                 lifecycle,
-                active_n_ctx,
+                active_load,
                 previous.as_deref(),
-                previous_ctx,
+                &previous_load,
                 "switch cancelled",
             );
             finish_switch(events, &mut seq, &mut machine, request_id, &message, aborts);
@@ -873,34 +908,34 @@ fn switch_model(
     }
     publish(status, *lifecycle, Some(machine.phase()), engine);
 
-    if let Err(err) = engine.load(&target, previous_ctx) {
+    if let Err(err) = engine.load(&target, &switch_load) {
         *lifecycle = transition(*lifecycle, LifecycleEvent::Failed).unwrap_or(Lifecycle::Failed);
         let reason = format!("failed to load {target}: {err}");
         let message = rollback(
             engine,
             lifecycle,
-            active_n_ctx,
+            active_load,
             previous.as_deref(),
-            previous_ctx,
+            &previous_load,
             &reason,
         );
         finish_switch(events, &mut seq, &mut machine, request_id, &message, aborts);
         return;
     }
-    *active_n_ctx = previous_ctx;
+    *active_load = switch_load;
     *lifecycle = transition(*lifecycle, LifecycleEvent::LoadSucceeded).unwrap_or(Lifecycle::Ready);
     publish(status, *lifecycle, Some(machine.phase()), engine);
 
     if abort.load(Ordering::SeqCst) {
         engine.unload();
         *lifecycle = Lifecycle::Unloaded;
-        *active_n_ctx = 0;
+        *active_load = LoadConfig::default();
         let message = rollback(
             engine,
             lifecycle,
-            active_n_ctx,
+            active_load,
             previous.as_deref(),
-            previous_ctx,
+            &previous_load,
             "switch cancelled",
         );
         finish_switch(events, &mut seq, &mut machine, request_id, &message, aborts);
@@ -919,14 +954,14 @@ fn switch_model(
     if let Err(err) = engine.warmup() {
         engine.unload();
         *lifecycle = Lifecycle::Unloaded;
-        *active_n_ctx = 0;
+        *active_load = LoadConfig::default();
         let reason = format!("warmup failed: {err}");
         let message = rollback(
             engine,
             lifecycle,
-            active_n_ctx,
+            active_load,
             previous.as_deref(),
-            previous_ctx,
+            &previous_load,
             &reason,
         );
         finish_switch(events, &mut seq, &mut machine, request_id, &message, aborts);
@@ -936,13 +971,13 @@ fn switch_model(
     if abort.load(Ordering::SeqCst) {
         engine.unload();
         *lifecycle = Lifecycle::Unloaded;
-        *active_n_ctx = 0;
+        *active_load = LoadConfig::default();
         let message = rollback(
             engine,
             lifecycle,
-            active_n_ctx,
+            active_load,
             previous.as_deref(),
-            previous_ctx,
+            &previous_load,
             "switch cancelled",
         );
         finish_switch(events, &mut seq, &mut machine, request_id, &message, aborts);
@@ -1015,22 +1050,22 @@ fn send_switch(
 fn rollback(
     engine: &mut dyn Engine,
     lifecycle: &mut Lifecycle,
-    active_n_ctx: &mut u32,
+    active_load: &mut LoadConfig,
     previous: Option<&str>,
-    previous_ctx: u32,
+    previous_load: &LoadConfig,
     reason: &str,
 ) -> String {
     engine.unload();
     *lifecycle = Lifecycle::Unloaded;
-    *active_n_ctx = 0;
+    *active_load = LoadConfig::default();
 
     let Some(model) = previous else {
         return reason.to_owned();
     };
-    match engine.load(model, previous_ctx) {
+    match engine.load(model, previous_load) {
         Ok(()) => {
             *lifecycle = Lifecycle::Ready;
-            *active_n_ctx = previous_ctx;
+            *active_load = previous_load.clone();
             format!("{reason}; rolled back to {model}")
         }
         Err(err) => {
@@ -1053,6 +1088,28 @@ fn send_bounded(
             Ok(()) => return Ok(()),
             Err(mpsc::error::TrySendError::Full(returned)) => {
                 if abort.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    return Err(());
+                }
+                frame = returned;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(()),
+        }
+    }
+}
+
+/// Send a terminal frame (finished/error).
+///
+/// Unlike token frames this must not be skipped because the generation was
+/// aborted: the client waits for it. It still gives up after
+/// [`TERMINAL_SEND_TIMEOUT`] so a dead consumer cannot wedge the runner.
+fn send_terminal(events: &mpsc::Sender<WorkerMessage>, mut frame: WorkerMessage) -> Result<(), ()> {
+    let deadline = Instant::now() + TERMINAL_SEND_TIMEOUT;
+    loop {
+        match events.try_send(frame) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                if Instant::now() >= deadline {
                     return Err(());
                 }
                 frame = returned;
@@ -1131,6 +1188,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unload_after_a_failed_load_still_releases_the_engine() {
+        let engine = MockEngine::default().failing_load("bad");
+        let unloads = engine.unloads.clone();
+        let handle = RunnerHandle::spawn(Box::new(engine), 4);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        handle
+            .load("l1".into(), "bad".into(), 4096, tx.clone())
+            .await
+            .unwrap();
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            if let Some(worker_message::Body::ModelState(state)) = &frame.body
+                && state.state == RuntimeState::Failed as i32
+            {
+                break;
+            }
+        }
+
+        let before = unloads.load(Ordering::Relaxed);
+        handle.unload("u1".into(), tx).await.unwrap();
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            if let Some(worker_message::Body::ModelState(state)) = &frame.body
+                && state.state == RuntimeState::Unloaded as i32
+            {
+                break;
+            }
+        }
+        assert!(
+            unloads.load(Ordering::Relaxed) > before,
+            "the engine is released even when the lifecycle is Failed"
+        );
+    }
+
+    #[tokio::test]
     async fn queue_full_is_reported() {
         let handle = RunnerHandle::spawn(Box::new(MockEngine::default()), 1);
         let (tx, _rx) = mpsc::channel(8);
@@ -1163,6 +1258,7 @@ mod tests {
             model_id: model.into(),
             on_busy: policy as i32,
             auto_sync: false,
+            n_ctx: 0,
         }
     }
 
@@ -1282,6 +1378,62 @@ mod tests {
         assert_eq!(handle.status().active_model.as_deref(), Some("b"));
         assert_eq!(handle.status().lifecycle, Lifecycle::Ready);
         assert!(!handle.is_switching());
+    }
+
+    #[tokio::test]
+    async fn switch_uses_the_requested_context_and_keeps_the_current_one_by_default() {
+        let engine = MockEngine::default();
+        let last_load = engine.last_load.clone();
+        let handle = RunnerHandle::spawn(Box::new(engine), 8);
+        let (tx, mut rx) = mpsc::channel(64);
+        handle
+            .load("load-a".into(), "a".into(), 4096, tx.clone())
+            .await
+            .unwrap();
+        wait_model_ready(&mut rx, "a").await;
+        assert_eq!(last_load.lock().unwrap().n_ctx, 4096);
+
+        // An explicit context wins.
+        let mut request = switch_request("b", BusyPolicy::Drain);
+        request.n_ctx = 2048;
+        handle
+            .switch("sw-1".into(), request, tx.clone())
+            .await
+            .unwrap();
+        switch_outcome(&mut rx, "sw-1").await;
+        wait_switch_done(&handle).await;
+        assert_eq!(last_load.lock().unwrap().n_ctx, 2048);
+
+        // 0 keeps the context of the model being replaced.
+        handle
+            .switch("sw-2".into(), switch_request("c", BusyPolicy::Drain), tx)
+            .await
+            .unwrap();
+        switch_outcome(&mut rx, "sw-2").await;
+        wait_switch_done(&handle).await;
+        assert_eq!(last_load.lock().unwrap().n_ctx, 2048);
+    }
+
+    #[tokio::test]
+    async fn load_options_reach_the_engine() {
+        let engine = MockEngine::default();
+        let last_load = engine.last_load.clone();
+        let handle = RunnerHandle::spawn(Box::new(engine), 4);
+        let (tx, mut rx) = mpsc::channel(32);
+        let options = LoadConfig {
+            n_ctx: 2048,
+            n_threads: 3,
+            n_gpu_layers: 12,
+            kv_type: bicycle_protocol::config::KvType::Q4_0,
+            use_mmap: true,
+            use_mlock: true,
+        };
+        handle
+            .load_with_options("l1".into(), "m".into(), options.clone(), tx)
+            .await
+            .unwrap();
+        wait_model_ready(&mut rx, "m").await;
+        assert_eq!(*last_load.lock().unwrap(), options);
     }
 
     #[tokio::test]

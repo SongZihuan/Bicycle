@@ -10,6 +10,7 @@ import { BrandMark, Icon, type IconName } from "./components/Icon";
 import { Logs } from "./components/Logs";
 import { Models } from "./components/Models";
 import { OnlineDevices } from "./components/OnlineDevices";
+import { PairingApproval } from "./components/PairingApproval";
 import { ToastProvider, useToast } from "./components/Toast";
 import type { ModelView, Overview, WorkerView } from "./types";
 
@@ -517,6 +518,8 @@ function AppShell() {
       {paletteOpen && (
         <CommandPalette commands={commands} onClose={() => setPaletteOpen(false)} />
       )}
+
+      <PairingApproval />
     </div>
   );
 }

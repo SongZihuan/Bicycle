@@ -39,6 +39,8 @@ export interface ModelView {
   size_bytes: number;
   n_ctx_max: number;
   n_ctx_default: number | null;
+  /** Builtin badge key or image URL, when the manifest sets one. */
+  logo: string | null;
   /** The GGUF file is present in the repository. */
   downloaded: boolean;
 }
@@ -117,8 +119,21 @@ export interface PairingInfo {
   expires_unix: number;
   now_unix: number;
   payload: string;
+  pair_url: string;
   qr_svg: string;
   fingerprint: string | null;
+}
+
+/** A phone waiting for the console to approve its pairing. */
+export interface PairingRequest {
+  id: string;
+  device_id: string;
+  name: string;
+  platform: string;
+  model: string;
+  app_version: string;
+  peer: string;
+  requested_at_unix: number;
 }
 
 export interface ChatMessage {

@@ -11,7 +11,7 @@
 |---|---|---|---|
 | `/v1/*` | 桌面/本地应用、脚本、OpenAI 客户端 | API key（`sk-bicycle-…`），或旧的单一 key | `require_api_key` 中间件 |
 | `/control/*` | 桌面 Tauri UI | 配对令牌（`pairing.json` 的 `token`） | 各 handler 调用 `authorize` |
-| `/healthz`、`/models/*` | 手机 worker、探活 | 文件下载：`auth_token`、设备 token 或带 `files` 权限的 API key | `authorized` |
+| `/healthz`、`/models`、`/models/*` | 手机 worker、探活 | 仓库列表与文件下载：`auth_token`、设备 token 或带 `files` 权限的 API key | `authorized` |
 | `/bicycle.v1.Worker/*`（gRPC，独立端口） | 手机 worker | `Hello` 中的配对 secret / 设备 token | worker link |
 
 原则：
@@ -19,6 +19,12 @@
 - 三类凭证互不复用：API key 只进 `/v1`，配对令牌只进 `/control`，设备 token 只用于 worker/文件同步。
 - 未配置任何 key 时 `/v1` 保持开放（开发模式）；**一旦创建过 key，即使全部删除也不会重新开放**（`api_keys.json` 的 `require_auth` 标记）。
 - 错误统一使用 OpenAI 错误体：`{ "error": { "message", "type", "param", "code" } }`。
+
+传输安全（已决）：
+
+- 本系统面向局域网自托管，HTTP API 面（`/v1`、`/control`、`/models` 文件服务）按设计为**明文 HTTP**，不提供 TLS。
+- 只有 worker ↔ router 的 gRPC 链路使用 TLS 并固定证书指纹（见 `docs/worker-protocol.md` §9）。
+- 因此 Bearer token 在局域网内可见：请只在可信网络中使用，或通过反向代理（nginx/Caddy）自行加 TLS。
 
 ## 2. 路由总表
 
@@ -111,8 +117,10 @@
 | POST | `/control/workers/{device_id}/switch` | 切换模型 |
 | POST | `/control/workers/{device_id}/sync` | 同步模型到手机 |
 | POST | `/control/workers/{device_id}/delete-model` | 删除手机上的模型 |
-| GET | `/control/pairing` | 配对二维码/载荷 |
+| GET | `/control/pairing` | 配对二维码、载荷 JSON 与 `bicycle://pair` 配对链接 |
 | POST | `/control/pairing/rotate` | 轮换配对 secret |
+| GET | `/control/pairing/requests` | 等待审批的发现式配对请求 |
+| POST | `/control/pairing/requests/{id}` | 审批 `{ "approve": true }`（策略见 `[pairing] approval`） |
 | GET/DELETE | `/control/downloads` | 下载任务列表 / 清理已结束任务 |
 | GET | `/control/downloads/events` | 下载进度 SSE |
 | POST | `/control/downloads/{model_id}` | 开始下载 |
@@ -132,7 +140,9 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/healthz` | 存活探针，返回 `ok` |
+| GET | `/models` | 模型仓库 JSON 列表（manifest 字段 + `downloaded`、`download_path`、`remote_sources`），手机可直接浏览仓库 |
 | GET | `/models/{id}/{file}` | 模型文件下载，支持单段 `Range`（断点续传） |
+| GET | `/model-logos/{id}` | 模型的 logo：本地图片文件，或内置的系列标记 SVG（公开，供 `<img>` 直接加载） |
 
 ## 3. API key 设计
 
@@ -174,7 +184,7 @@ sk-bicycle-<64 hex chars>     # 32 字节随机熵
 |---|---|
 | `inference` | `/v1/models*`、`/v1/chat/completions` |
 | `conversations` | `/v1/conversations*` |
-| `files` | `/models/{id}/{file}` |
+| `files` | `/models`、`/models/{id}/{file}` |
 
 空 scope 列表 = 全部权限。旧 `[api] key` / `auth_token` 视为无限制。缺权限返回 403 `insufficient_permissions`。
 

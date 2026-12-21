@@ -27,6 +27,26 @@ pub const KEY_FILE: &str = "tls-key.pem";
 /// ALPN protocol for gRPC over HTTP/2.
 pub const ALPN_H2: &[u8] = b"h2";
 
+/// Write a file only the owner may read (private keys).
+fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::{io::Write as _, os::unix::fs::OpenOptionsExt};
+
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(contents)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, contents)
+    }
+}
+
 /// The `ring` crypto provider used across the workspace.
 ///
 /// rustls deprecated it in favour of `aws-lc-rs` (post-quantum support), but
@@ -95,7 +115,8 @@ impl TlsIdentity {
                 let identity = Self::generate()?;
                 fs::create_dir_all(dir)?;
                 fs::write(&cert_path, &identity.cert_pem)?;
-                fs::write(&key_path, &identity.key_pem)?;
+                // The private key must not be world-readable.
+                write_private(&key_path, identity.key_pem.as_bytes())?;
                 Ok(identity)
             }
         }

@@ -28,6 +28,9 @@ pub struct WireSampling {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireGenerate {
     pub model_id: String,
+    /// Chat session id, used for KV reuse decisions.
+    #[serde(default)]
+    pub session_id: String,
     pub messages: Vec<WireMessage>,
     #[serde(default)]
     pub sampling: WireSampling,
@@ -41,6 +44,7 @@ impl WireGenerate {
     pub fn from_input(input: &GenerateInput<'_>) -> Self {
         Self {
             model_id: input.model_id.to_owned(),
+            session_id: input.session_id.to_owned(),
             messages: input
                 .messages
                 .iter()

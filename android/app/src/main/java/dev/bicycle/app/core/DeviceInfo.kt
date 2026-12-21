@@ -117,7 +117,8 @@ object DeviceInfo {
         StatFs(AppConfig.modelsDir(context).absolutePath).availableBytes
     }.getOrDefault(0L)
 
-    private fun appVersion(context: Context): String = runCatching {
+    /** Human-readable version, e.g. "0.1.0 (1)"; empty when unavailable. */
+    fun appVersion(context: Context): String = runCatching {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
         val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             info.longVersionCode

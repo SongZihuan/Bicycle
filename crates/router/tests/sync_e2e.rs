@@ -171,7 +171,10 @@ async fn sync_then_switch_over_the_control_api() {
         repo: RepoConfig {
             path: dir.join("repo"),
             max_size_gb: 10,
+            local_dirs: Vec::new(),
         },
+        // Forces the file server to check the device token.
+        auth_token: Some("router-token".into()),
         ..RouterConfig::default()
     };
     let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
@@ -208,7 +211,7 @@ async fn sync_then_switch_over_the_control_api() {
         scheduler,
         pairing,
         api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
-        sessions: Arc::new(SessionStore::open_in_memory().unwrap()),
+        sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });
@@ -227,6 +230,41 @@ async fn sync_then_switch_over_the_control_api() {
     wait_for(|| async { connections.is_online("phone-1").await }).await;
     // The device token is issued during Hello; sync needs it for the file server.
     wait_for(|| async { registry.lock().unwrap().get("phone-1").is_some() }).await;
+
+    // The phone reads the repository as JSON over the same file-server auth
+    // and can download from it.
+    let device_token = registry
+        .lock()
+        .unwrap()
+        .get("phone-1")
+        .unwrap()
+        .token
+        .clone();
+    let client = reqwest::Client::new();
+    let unauthorized = client
+        .get(format!("http://{http_addr}/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let listing: Value = client
+        .get(format!("http://{http_addr}/models"))
+        .bearer_auth(&device_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = listing["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["id"] == "mock-model")
+        .unwrap();
+    assert_eq!(entry["downloaded"], true);
+    assert_eq!(entry["download_path"], "/models/mock-model/mock.gguf");
+    assert_eq!(entry["size_bytes"], bytes.len());
 
     // Pull the model: the SSE stream must end with a done terminal.
     let (status, stream) = post_sse(
@@ -326,6 +364,7 @@ async fn phone_lists_repo_and_pulls_a_model() {
         repo: RepoConfig {
             path: dir.join("repo"),
             max_size_gb: 10,
+            local_dirs: Vec::new(),
         },
         ..RouterConfig::default()
     };
@@ -368,7 +407,7 @@ async fn phone_lists_repo_and_pulls_a_model() {
         scheduler,
         pairing,
         api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
-        sessions: Arc::new(SessionStore::open_in_memory().unwrap()),
+        sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });

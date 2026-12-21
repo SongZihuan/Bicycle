@@ -362,17 +362,8 @@ impl ApiKeyStore {
         if self.path.as_os_str().is_empty() {
             return Ok(());
         }
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(file)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        // Windows rename does not replace an existing file.
-        if self.path.exists() {
-            std::fs::remove_file(&self.path)?;
-        }
-        std::fs::rename(&tmp, &self.path)?;
+        crate::private_file::write_private(&self.path, json.as_bytes())?;
         Ok(())
     }
 }

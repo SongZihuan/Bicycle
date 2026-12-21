@@ -13,7 +13,9 @@ object RouterCandidates {
      * Replaces the entry for the same router, or appends [candidate].
      *
      * Identity is the router id when both sides know it; otherwise the
-     * endpoint is the only thing we can compare.
+     * endpoint is the only thing we can compare. A later resolve that lacks
+     * TXT identity fields must not erase what an earlier one knew: known
+     * fields are kept and only the endpoint/name are refreshed.
      */
     fun merge(
         list: List<RouterCandidate>,
@@ -21,8 +23,16 @@ object RouterCandidates {
     ): List<RouterCandidate> {
         val index = list.indexOfFirst { sameRouter(it, candidate) }
         if (index < 0) return list + candidate
+        val previous = list[index]
+        val merged = candidate.copy(
+            name = candidate.name.ifEmpty { previous.name },
+            routerId = candidate.routerId.ifEmpty { previous.routerId },
+            fingerprint = candidate.fingerprint.ifEmpty { previous.fingerprint },
+            protocolVersion = candidate.protocolVersion.takeIf { it != 0 }
+                ?: previous.protocolVersion,
+        )
         val updated = list.toMutableList()
-        updated[index] = candidate
+        updated[index] = merged
         return updated
     }
 

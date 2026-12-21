@@ -78,6 +78,7 @@ fn install_repo_model(repo_root: &PathBuf) {
         min_free_disk_mb: None,
         llama_cpp_min_build: None,
         license: None,
+        logo: None,
         sources: vec![ModelSource {
             kind: SourceKind::Local,
             url: "local".into(),
@@ -175,10 +176,11 @@ async fn fixture(name: &str) -> Fixture {
         repo: RepoConfig {
             path: repo_root,
             max_size_gb: 1,
+            local_dirs: Vec::new(),
         },
         ..RouterConfig::default()
     };
-    let sessions = Arc::new(SessionStore::open_in_memory().unwrap());
+    let sessions = Arc::new(SessionStore::open_in_memory().await.unwrap());
     let repo = Arc::new(ModelRepository::open(dir.join("repo")).unwrap());
     let downloads = DownloadManager::new(repo.clone(), 1).unwrap();
     let app = build_router(AppState {

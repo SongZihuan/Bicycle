@@ -144,7 +144,7 @@ pub async fn completions(
                 "error",
                 None,
                 Some(&err.to_string()),
-            );
+            ).await;
             return chat_error_response(err);
         }
     };
@@ -210,7 +210,7 @@ async fn collect(
             }
             PumpEvent::Finished { usage, finish } => break (usage, finish),
             PumpEvent::Failed { code, message } => {
-                recorder.finish(&text, MessageStatus::Error, "error", None, Some(&message));
+                recorder.finish(&text, MessageStatus::Error, "error", None, Some(&message)).await;
                 return Err(worker_error(code, message));
             }
             PumpEvent::Timeout => {
@@ -220,7 +220,7 @@ async fn collect(
                     "timeout",
                     None,
                     Some("worker_timeout"),
-                );
+                ).await;
                 return Err(openai_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "timeout",
@@ -236,7 +236,7 @@ async fn collect(
                     "error",
                     None,
                     Some("worker_disconnected"),
-                );
+                ).await;
                 return Err(openai_error(
                     StatusCode::BAD_GATEWAY,
                     "server_error",
@@ -269,7 +269,7 @@ async fn collect(
         finish_name,
         Some(usage),
         None,
-    );
+    ).await;
     Ok(Completion {
         text,
         usage,
@@ -325,13 +325,13 @@ fn stream_response(
                                 "cancelled",
                                 None,
                                 None,
-                            );
+                            ).await;
                             break;
                         }
                     }
                     if stopped {
                         // Usage is unknown when we cancel at a stop sequence.
-                        recorder.finish(&emitted, MessageStatus::Complete, "stop", None, None);
+                        recorder.finish(&emitted, MessageStatus::Complete, "stop", None, None).await;
                         let _ = tx
                             .send(Ok(sse_json(
                                 &CompletionChunk::finish(&id, &model, created, OpenAiFinish::Stop)
@@ -413,7 +413,7 @@ async fn finish_chunk(
         OpenAiFinish::Length => "length",
         _ => "stop",
     };
-    recorder.finish(emitted, MessageStatus::Complete, finish_name, usage, None);
+    recorder.finish(emitted, MessageStatus::Complete, finish_name, usage, None).await;
     let _ = tx
         .send(Ok(sse_json(&CompletionChunk::finish(
             id, model, created, finish,
@@ -429,7 +429,7 @@ async fn fail_chunk(recorder: &mut TurnRecorder, emitted: &str, record_error: &s
         "error",
         None,
         Some(record_error),
-    );
+    ).await;
 }
 
 fn sse_json<T: serde::Serialize>(value: &T) -> Event {

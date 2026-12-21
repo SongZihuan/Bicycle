@@ -6,14 +6,21 @@
 use std::{
     collections::HashMap,
     path::Path,
+    str::FromStr,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicI64, Ordering},
     },
+    time::Duration,
 };
 
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+use sqlx::{
+    Row, SqlitePool,
+    sqlite::{
+        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
+    },
+};
 
 pub const DB_FILE: &str = "sessions.db";
 /// Longest stored title, in characters.
@@ -154,49 +161,59 @@ pub struct MessagePage {
 
 /// SQLite-backed session history.
 ///
-/// The connection is serialized behind a mutex; statements are short and all
-/// callers are local, so this is never held across an await.
+/// All access goes through the async pool: statements never block a Tokio
+/// worker, and concurrent readers do not queue behind a single connection.
 #[derive(Debug)]
 pub struct SessionStore {
-    conn: Mutex<Connection>,
+    pool: SqlitePool,
     /// Last timestamp handed out; keeps ordering strict within one millisecond.
     last_ms: AtomicI64,
 }
 
 impl SessionStore {
     /// Open (and migrate) the database at `path`.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, SessionError> {
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self, SessionError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        Self::from_connection(Connection::open(path)?)
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            // WAL + NORMAL is crash-safe for the app and avoids one fsync per
+            // message write; only a power loss can drop the last commits.
+            .synchronous(SqliteSynchronous::Normal)
+            // Wait for a concurrent writer instead of failing with SQLITE_BUSY.
+            .busy_timeout(Duration::from_secs(5))
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await?;
+        Self::from_pool(pool).await
     }
 
     /// Ephemeral store for tests.
-    pub fn open_in_memory() -> Result<Self, SessionError> {
-        Self::from_connection(Connection::open_in_memory()?)
+    ///
+    /// One connection only: each SQLite `:memory:` connection is its own
+    /// database, so a pool would see different tables per connection.
+    pub async fn open_in_memory() -> Result<Self, SessionError> {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        Self::from_pool(pool).await
     }
 
-    fn from_connection(conn: Connection) -> Result<Self, SessionError> {
-        // WAL returns a row, so it must be queried instead of executed.
-        conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
-        // WAL + NORMAL is crash-safe for the app and avoids one fsync per
-        // message write; only a power loss can drop the last commits.
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        // Wait for a concurrent writer instead of failing with SQLITE_BUSY.
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(SCHEMA)?;
-        migrate(&conn)?;
+    async fn from_pool(pool: SqlitePool) -> Result<Self, SessionError> {
+        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+        migrate(&pool).await?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            pool,
             last_ms: AtomicI64::new(now_ms()),
         })
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().expect("session store poisoned")
     }
 
     /// Strictly increasing wall-clock milliseconds, so writes that land in the
@@ -219,92 +236,109 @@ impl SessionStore {
     }
 
     /// Create a session with a fresh id.
-    pub fn create(&self, model_id: &str, title: &str) -> Result<SessionSummary, SessionError> {
+    pub async fn create(&self, model_id: &str, title: &str) -> Result<SessionSummary, SessionError> {
         let id = new_session_id();
-        self.ensure(&id, model_id, title)?;
-        self.get(&id)?.ok_or(SessionError::Missing(id))
+        self.ensure(&id, model_id, title).await?;
+        self.get(&id).await?.ok_or(SessionError::Missing(id))
     }
 
     /// Insert the session if missing; refresh its model and timestamp but
     /// keep the existing title.
-    pub fn ensure(&self, id: &str, model_id: &str, title: &str) -> Result<(), SessionError> {
+    pub async fn ensure(&self, id: &str, model_id: &str, title: &str) -> Result<(), SessionError> {
         let now = self.next_ms();
-        self.lock().execute(
+        sqlx::query(
             "INSERT INTO sessions (id, model_id, title, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT(id) DO UPDATE SET
                  model_id = excluded.model_id,
                  updated_at = excluded.updated_at",
-            params![id, model_id, truncate_title(title), now],
-        )?;
+        )
+        .bind(id)
+        .bind(model_id)
+        .bind(truncate_title(title))
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
-    pub fn get(&self, id: &str) -> Result<Option<SessionSummary>, SessionError> {
-        let conn = self.lock();
-        Ok(conn
-            .prepare_cached(
-                "SELECT s.id, s.title, s.model_id, s.created_at, s.updated_at,
-                        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
-                 FROM sessions s
-                 WHERE s.id = ?1",
-            )?
-            .query_row(params![id], row_to_summary)
-            .optional()?)
+    pub async fn get(&self, id: &str) -> Result<Option<SessionSummary>, SessionError> {
+        let row = sqlx::query(
+            "SELECT s.id, s.title, s.model_id, s.created_at, s.updated_at,
+                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
+             FROM sessions s
+             WHERE s.id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| row_to_summary(&row)).transpose()?)
     }
 
     /// Every session, most recently updated first.
-    pub fn list(&self) -> Result<Vec<SessionSummary>, SessionError> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare_cached(
+    pub async fn list(&self) -> Result<Vec<SessionSummary>, SessionError> {
+        let rows = sqlx::query(
             "SELECT s.id, s.title, s.model_id, s.created_at, s.updated_at,
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
              FROM sessions s
              ORDER BY s.updated_at DESC, s.id",
-        )?;
-        let rows = stmt.query_map([], row_to_summary)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(row_to_summary)
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Messages of one session, in insertion order.
-    pub fn messages(&self, session_id: &str) -> Result<Vec<StoredMessage>, SessionError> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare_cached(
+    pub async fn messages(&self, session_id: &str) -> Result<Vec<StoredMessage>, SessionError> {
+        let rows = sqlx::query(
             "SELECT id, role, content, status, model_id, device_id,
                     prompt_tokens, completion_tokens, finish_reason, error, created_at
              FROM messages WHERE session_id = ?1 ORDER BY id",
-        )?;
-        let rows = stmt.query_map(params![session_id], row_to_message)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(row_to_message)
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     /// The most recent complete messages, oldest first, for prompt replay.
     ///
     /// Partial and failed assistant replies are skipped: they were never fully
     /// seen by the user and would poison the next prompt.
-    pub fn history(
+    pub async fn history(
         &self,
         session_id: &str,
         limit: usize,
     ) -> Result<Vec<StoredMessage>, SessionError> {
         let limit = limit.max(1);
-        let conn = self.lock();
-        let mut stmt = conn.prepare_cached(
+        let rows = sqlx::query(
             "SELECT id, role, content, status, model_id, device_id,
                     prompt_tokens, completion_tokens, finish_reason, error, created_at
              FROM messages
              WHERE session_id = ?1 AND status = 'complete'
              ORDER BY id DESC
              LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![session_id, limit as i64], row_to_message)?;
-        let mut messages: Vec<StoredMessage> = rows.collect::<Result<_, _>>()?;
+        )
+        .bind(session_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut messages: Vec<StoredMessage> = rows
+            .iter()
+            .map(row_to_message)
+            .collect::<Result<_, _>>()?;
         messages.reverse();
         Ok(messages)
     }
 
     /// Append a plain message; returns `false` when the session does not exist.
-    pub fn append(
+    pub async fn append(
         &self,
         session_id: &str,
         role: &str,
@@ -317,7 +351,8 @@ impl SessionStore {
                 content,
                 MessageStatus::Complete,
                 &MessageMeta::default(),
-            )?
+            )
+            .await?
             .is_some())
     }
 
@@ -326,7 +361,7 @@ impl SessionStore {
     ///
     /// A session still carrying the default title is titled from its first
     /// user message.
-    pub fn append_with(
+    pub async fn append_with(
         &self,
         session_id: &str,
         role: &str,
@@ -335,103 +370,121 @@ impl SessionStore {
         meta: &MessageMeta,
     ) -> Result<Option<i64>, SessionError> {
         let now = self.next_ms();
-        let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        let inserted = tx.execute(
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
             "INSERT INTO messages
                  (session_id, role, content, status, model_id, device_id,
                   prompt_tokens, completion_tokens, finish_reason, error, created_at)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
              WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
-            params![
-                session_id,
-                role,
-                content,
-                status.as_str(),
-                meta.model_id,
-                meta.device_id,
-                meta.prompt_tokens.map(i64::from),
-                meta.completion_tokens.map(i64::from),
-                meta.finish_reason,
-                meta.error,
-                now,
-            ],
-        )?;
-        let id = (inserted > 0).then(|| tx.last_insert_rowid());
+        )
+        .bind(session_id)
+        .bind(role)
+        .bind(content)
+        .bind(status.as_str())
+        .bind(meta.model_id.as_deref())
+        .bind(meta.device_id.as_deref())
+        .bind(meta.prompt_tokens.map(i64::from))
+        .bind(meta.completion_tokens.map(i64::from))
+        .bind(meta.finish_reason.as_deref())
+        .bind(meta.error.as_deref())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        let rowid = inserted.last_insert_rowid();
+        let inserted = inserted.rows_affected();
+        let id = (inserted > 0).then_some(rowid);
         if inserted > 0 {
             let title = (role == "user").then(|| truncate_title(content));
-            tx.execute(
+            sqlx::query(
                 "UPDATE sessions SET
                      updated_at = ?2,
                      title = CASE WHEN title = ?3 AND ?4 IS NOT NULL THEN ?4 ELSE title END
                  WHERE id = ?1",
-                params![session_id, now, DEFAULT_TITLE, title],
-            )?;
+            )
+            .bind(session_id)
+            .bind(now)
+            .bind(DEFAULT_TITLE)
+            .bind(title)
+            .execute(&mut *tx)
+            .await?;
         }
-        tx.commit()?;
+        tx.commit().await?;
         Ok(id)
     }
 
     /// Conversation metadata (JSON object), `None` when the session is gone.
-    pub fn metadata(&self, id: &str) -> Result<Option<serde_json::Value>, SessionError> {
-        let text: Option<String> = self
-            .lock()
-            .query_row(
-                "SELECT metadata FROM sessions WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?;
+    pub async fn metadata(&self, id: &str) -> Result<Option<serde_json::Value>, SessionError> {
+        let text: Option<String> =
+            sqlx::query_scalar("SELECT metadata FROM sessions WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
         Ok(text.map(|text| serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}))))
     }
 
     /// Replace a session's metadata; returns `false` when it does not exist.
-    pub fn set_metadata(
+    pub async fn set_metadata(
         &self,
         id: &str,
         metadata: &serde_json::Value,
     ) -> Result<bool, SessionError> {
         let text = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".into());
-        let changed = self.lock().execute(
+        let changed = sqlx::query(
             "UPDATE sessions SET metadata = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, text, self.next_ms()],
-        )?;
+        )
+        .bind(id)
+        .bind(text)
+        .bind(self.next_ms())
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
         Ok(changed > 0)
     }
 
     /// One message of one session.
-    pub fn message(
+    pub async fn message(
         &self,
         session_id: &str,
         message_id: i64,
     ) -> Result<Option<StoredMessage>, SessionError> {
-        Ok(self
-            .lock()
-            .query_row(
-                "SELECT id, role, content, status, model_id, device_id,
-                        prompt_tokens, completion_tokens, finish_reason, error, created_at
-                 FROM messages WHERE session_id = ?1 AND id = ?2",
-                params![session_id, message_id],
-                row_to_message,
-            )
-            .optional()?)
+        let row = sqlx::query(
+            "SELECT id, role, content, status, model_id, device_id,
+                    prompt_tokens, completion_tokens, finish_reason, error, created_at
+             FROM messages WHERE session_id = ?1 AND id = ?2",
+        )
+        .bind(session_id)
+        .bind(message_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| row_to_message(&row)).transpose()?)
     }
 
     /// Delete one message; returns `false` when it is not there.
-    pub fn delete_message(&self, session_id: &str, message_id: i64) -> Result<bool, SessionError> {
-        let changed = self.lock().execute(
-            "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
-            params![session_id, message_id],
-        )?;
+    pub async fn delete_message(
+        &self,
+        session_id: &str,
+        message_id: i64,
+    ) -> Result<bool, SessionError> {
+        let changed = sqlx::query("DELETE FROM messages WHERE session_id = ?1 AND id = ?2")
+            .bind(session_id)
+            .bind(message_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
         Ok(changed > 0)
     }
 
     /// Change the model a session is bound to.
-    pub fn set_model(&self, id: &str, model_id: &str) -> Result<bool, SessionError> {
-        let changed = self.lock().execute(
-            "UPDATE sessions SET model_id = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, model_id, self.next_ms()],
-        )?;
+    pub async fn set_model(&self, id: &str, model_id: &str) -> Result<bool, SessionError> {
+        let changed =
+            sqlx::query("UPDATE sessions SET model_id = ?2, updated_at = ?3 WHERE id = ?1")
+                .bind(id)
+                .bind(model_id)
+                .bind(self.next_ms())
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
         Ok(changed > 0)
     }
 
@@ -439,20 +492,20 @@ impl SessionStore {
     ///
     /// `cursor` is the id of the last session of the previous page; `query`
     /// filters titles (substring, case-sensitive like SQLite `instr`).
-    pub fn list_page(
+    pub async fn list_page(
         &self,
         limit: usize,
         cursor: Option<&str>,
         query: Option<&str>,
     ) -> Result<SessionPage, SessionError> {
-        self.list_page_ordered(limit, cursor, query, false)
+        self.list_page_ordered(limit, cursor, query, false).await
     }
 
     /// Keyset page of sessions in either direction.
     ///
     /// `ascending` flips both the walk direction and the row order; the
     /// cursor is always the id of the last session of the previous page.
-    pub fn list_page_ordered(
+    pub async fn list_page_ordered(
         &self,
         limit: usize,
         cursor: Option<&str>,
@@ -460,15 +513,13 @@ impl SessionStore {
         ascending: bool,
     ) -> Result<SessionPage, SessionError> {
         let limit = limit.max(1);
-        let conn = self.lock();
         let cursor_key: Option<(i64, String)> = match cursor {
-            Some(id) => conn
-                .query_row(
-                    "SELECT updated_at, id FROM sessions WHERE id = ?1",
-                    params![id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?,
+            Some(id) => sqlx::query("SELECT updated_at, id FROM sessions WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?
+                .map(|row| -> Result<_, sqlx::Error> { Ok((row.try_get(0)?, row.try_get(1)?)) })
+                .transpose()?,
             None => None,
         };
         let (cursor_updated, cursor_id) = match &cursor_key {
@@ -488,7 +539,7 @@ impl SessionStore {
                 "s.updated_at DESC, s.id DESC",
             )
         };
-        let mut stmt = conn.prepare_cached(&format!(
+        let rows = sqlx::query(&format!(
             "SELECT s.id, s.title, s.model_id, s.created_at, s.updated_at,
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
              FROM sessions s
@@ -496,13 +547,15 @@ impl SessionStore {
                AND (?2 IS NULL OR {walk})
              ORDER BY {order}
              LIMIT ?4"
-        ))?;
-        let query = query.unwrap_or("");
-        let rows = stmt.query_map(
-            params![query, cursor_updated, cursor_id, limit as i64],
-            row_to_summary,
-        )?;
-        let sessions: Vec<SessionSummary> = rows.collect::<Result<_, _>>()?;
+        ))
+        .bind(query.unwrap_or(""))
+        .bind(cursor_updated)
+        .bind(cursor_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let sessions: Vec<SessionSummary> =
+            rows.iter().map(row_to_summary).collect::<Result<_, _>>()?;
         let next_cursor = (sessions.len() == limit).then(|| {
             sessions
                 .last()
@@ -520,24 +573,28 @@ impl SessionStore {
     ///
     /// `before` is the smallest message id already shown; older messages are
     /// returned in ascending order.
-    pub fn messages_page(
+    pub async fn messages_page(
         &self,
         session_id: &str,
         before: Option<i64>,
         limit: usize,
     ) -> Result<MessagePage, SessionError> {
         let limit = limit.max(1);
-        let conn = self.lock();
-        let mut stmt = conn.prepare_cached(
+        let rows = sqlx::query(
             "SELECT id, role, content, status, model_id, device_id,
                     prompt_tokens, completion_tokens, finish_reason, error, created_at
              FROM messages
              WHERE session_id = ?1 AND (?2 IS NULL OR id < ?2)
              ORDER BY id DESC
              LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![session_id, before, limit as i64], row_to_message)?;
-        let mut messages: Vec<StoredMessage> = rows.collect::<Result<_, _>>()?;
+        )
+        .bind(session_id)
+        .bind(before)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut messages: Vec<StoredMessage> =
+            rows.iter().map(row_to_message).collect::<Result<_, _>>()?;
         let next_before = (messages.len() == limit).then(|| {
             messages
                 .last()
@@ -556,7 +613,7 @@ impl SessionStore {
     ///
     /// `cursor` is the last id of the previous page; `next_before` is the
     /// cursor of the next one.
-    pub fn messages_page_ordered(
+    pub async fn messages_page_ordered(
         &self,
         session_id: &str,
         cursor: Option<i64>,
@@ -564,22 +621,26 @@ impl SessionStore {
         ascending: bool,
     ) -> Result<MessagePage, SessionError> {
         let limit = limit.max(1);
-        let conn = self.lock();
         let (walk, order) = if ascending {
             ("id > ?2", "id ASC")
         } else {
             ("id < ?2", "id DESC")
         };
-        let mut stmt = conn.prepare_cached(&format!(
+        let rows = sqlx::query(&format!(
             "SELECT id, role, content, status, model_id, device_id,
                     prompt_tokens, completion_tokens, finish_reason, error, created_at
              FROM messages
              WHERE session_id = ?1 AND (?2 IS NULL OR {walk})
              ORDER BY {order}
              LIMIT ?3"
-        ))?;
-        let rows = stmt.query_map(params![session_id, cursor, limit as i64], row_to_message)?;
-        let messages: Vec<StoredMessage> = rows.collect::<Result<_, _>>()?;
+        ))
+        .bind(session_id)
+        .bind(cursor)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let messages: Vec<StoredMessage> =
+            rows.iter().map(row_to_message).collect::<Result<_, _>>()?;
         let next_before = (messages.len() == limit).then(|| {
             messages
                 .last()
@@ -592,50 +653,55 @@ impl SessionStore {
         })
     }
 
-    pub fn rename(&self, id: &str, title: &str) -> Result<bool, SessionError> {
-        let changed = self.lock().execute(
-            "UPDATE sessions SET title = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, truncate_title(title), self.next_ms()],
-        )?;
+    pub async fn rename(&self, id: &str, title: &str) -> Result<bool, SessionError> {
+        let changed = sqlx::query("UPDATE sessions SET title = ?2, updated_at = ?3 WHERE id = ?1")
+            .bind(id)
+            .bind(truncate_title(title))
+            .bind(self.next_ms())
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
         Ok(changed > 0)
     }
 
     /// Delete a session and (via the foreign key) all of its messages.
-    pub fn delete(&self, id: &str) -> Result<bool, SessionError> {
-        let changed = self
-            .lock()
-            .execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+    pub async fn delete(&self, id: &str) -> Result<bool, SessionError> {
+        let changed = sqlx::query("DELETE FROM sessions WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
         Ok(changed > 0)
     }
 }
 
-fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+fn row_to_summary(row: &SqliteRow) -> Result<SessionSummary, sqlx::Error> {
     Ok(SessionSummary {
-        id: row.get(0)?,
-        title: row.get(1)?,
-        model_id: row.get(2)?,
-        created_at: row.get(3)?,
-        updated_at: row.get(4)?,
-        message_count: row.get(5)?,
+        id: row.try_get(0)?,
+        title: row.try_get(1)?,
+        model_id: row.try_get(2)?,
+        created_at: row.try_get(3)?,
+        updated_at: row.try_get(4)?,
+        message_count: row.try_get(5)?,
     })
 }
 
-fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
-    let status: String = row.get(3)?;
-    let prompt_tokens: Option<i64> = row.get(6)?;
-    let completion_tokens: Option<i64> = row.get(7)?;
+fn row_to_message(row: &SqliteRow) -> Result<StoredMessage, sqlx::Error> {
+    let status: String = row.try_get(3)?;
+    let prompt_tokens: Option<i64> = row.try_get(6)?;
+    let completion_tokens: Option<i64> = row.try_get(7)?;
     Ok(StoredMessage {
-        id: row.get(0)?,
-        role: row.get(1)?,
-        content: row.get(2)?,
+        id: row.try_get(0)?,
+        role: row.try_get(1)?,
+        content: row.try_get(2)?,
         status: MessageStatus::from_str(&status),
-        model_id: row.get(4)?,
-        device_id: row.get(5)?,
+        model_id: row.try_get(4)?,
+        device_id: row.try_get(5)?,
         prompt_tokens: prompt_tokens.map(|v| v as u32),
         completion_tokens: completion_tokens.map(|v| v as u32),
-        finish_reason: row.get(8)?,
-        error: row.get(9)?,
-        created_at: row.get(10)?,
+        finish_reason: row.try_get(8)?,
+        error: row.try_get(9)?,
+        created_at: row.try_get(10)?,
     })
 }
 
@@ -644,29 +710,34 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
 /// Databases created before versioning have `user_version = 0` but already
 /// contain the base tables, so every step is idempotent (missing columns are
 /// added one by one).
-fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(pool)
+        .await?;
     if version >= SCHEMA_VERSION {
         return Ok(());
     }
     for (table, columns) in [("sessions", SESSION_COLUMNS), ("messages", MESSAGE_COLUMNS)] {
         for (name, definition) in columns {
-            if !has_column(conn, table, name)? {
-                conn.execute(
-                    &format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"),
-                    [],
-                )?;
+            if !has_column(pool, table, name).await? {
+                sqlx::raw_sql(&format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"))
+                    .execute(pool)
+                    .await?;
             }
         }
     }
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+    sqlx::raw_sql(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
-fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(1)?;
+async fn has_column(pool: &SqlitePool, table: &str, column: &str) -> Result<bool, sqlx::Error> {
+    let rows = sqlx::query(&format!("PRAGMA table_info({table})"))
+        .fetch_all(pool)
+        .await?;
+    for row in rows {
+        let name: String = row.try_get(1)?;
         if name == column {
             return Ok(true);
         }
@@ -721,7 +792,7 @@ impl SessionRuntimes {
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
     #[error("sqlite: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[from] sqlx::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("session {0:?} disappeared")]
@@ -732,56 +803,59 @@ pub enum SessionError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn create_append_list_and_delete() {
-        let store = SessionStore::open_in_memory().unwrap();
-        let first = store.create("model-a", "Hello world").unwrap();
+    #[tokio::test]
+    async fn create_append_list_and_delete() {
+        let store = SessionStore::open_in_memory().await.unwrap();
+        let first = store.create("model-a", "Hello world").await.unwrap();
         assert_eq!(first.title, "Hello world");
         assert_eq!(first.message_count, 0);
 
-        assert!(store.append(&first.id, "user", "hi").unwrap());
-        assert!(store.append(&first.id, "assistant", "hello").unwrap());
-        assert!(!store.append("unknown", "user", "lost").unwrap());
+        assert!(store.append(&first.id, "user", "hi").await.unwrap());
+        assert!(store.append(&first.id, "assistant", "hello").await.unwrap());
+        assert!(!store.append("unknown", "user", "lost").await.unwrap());
 
-        let messages = store.messages(&first.id).unwrap();
+        let messages = store.messages(&first.id).await.unwrap();
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].role, "user");
         assert_eq!(messages[1].content, "hello");
 
-        let second = store.create("model-b", "Second").unwrap();
-        let list = store.list().unwrap();
+        let second = store.create("model-b", "Second").await.unwrap();
+        let list = store.list().await.unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, second.id, "most recently updated first");
         assert_eq!(list[1].message_count, 2);
 
-        assert!(store.delete(&first.id).unwrap());
+        assert!(store.delete(&first.id).await.unwrap());
         assert!(
-            store.messages(&first.id).unwrap().is_empty(),
+            store.messages(&first.id).await.unwrap().is_empty(),
             "messages cascade"
         );
-        assert!(!store.delete(&first.id).unwrap());
-        assert_eq!(store.list().unwrap().len(), 1);
+        assert!(!store.delete(&first.id).await.unwrap());
+        assert_eq!(store.list().await.unwrap().len(), 1);
     }
 
-    #[test]
-    fn ensure_keeps_title_and_refreshes_model() {
-        let store = SessionStore::open_in_memory().unwrap();
-        let session = store.create("model-a", "Keep me").unwrap();
-        store.ensure(&session.id, "model-b", "ignored").unwrap();
-        let reloaded = store.get(&session.id).unwrap().unwrap();
+    #[tokio::test]
+    async fn ensure_keeps_title_and_refreshes_model() {
+        let store = SessionStore::open_in_memory().await.unwrap();
+        let session = store.create("model-a", "Keep me").await.unwrap();
+        store.ensure(&session.id, "model-b", "ignored").await.unwrap();
+        let reloaded = store.get(&session.id).await.unwrap().unwrap();
         assert_eq!(reloaded.title, "Keep me");
         assert_eq!(reloaded.model_id, "model-b");
     }
 
-    #[test]
-    fn rename_and_title_truncation() {
-        let store = SessionStore::open_in_memory().unwrap();
-        let session = store.create("m", "").unwrap();
+    #[tokio::test]
+    async fn rename_and_title_truncation() {
+        let store = SessionStore::open_in_memory().await.unwrap();
+        let session = store.create("m", "").await.unwrap();
         assert_eq!(session.title, DEFAULT_TITLE);
 
-        assert!(store.rename(&session.id, "New name").unwrap());
-        assert_eq!(store.get(&session.id).unwrap().unwrap().title, "New name");
-        assert!(!store.rename("missing", "x").unwrap());
+        assert!(store.rename(&session.id, "New name").await.unwrap());
+        assert_eq!(
+            store.get(&session.id).await.unwrap().unwrap().title,
+            "New name"
+        );
+        assert!(!store.rename("missing", "x").await.unwrap());
 
         let long = "a".repeat(TITLE_MAX_CHARS + 10);
         let title = truncate_title(&long);
@@ -795,10 +869,10 @@ mod tests {
         assert_eq!(new_session_id().len(), 32);
     }
 
-    #[test]
-    fn message_metadata_and_auto_title() {
-        let store = SessionStore::open_in_memory().unwrap();
-        let session = store.create("m", DEFAULT_TITLE).unwrap();
+    #[tokio::test]
+    async fn message_metadata_and_auto_title() {
+        let store = SessionStore::open_in_memory().await.unwrap();
+        let session = store.create("m", DEFAULT_TITLE).await.unwrap();
         let meta = MessageMeta {
             model_id: Some("m".into()),
             device_id: Some("phone-1".into()),
@@ -816,10 +890,14 @@ mod tests {
                 MessageStatus::Complete,
                 &MessageMeta::default(),
             )
+            .await
             .unwrap()
             .unwrap();
         assert!(id > 0);
-        assert_eq!(store.get(&session.id).unwrap().unwrap().title, "第一个问题");
+        assert_eq!(
+            store.get(&session.id).await.unwrap().unwrap().title,
+            "第一个问题"
+        );
 
         store
             .append_with(
@@ -829,15 +907,16 @@ mod tests {
                 MessageStatus::Partial,
                 &meta,
             )
+            .await
             .unwrap();
-        let messages = store.messages(&session.id).unwrap();
+        let messages = store.messages(&session.id).await.unwrap();
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].status, MessageStatus::Partial);
         assert_eq!(messages[1].prompt_tokens, Some(3));
         assert_eq!(messages[1].device_id.as_deref(), Some("phone-1"));
 
         // Only complete messages are replayed into the next prompt.
-        let history = store.history(&session.id, 10).unwrap();
+        let history = store.history(&session.id, 10).await.unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content, "第一个问题");
 
@@ -851,23 +930,27 @@ mod tests {
                     MessageStatus::Complete,
                     &MessageMeta::default()
                 )
+                .await
                 .unwrap(),
             None
         );
     }
 
-    #[test]
-    fn session_and_message_pagination() {
-        let store = SessionStore::open_in_memory().unwrap();
+    #[tokio::test]
+    async fn session_and_message_pagination() {
+        let store = SessionStore::open_in_memory().await.unwrap();
         for i in 0..5 {
-            let session = store.create("m", &format!("s{i}")).unwrap();
-            store.append(&session.id, "user", &format!("m{i}")).unwrap();
+            let session = store.create("m", &format!("s{i}")).await.unwrap();
+            store
+                .append(&session.id, "user", &format!("m{i}"))
+                .await
+                .unwrap();
         }
 
-        let first = store.list_page(2, None, None).unwrap();
+        let first = store.list_page(2, None, None).await.unwrap();
         assert_eq!(first.sessions.len(), 2);
         let cursor = first.next_cursor.expect("more pages");
-        let second = store.list_page(2, Some(&cursor), None).unwrap();
+        let second = store.list_page(2, Some(&cursor), None).await.unwrap();
         assert_eq!(second.sessions.len(), 2);
         assert!(
             second
@@ -877,31 +960,37 @@ mod tests {
             "pages do not overlap"
         );
 
-        let found = store.list_page(10, None, Some("s3")).unwrap();
+        let found = store.list_page(10, None, Some("s3")).await.unwrap();
         assert_eq!(found.sessions.len(), 1);
         assert_eq!(found.sessions[0].title, "s3");
 
-        let session = store.create("m", "long").unwrap();
+        let session = store.create("m", "long").await.unwrap();
         for i in 0..5 {
             store
                 .append(&session.id, "user", &format!("msg{i}"))
+                .await
                 .unwrap();
         }
-        let page = store.messages_page(&session.id, None, 2).unwrap();
+        let page = store.messages_page(&session.id, None, 2).await.unwrap();
         assert_eq!(page.messages.len(), 2);
         assert_eq!(page.messages[1].content, "msg4");
         let older = store
             .messages_page(&session.id, page.next_before, 10)
+            .await
             .unwrap();
         assert_eq!(older.messages.len(), 3);
         assert_eq!(older.messages[0].content, "msg0");
         assert_eq!(older.next_before, None);
     }
 
-    #[test]
-    fn legacy_database_gets_new_columns() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
+    #[tokio::test]
+    async fn legacy_database_gets_new_columns() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(
             "CREATE TABLE sessions (
                  id TEXT PRIMARY KEY, model_id TEXT NOT NULL, title TEXT NOT NULL,
                  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
@@ -913,10 +1002,12 @@ mod tests {
              INSERT INTO messages (session_id, role, content, created_at)
                  VALUES ('s', 'user', 'old', 1);",
         )
+        .execute(&pool)
+        .await
         .unwrap();
 
-        let store = SessionStore::from_connection(conn).unwrap();
-        let messages = store.messages("s").unwrap();
+        let store = SessionStore::from_pool(pool).await.unwrap();
+        let messages = store.messages("s").await.unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "old");
         assert_eq!(messages[0].status, MessageStatus::Complete);
@@ -932,9 +1023,10 @@ mod tests {
                     ..MessageMeta::default()
                 },
             )
+            .await
             .unwrap();
         assert_eq!(
-            store.messages("s").unwrap()[1].error.as_deref(),
+            store.messages("s").await.unwrap()[1].error.as_deref(),
             Some("boom")
         );
     }

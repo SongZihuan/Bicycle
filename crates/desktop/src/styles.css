@@ -1105,10 +1105,6 @@ button:focus-visible,
 
 /* ------------------------------------------------------------------- pairing */
 
-.pairing {
-  align-self: start;
-}
-
 .pairing-body {
   display: flex;
   flex-wrap: wrap;
@@ -1611,6 +1607,28 @@ tbody tr:last-child td {
 
 .model-cell {
   min-width: 200px;
+}
+
+.model-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.model-text {
+  min-width: 0;
+}
+
+/* Family badge or manifest image shown next to the model name. */
+.model-logo {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  font-weight: 700;
+  line-height: 1;
+  object-fit: cover;
 }
 
 .model-name {
@@ -3030,21 +3048,6 @@ tbody tr:last-child td {
   max-width: 1320px;
 }
 
-.devices-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(320px, 380px);
-  gap: 16px;
-  align-items: start;
-}
-
-.devices-aside {
-  position: sticky;
-  top: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
 .device-browser {
   display: flex;
   flex-direction: column;
@@ -3080,6 +3083,69 @@ tbody tr:last-child td {
   display: flex;
   gap: 6px;
   flex: none;
+}
+
+.device-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pairing-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ------------------------------------------------------ pairing approval */
+
+.approval-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.approval-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  border-radius: 10px;
+}
+
+.approval-title {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.approval-title strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.approval-meta {
+  margin: 4px 0 2px;
+  border-top: 1px solid var(--border);
+}
+
+.approval-meta .kv {
+  padding: 7px 0;
+  font-size: 12px;
+}
+
+.approval-label {
+  flex: none;
+  width: 62px;
+  color: var(--faint);
+  font-size: 11px;
 }
 
 .count-pill {
@@ -3345,17 +3411,6 @@ tbody tr:last-child td {
   max-width: 360px;
   font-size: 12px;
   line-height: 1.6;
-}
-
-@media (max-width: 1180px) {
-  .devices-layout {
-    grid-template-columns: 1fr;
-  }
-
-  .devices-aside {
-    position: static;
-    order: -1;
-  }
 }
 
 @media (max-width: 860px) {

@@ -48,17 +48,25 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavGraphBuilder
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import dev.bicycle.app.core.ThemeMode
 import dev.bicycle.app.state.WorkerState
 import dev.bicycle.app.ui.components.StatusDot
+import dev.bicycle.app.ui.screens.AboutScreen
+import dev.bicycle.app.ui.screens.AppearanceScreen
 import dev.bicycle.app.ui.screens.ConnectScreen
+import dev.bicycle.app.ui.screens.DeviceNameScreen
 import dev.bicycle.app.ui.screens.HomeScreen
 import dev.bicycle.app.ui.screens.LogsScreen
 import dev.bicycle.app.ui.screens.ModelsScreen
+import dev.bicycle.app.ui.screens.PermissionsScreen
 import dev.bicycle.app.ui.screens.SettingsScreen
+import dev.bicycle.app.ui.screens.StorageScreen
+import dev.bicycle.app.ui.screens.TuningScreen
 
 /** Bottom-navigation destinations; the connect flow is a detail route. */
 enum class Destination(
@@ -74,6 +82,25 @@ enum class Destination(
 }
 
 private const val ROUTE_CONNECT = "connect"
+private const val ROUTE_TUNING = "tuning"
+private const val ROUTE_DEVICE_NAME = "device-name"
+private const val ROUTE_APPEARANCE = "appearance"
+private const val ROUTE_PERMISSIONS = "permissions"
+private const val ROUTE_STORAGE = "storage"
+private const val ROUTE_ABOUT = "about"
+
+/** Registers a detail page: slide it in from the edge, fade back on pop. */
+private fun NavGraphBuilder.detailPage(route: String, content: @Composable () -> Unit) {
+    composable(
+        route,
+        enterTransition = { slideInHorizontally(tween(260)) { it / 4 } + fadeIn(tween(260)) },
+        exitTransition = { fadeOut(tween(150)) },
+        popEnterTransition = { fadeIn(tween(200)) },
+        popExitTransition = {
+            slideOutHorizontally(tween(220)) { it / 4 } + fadeOut(tween(220))
+        },
+    ) { content() }
+}
 
 /**
  * Single-activity shell: Material 3 [NavigationBar] + Navigation Compose.
@@ -85,7 +112,10 @@ private const val ROUTE_CONNECT = "connect"
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun BicycleApp() {
+fun BicycleApp(
+    themeMode: ThemeMode,
+    onThemeModeChange: (ThemeMode) -> Unit,
+) {
     val context = LocalContext.current
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -110,15 +140,31 @@ fun BicycleApp() {
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: Destination.Home.route
     val currentTab = Destination.entries.firstOrNull { it.route == currentRoute }
+    val screenTitle = when (currentRoute) {
+        ROUTE_CONNECT -> "配对与连接"
+        ROUTE_TUNING -> "模型优化"
+        ROUTE_DEVICE_NAME -> "设备名称"
+        ROUTE_APPEARANCE -> "外观"
+        ROUTE_PERMISSIONS -> "保活与权限"
+        ROUTE_STORAGE -> "存储"
+        ROUTE_ABOUT -> "关于"
+        else -> "Bicycle Worker"
+    }
+
+    /** Switches to a bottom-bar tab, keeping each tab's own back stack. */
+    fun openTab(destination: Destination) {
+        navController.navigate(destination.route) {
+            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        if (currentTab != null) "Bicycle Worker" else "配对与连接",
-                        style = MaterialTheme.typography.titleLarge,
-                    )
+                    Text(screenTitle, style = MaterialTheme.typography.titleLarge)
                 },
                 navigationIcon = {
                     if (currentTab == null) {
@@ -147,15 +193,7 @@ fun BicycleApp() {
                             val selected = currentRoute == destination.route
                             NavigationBarItem(
                                 selected = selected,
-                                onClick = {
-                                    navController.navigate(destination.route) {
-                                        popUpTo(navController.graph.findStartDestination().id) {
-                                            saveState = true
-                                        }
-                                        launchSingleTop = true
-                                        restoreState = true
-                                    }
-                                },
+                                onClick = { openTab(destination) },
                                 icon = {
                                     // The label below is announced already:
                                     // a description here would read it twice.
@@ -196,24 +234,31 @@ fun BicycleApp() {
             composable(Destination.Logs.route) { LogsScreen() }
             composable(Destination.Settings.route) {
                 SettingsScreen(
+                    onOpenDeviceName = { navController.navigate(ROUTE_DEVICE_NAME) },
+                    onOpenAppearance = { navController.navigate(ROUTE_APPEARANCE) },
                     onOpenConnect = { navController.navigate(ROUTE_CONNECT) },
-                    onOpenModels = { navController.navigate(Destination.Models.route) },
+                    onOpenTuning = { navController.navigate(ROUTE_TUNING) },
+                    onOpenPermissions = { navController.navigate(ROUTE_PERMISSIONS) },
+                    onOpenStorage = { navController.navigate(ROUTE_STORAGE) },
+                    onOpenAbout = { navController.navigate(ROUTE_ABOUT) },
                 )
             }
-            // The pairing flow is a detail page: slide it in from the edge.
-            composable(
-                ROUTE_CONNECT,
-                enterTransition = {
-                    slideInHorizontally(tween(260)) { it / 4 } + fadeIn(tween(260))
-                },
-                exitTransition = { fadeOut(tween(150)) },
-                popEnterTransition = { fadeIn(tween(200)) },
-                popExitTransition = {
-                    slideOutHorizontally(tween(220)) { it / 4 } + fadeOut(tween(220))
-                },
-            ) {
+            detailPage(ROUTE_CONNECT) {
                 ConnectScreen(onDone = { navController.popBackStack() })
             }
+            detailPage(ROUTE_TUNING) {
+                TuningScreen(onOpenModels = { openTab(Destination.Models) })
+            }
+            detailPage(ROUTE_DEVICE_NAME) { DeviceNameScreen() }
+            detailPage(ROUTE_APPEARANCE) {
+                AppearanceScreen(
+                    themeMode = themeMode,
+                    onThemeModeChange = onThemeModeChange,
+                )
+            }
+            detailPage(ROUTE_PERMISSIONS) { PermissionsScreen() }
+            detailPage(ROUTE_STORAGE) { StorageScreen() }
+            detailPage(ROUTE_ABOUT) { AboutScreen() }
         }
     }
 }
