@@ -1,7 +1,9 @@
 //! Build the vendored llama.cpp and generate raw FFI bindings.
 //!
 //! The llama.cpp checkout is pinned at `third_party/llama.cpp` (v1.2.0, see
-//! `docs/`). Override the location with `BICYCLE_LLAMA_CPP_DIR`.
+//! `docs/`). When missing, the build script clones it there automatically
+//! (shallow clone). Override the location with `BICYCLE_LLAMA_CPP_DIR`; that
+//! path is never auto-populated — a missing explicit checkout is an error.
 //!
 //! Environment knobs:
 //! - `BICYCLE_LLAMA_VULKAN=1`: enable the Vulkan backend (Android/desktop).
@@ -13,23 +15,22 @@
 use std::{
     env,
     path::{Path, PathBuf},
+    process::Command,
 };
+
+/// Upstream release pinned by this crate; cloned on demand when the checkout
+/// is missing. Keep in sync with `docs/llama-cpp.md`.
+const LLAMA_CPP_TAG: &str = "v1.2.0";
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let explicit_dir = env::var_os("BICYCLE_LLAMA_CPP_DIR").is_some();
     let llama_dir = env::var_os("BICYCLE_LLAMA_CPP_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir.join("../../third_party/llama.cpp"));
     let llama_dir = normalize_path(llama_dir);
+    ensure_llama_cpp(&llama_dir, explicit_dir);
     let header = llama_dir.join("include/llama.h");
-    if !header.is_file() {
-        panic!(
-            "llama.cpp sources not found at {}.\n\
-             Clone https://github.com/ggml-org/llama.cpp at tag v1.2.0 into third_party/llama.cpp \
-             or set BICYCLE_LLAMA_CPP_DIR.",
-            llama_dir.display()
-        );
-    }
     println!("cargo:rerun-if-changed={}", header.display());
     println!("cargo:rerun-if-env-changed=BICYCLE_LLAMA_CPP_DIR");
     println!("cargo:rerun-if-env-changed=BICYCLE_LLAMA_VULKAN");
@@ -61,6 +62,55 @@ fn main() {
 // ============================================================================
 // llama.cpp build
 // ============================================================================
+
+/// Clone the pinned llama.cpp release into the workspace `third_party` dir
+/// when the checkout is missing, so a fresh clone of this repo builds
+/// without a manual step. An explicitly configured directory is the user's
+/// responsibility: report it as an error instead of writing into it.
+fn ensure_llama_cpp(llama_dir: &Path, explicit_dir: bool) {
+    if llama_dir.join("include/llama.h").is_file() {
+        return;
+    }
+    if explicit_dir {
+        panic!(
+            "llama.cpp sources not found at {} (BICYCLE_LLAMA_CPP_DIR).\n\
+             Clone https://github.com/ggml-org/llama.cpp at tag {LLAMA_CPP_TAG} there first.",
+            llama_dir.display()
+        );
+    }
+    let Some(parent) = llama_dir.parent() else {
+        panic!("invalid llama.cpp dir {}", llama_dir.display());
+    };
+    std::fs::create_dir_all(parent).expect("create third_party dir");
+    println!("cargo:warning=llama.cpp not found; cloning tag {LLAMA_CPP_TAG} into {}", llama_dir.display());
+    let status = Command::new("git")
+        .args([
+            "clone",
+            "--depth",
+            "1",
+            "--branch",
+            LLAMA_CPP_TAG,
+            "https://github.com/ggml-org/llama.cpp",
+        ])
+        .arg(llama_dir)
+        .status();
+    // A leftover partial clone (e.g. an interrupted earlier build) makes
+    // `git clone` fail on a non-empty directory; clean it up so the next
+    // build starts fresh.
+    if !matches!(status, Ok(s) if s.success()) {
+        let _ = std::fs::remove_dir_all(llama_dir);
+        panic!(
+            "failed to clone llama.cpp tag {LLAMA_CPP_TAG} into {} \
+             (git exited with {status:?})",
+            llama_dir.display()
+        );
+    }
+    println!(
+        "cargo:warning=cloned llama.cpp {LLAMA_CPP_TAG} into {};\
+         remove the directory and rebuild to re-fetch",
+        llama_dir.display()
+    );
+}
 
 fn build_llama_cpp(llama_dir: &Path, target: &str, ndk: Option<&Path>) -> PathBuf {
     let mut cfg = cmake::Config::new(llama_dir);

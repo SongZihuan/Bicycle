@@ -1,14 +1,20 @@
 # llama.cpp 集成
 
 > 版本：v1.2.0（`ggml-org/llama.cpp`，注释标签指向 commit `7b923e6`）
-> 位置：`third_party/llama.cpp`（未提交，按需 clone）
+> 位置：`third_party/llama.cpp`（未提交；缺失时 `llama-sys/build.rs` 自动 shallow clone）
 > 绑定：`crates/llama-sys`（核心原始 FFI）、`crates/llama-server-sys`（server 原始 FFI）、`crates/worker-llama`（`LlamaEngine`）
 
 ## 1. 获取源码
 
+`llama-sys` 的 `build.rs` 检测到 `third_party/llama.cpp/include/llama.h` 缺失时，
+会自动执行等价于下面的 shallow clone（固定 tag `v1.2.0`，见 `LLAMA_CPP_TAG`）：
+
 ```powershell
 git clone --depth 1 --branch v1.2.0 https://github.com/ggml-org/llama.cpp third_party/llama.cpp
 ```
+
+手动获取也是一样的结果。设置了 `BICYCLE_LLAMA_CPP_DIR` 时**不会**自动克隆——
+显式指定的目录缺失直接报错。
 
 `llama-sys` 的 `build.rs` 用 CMake 编译其中的 `llama`、`ggml`、`ggml-base`、
 `ggml-cpu` 静态库，并用 bindgen 从 `include/llama.h` 生成绑定：
@@ -71,6 +77,8 @@ HTTP API 由 llama-server 自己提供，调用方通过 `--host` / `--port` 访
   `server.cpp` 里的入口签名。
 - UI 资源不参与构建（`LLAMA_BUILD_UI=OFF`、`LLAMA_USE_PREBUILT_UI=OFF`），
   HTTP API 可用，内嵌聊天页面为空。
+- `llama-server-sys` 的 `build.rs` **不做**自动克隆：checkout 缺失时直接报错。
+  通常 `llama-sys` 会先触发克隆；只构建 server crate 时需按第 1 节手动 clone。
 
 端到端测试（设置 `BICYCLE_TEST_MODEL` 后运行）：
 
