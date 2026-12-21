@@ -11,6 +11,8 @@
 
 ```powershell
 git clone --depth 1 --branch v1.2.0 https://github.com/ggml-org/llama.cpp third_party/llama.cpp
+
+git fetch --depth 1 origin tag v1.2.0
 ```
 
 手动获取也是一样的结果。设置了 `BICYCLE_LLAMA_CPP_DIR` 时**不会**自动克隆——

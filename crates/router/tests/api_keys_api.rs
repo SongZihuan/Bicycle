@@ -1,4 +1,4 @@
-//! `/ui/api-keys` management and its effect on `/v1` auth.
+//! `/control/api-keys` management and its effect on `/v1` auth.
 
 use std::{
     path::{Path, PathBuf},
@@ -106,14 +106,14 @@ async fn keys_are_minted_listed_rotated_and_revoked() {
     let app = build_router(app_state);
 
     // Management requires the pairing token.
-    let (status, _) = call(&app, "GET", "/ui/api-keys", None, None).await;
+    let (status, _) = call(&app, "GET", "/control/api-keys", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // Mint an inference key.
     let (status, created) = call(
         &app,
         "POST",
-        "/ui/api-keys",
+        "/control/api-keys",
         Some(&admin),
         Some(json!({ "name": "laptop", "scopes": [SCOPE_INFERENCE] })),
     )
@@ -137,7 +137,7 @@ async fn keys_are_minted_listed_rotated_and_revoked() {
     assert_eq!(body["error"]["code"], "insufficient_permissions");
 
     // The list never exposes the secret.
-    let (status, listed) = call(&app, "GET", "/ui/api-keys", Some(&admin), None).await;
+    let (status, listed) = call(&app, "GET", "/control/api-keys", Some(&admin), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["id"], id);
@@ -148,7 +148,7 @@ async fn keys_are_minted_listed_rotated_and_revoked() {
     let (status, updated) = call(
         &app,
         "PATCH",
-        &format!("/ui/api-keys/{id}"),
+        &format!("/control/api-keys/{id}"),
         Some(&admin),
         Some(json!({ "enabled": false })),
     )
@@ -162,7 +162,7 @@ async fn keys_are_minted_listed_rotated_and_revoked() {
     let (status, rotated) = call(
         &app,
         "POST",
-        &format!("/ui/api-keys/{id}/rotate"),
+        &format!("/control/api-keys/{id}/rotate"),
         Some(&admin),
         None,
     )
@@ -175,7 +175,7 @@ async fn keys_are_minted_listed_rotated_and_revoked() {
     let (status, _) = call(
         &app,
         "PATCH",
-        &format!("/ui/api-keys/{id}"),
+        &format!("/control/api-keys/{id}"),
         Some(&admin),
         Some(json!({ "enabled": true })),
     )
@@ -188,7 +188,7 @@ async fn keys_are_minted_listed_rotated_and_revoked() {
     let (status, _) = call(
         &app,
         "DELETE",
-        &format!("/ui/api-keys/{id}"),
+        &format!("/control/api-keys/{id}"),
         Some(&admin),
         None,
     )
@@ -210,7 +210,7 @@ async fn conversation_only_key_cannot_run_inference() {
     let (_, created) = call(
         &app,
         "POST",
-        "/ui/api-keys",
+        "/control/api-keys",
         Some(&admin),
         Some(json!({ "name": "history", "scopes": [SCOPE_CONVERSATIONS] })),
     )

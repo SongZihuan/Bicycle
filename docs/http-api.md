@@ -10,13 +10,13 @@
 | 前缀 | 调用方 | 凭证 | 中间件/校验 |
 |---|---|---|---|
 | `/v1/*` | 桌面/本地应用、脚本、OpenAI 客户端 | API key（`sk-bicycle-…`），或旧的单一 key | `require_api_key` 中间件 |
-| `/ui/*` | 桌面 Tauri UI | 配对令牌（`pairing.json` 的 `token`） | 各 handler 调用 `authorize` |
+| `/control/*` | 桌面 Tauri UI | 配对令牌（`pairing.json` 的 `token`） | 各 handler 调用 `authorize` |
 | `/healthz`、`/models/*` | 手机 worker、探活 | 文件下载：`auth_token`、设备 token 或带 `files` 权限的 API key | `authorized` |
 | `/bicycle.v1.Worker/*`（gRPC，独立端口） | 手机 worker | `Hello` 中的配对 secret / 设备 token | worker link |
 
 原则：
 
-- 三类凭证互不复用：API key 只进 `/v1`，配对令牌只进 `/ui`，设备 token 只用于 worker/文件同步。
+- 三类凭证互不复用：API key 只进 `/v1`，配对令牌只进 `/control`，设备 token 只用于 worker/文件同步。
 - 未配置任何 key 时 `/v1` 保持开放（开发模式）；**一旦创建过 key，即使全部删除也不会重新开放**（`api_keys.json` 的 `require_auth` 标记）。
 - 错误统一使用 OpenAI 错误体：`{ "error": { "message", "type", "param", "code" } }`。
 
@@ -29,6 +29,9 @@
 | GET | `/v1/models` | 当前可用的模型列表（在线设备已部署）；`?all=true` 返回全仓库，`?downloaded=true` 只保留 PC 已有权重 |
 | GET | `/v1/models/{model_id}` | 单个模型；不存在返回 `model_not_found` |
 | POST | `/v1/chat/completions` | 对话补全，支持 SSE 流式 |
+| POST | `/v1/responses` | [Responses API](https://platform.openai.com/docs/api-reference/responses) 文本子集，支持 SSE 流式（见 2.2） |
+| POST | `/v1/completions` | legacy 文本补全，支持 SSE 流式（见 2.2） |
+| POST | `/v1/embeddings` | 文本嵌入，单条或批量输入（见 2.4） |
 | GET | `/v1/conversations` | 会话列表（`limit`、`after`、`order`、`q`） |
 | POST | `/v1/conversations` | 创建会话（可带 `metadata`、`items`、`model`） |
 | GET | `/v1/conversations/{id}` | 会话详情 |
@@ -46,33 +49,76 @@
 - 两者存在且请求只带一条新消息时，路由端自动回放历史；`user` 仍可作为旧式亲和键。
 - `top_k`、`repeat_penalty`：llama.cpp 风格采样扩展。
 
-### 2.2 `/ui`：桌面端控制面
+以下 OpenAI 端点有路由但返回结构化 501（`code: "not_supported"`），因为 worker 只跑文本生成 GGUF 模型：`/v1/images/generations`、`/v1/images/edits`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/images/variations`、`/v1/moderations`。
+
+### 2.2 `/v1/responses` 与 `/v1/completions`
+
+**Responses API**（`POST /v1/responses`）实现文本子集：
+
+- `input`：纯字符串或 message item 列表（`role` + `content`，content 可为字符串或 `input_text`/`output_text` block）；`function_call` 类 item 明确拒绝。
+- `instructions` 映射为 system 消息；`max_output_tokens`、`temperature`、`top_p`、`stop` 直接映射。
+- `stream: true` 时按 Responses API 事件流输出：`response.created` → `response.output_item.done` → `response.content_part.added` → `response.output_text.delta` × N → `response.output_text.done` → `response.content_part.done` → `response.output_item.done` → `response.completed` → `data: [DONE]`。
+- `tools` / `tool_choice` 明确拒绝（400）；`session_id`（Bicycle 扩展）与会话持久化语义同 `/v1/chat/completions`。
+- 未实现：reasoning、background、encrypted `store`、function calling。
+
+**legacy completions**（`POST /v1/completions`）：`prompt`（单字符串；批量数组与 `n>1` 拒绝）包装为单条 user 消息走聊天管线——**包括模型的 chat template**，不是真正的裸补全（worker 协议无法表达）；响应为标准 `text_completion` 形状，支持 SSE 流式。
+
+### 2.3 `/v1/messages`：Anthropic 兼容面
+
+`POST /v1/messages` 实现 [Anthropic Messages API](https://docs.anthropic.com/en/api/messages) 的文本子集，可直接接入 Anthropic SDK 与 Claude Code 等客户端。鉴权与 `/v1/chat/completions` 相同（API key 放 `x-api-key` 或 `Authorization: Bearer` 头）。
+
+| 特性 | 支持情况 |
+|---|---|
+| `system`（字符串或 text block 数组） | 映射为 worker 的 system 消息 |
+| `messages`（字符串或 content block 数组） | 只取 text block；图片/tool block 忽略 |
+| `max_tokens`、`temperature`、`top_p`、`top_k` | 直接映射到采样参数；`max_tokens` 缺省时用配置默认值 |
+| `stop_sequences` | 截断输出并返回 `stop_reason: "stop_sequence"` + `stop_sequence` |
+| `stream: true` | SSE，事件序：`message_start` → `content_block_start` → `content_block_delta` × N → `content_block_stop` → `message_delta` → `message_stop` → `data: [DONE]` |
+| `tools` / `tool_choice` | 明确拒绝（400），V1 无工具引擎 |
+| `session_id`（Bicycle 扩展） | 同 `/v1/chat/completions` 的会话扩展；`metadata.user_id` 也可作亲和键 |
+
+响应为 Anthropic 标准形状：`type: "message"`、`content: [{type: "text", ...}]`、`stop_reason: "end_turn" | "max_tokens" | "stop_sequence"`、`usage: {input_tokens, output_tokens}`。错误返回 `{"type": "error", "error": {"type": ..., "message": ...}}`。
+
+未实现：`POST /v1/messages/count_tokens`（router 侧无 tokenizer，token 数在生成开始后才由 worker 给出）。
+
+### 2.4 `/v1/embeddings`：文本嵌入
+
+`POST /v1/embeddings` 实现 [OpenAI Embeddings API](https://platform.openai.com/docs/api-reference/embeddings)：
+
+- `input`：单条字符串或非空字符串数组，批量输入一次性下发、按序返回。
+- `encoding_format`：`"float"`（默认）或 `"base64"`（f32 小端字节的 base64，与 OpenAI 线格式一致）；其他值 400。
+- `dimensions`：作为上限截断更长的向量（不补零）。
+- `user`：接受并忽略。
+- 响应为标准 `list` 形状：`data: [{object: "embedding", index, embedding}]` + `usage: {prompt_tokens, total_tokens}`。
+- worker 需要模型支持嵌入（llama.cpp 引擎按模型的 pooling 类型取序列向量，NONE 时取末 token 向量）；引擎不支持时返回结构化错误。无需会话状态， embedding 请求之间不共享 KV。
+
+### 2.5 `/control`：桌面端控制面
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/ui/overview` | 路由身份、worker、模型仓库快照 |
-| POST | `/ui/workers/{device_id}/load` | 加载模型 |
-| POST | `/ui/workers/{device_id}/unload` | 卸载模型 |
-| POST | `/ui/workers/{device_id}/switch` | 切换模型 |
-| POST | `/ui/workers/{device_id}/sync` | 同步模型到手机 |
-| POST | `/ui/workers/{device_id}/delete-model` | 删除手机上的模型 |
-| GET | `/ui/pairing` | 配对二维码/载荷 |
-| POST | `/ui/pairing/rotate` | 轮换配对 secret |
-| GET/DELETE | `/ui/downloads` | 下载任务列表 / 清理已结束任务 |
-| GET | `/ui/downloads/events` | 下载进度 SSE |
-| POST | `/ui/downloads/{model_id}` | 开始下载 |
-| POST | `/ui/downloads/{model_id}/cancel` | 取消下载 |
-| DELETE | `/ui/models/{model_id}` | 删除仓库模型 |
-| GET/POST | `/ui/sessions` | 会话列表 / 创建 |
-| GET/PATCH/DELETE | `/ui/sessions/{id}` | 会话详情 / 改名换模型 / 删除 |
-| POST | `/ui/sessions/{id}/messages` | 发送消息（SSE，原生事件） |
-| GET/POST | `/ui/api-keys` | 列出 / 创建 API key |
-| GET/PATCH/DELETE | `/ui/api-keys/{id}` | 查看 / 修改 / 删除 key |
-| POST | `/ui/api-keys/{id}/rotate` | 轮换 key secret |
+| GET | `/control/overview` | 路由身份、worker、模型仓库快照 |
+| POST | `/control/workers/{device_id}/load` | 加载模型 |
+| POST | `/control/workers/{device_id}/unload` | 卸载模型 |
+| POST | `/control/workers/{device_id}/switch` | 切换模型 |
+| POST | `/control/workers/{device_id}/sync` | 同步模型到手机 |
+| POST | `/control/workers/{device_id}/delete-model` | 删除手机上的模型 |
+| GET | `/control/pairing` | 配对二维码/载荷 |
+| POST | `/control/pairing/rotate` | 轮换配对 secret |
+| GET/DELETE | `/control/downloads` | 下载任务列表 / 清理已结束任务 |
+| GET | `/control/downloads/events` | 下载进度 SSE |
+| POST | `/control/downloads/{model_id}` | 开始下载 |
+| POST | `/control/downloads/{model_id}/cancel` | 取消下载 |
+| DELETE | `/control/models/{model_id}` | 删除仓库模型 |
+| GET/POST | `/control/sessions` | 会话列表 / 创建 |
+| GET/PATCH/DELETE | `/control/sessions/{id}` | 会话详情 / 改名换模型 / 删除 |
+| POST | `/control/sessions/{id}/messages` | 发送消息（SSE，原生事件） |
+| GET/POST | `/control/api-keys` | 列出 / 创建 API key |
+| GET/PATCH/DELETE | `/control/api-keys/{id}` | 查看 / 修改 / 删除 key |
+| POST | `/control/api-keys/{id}/rotate` | 轮换 key secret |
 
-`/ui/sessions` 是桌面端的富界面；`/v1/conversations` 是同一份 SQLite 历史的 OpenAI 兼容视图，两者读写同一份数据。
+`/control/sessions` 是桌面端的富界面；`/v1/conversations` 是同一份 SQLite 历史的 OpenAI 兼容视图，两者读写同一份数据。
 
-### 2.3 公开面
+### 2.6 公开面
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -125,7 +171,7 @@ sk-bicycle-<64 hex chars>     # 32 字节随机熵
 
 ### 3.4 生命周期
 
-1. UI 调 `POST /ui/api-keys` 创建 → 拿到一次性 secret；
+1. UI 调 `POST /control/api-keys` 创建 → 拿到一次性 secret；
 2. 客户端使用 secret；
 3. 可禁用（`enabled=false`）、设过期时间、改 scope；
 4. 泄露时 `rotate`（旧 secret 立即失效）或删除。
@@ -154,7 +200,7 @@ bind = "0.0.0.0"
 port = 8443
 
 [api]
-# 旧式单一 key，仍兼容；新 key 建议通过 /ui/api-keys 管理。
+# 旧式单一 key，仍兼容；新 key 建议通过 /control/api-keys 管理。
 key = "sk-..."
 max_body_mb = 16
 default_max_tokens = 4096

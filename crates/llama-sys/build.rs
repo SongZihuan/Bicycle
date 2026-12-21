@@ -294,6 +294,18 @@ fn emit_links(lib_dir: &Path, target: &str, ndk: Option<&Path>) {
         println!("cargo:rustc-link-lib=static=unwind");
     } else if target.contains("apple") {
         println!("cargo:rustc-link-lib=dylib=c++");
+        // The prebuilt llama.cpp enables Accelerate (vDSP), BLAS and Metal on
+        // Apple; the backend archives must be linked with their frameworks.
+        println!("cargo:rustc-link-lib=framework=Accelerate");
+        if lib_dir.join("libggml-blas.a").exists() {
+            println!("cargo:rustc-link-lib=static=ggml-blas");
+        }
+        if lib_dir.join("libggml-metal.a").exists() {
+            println!("cargo:rustc-link-lib=static=ggml-metal");
+            println!("cargo:rustc-link-lib=framework=Metal");
+            println!("cargo:rustc-link-lib=framework=MetalKit");
+            println!("cargo:rustc-link-lib=framework=Foundation");
+        }
     } else {
         println!("cargo:rustc-link-lib=dylib=stdc++");
     }

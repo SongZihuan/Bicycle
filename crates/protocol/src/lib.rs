@@ -8,12 +8,14 @@
 //!   (`schemas/model-manifest.schema.json`),
 //! - state machines shared by both ends (sync, switching, runtime).
 
+pub mod anthropic;
 pub mod config;
 pub mod error;
 pub mod index;
 pub mod manifest;
 pub mod openai;
 pub mod pairing;
+pub mod responses;
 pub mod session;
 pub mod state;
 pub mod time;

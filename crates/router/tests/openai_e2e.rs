@@ -128,7 +128,7 @@ async fn openai_chat_completions_end_to_end() {
     install_repo_model(&repo_root);
 
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
-    let ui_token = pairing.identity().token.clone();
+    let control_token = pairing.identity().token.clone();
     let pairing_secret = pairing.pairing_secret().0;
     let registry = Arc::new(std::sync::Mutex::new(
         DeviceRegistry::load(dir.join("devices.json")).unwrap(),
@@ -272,8 +272,8 @@ async fn openai_chat_completions_end_to_end() {
     let session = sessions.create(MODEL, "native").unwrap();
     let (status, body) = post_to(
         &app,
-        &format!("/ui/sessions/{}/messages", session.id),
-        Some(&ui_token),
+        &format!("/control/sessions/{}/messages", session.id),
+        Some(&control_token),
         json!({ "content": "hi" }),
     )
     .await;

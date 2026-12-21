@@ -1,6 +1,6 @@
 //! Sync + switch over a real loopback worker session: the phone pulls a model
 //! from the router file server, verifies and installs it, then switches to it.
-//! Exercises `/ui/workers/{id}/sync` (SSE) and `/ui/workers/{id}/switch`.
+//! Exercises `/control/workers/{id}/sync` (SSE) and `/control/workers/{id}/switch`.
 
 use std::{
     path::PathBuf,
@@ -157,7 +157,7 @@ async fn post_sse(app: &Router, uri: &str, token: &str, body: Value) -> (StatusC
 }
 
 #[tokio::test]
-async fn sync_then_switch_over_the_ui_api() {
+async fn sync_then_switch_over_the_control_api() {
     let dir = temp_dir("chain");
 
     // The router app must be reachable over TCP: the phone downloads from it.
@@ -178,7 +178,7 @@ async fn sync_then_switch_over_the_ui_api() {
     write_model(&config.repo.path, "mock-model", &bytes);
 
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
-    let ui_token = pairing.identity().token.clone();
+    let control_token = pairing.identity().token.clone();
     let pairing_secret = pairing.pairing_secret().0;
 
     let registry = Arc::new(Mutex::new(
@@ -231,8 +231,8 @@ async fn sync_then_switch_over_the_ui_api() {
     // Pull the model: the SSE stream must end with a done terminal.
     let (status, stream) = post_sse(
         &calls,
-        "/ui/workers/phone-1/sync",
-        &ui_token,
+        "/control/workers/phone-1/sync",
+        &control_token,
         json!({ "model_id": "mock-model" }),
     )
     .await;
@@ -264,8 +264,8 @@ async fn sync_then_switch_over_the_ui_api() {
     // Switch the phone to the synced model.
     let (status, outcome) = post_json(
         &calls,
-        "/ui/workers/phone-1/switch",
-        &ui_token,
+        "/control/workers/phone-1/switch",
+        &control_token,
         json!({ "model_id": "mock-model", "on_busy": "drain" }),
     )
     .await;
@@ -275,14 +275,14 @@ async fn sync_then_switch_over_the_ui_api() {
 
     // Unload, then delete the synced model from the phone.
     let (status, outcome) =
-        post_json(&calls, "/ui/workers/phone-1/unload", &ui_token, json!({})).await;
+        post_json(&calls, "/control/workers/phone-1/unload", &control_token, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{outcome}");
     assert_eq!(outcome["state"], "unloaded", "{outcome}");
 
     let (status, outcome) = post_json(
         &calls,
-        "/ui/workers/phone-1/delete-model",
-        &ui_token,
+        "/control/workers/phone-1/delete-model",
+        &control_token,
         json!({ "model_id": "mock-model" }),
     )
     .await;
@@ -300,8 +300,8 @@ async fn sync_then_switch_over_the_ui_api() {
     // Syncing an unknown model is a 404 before touching the worker.
     let (status, _) = post_sse(
         &calls,
-        "/ui/workers/phone-1/sync",
-        &ui_token,
+        "/control/workers/phone-1/sync",
+        &control_token,
         json!({ "model_id": "nope" }),
     )
     .await;

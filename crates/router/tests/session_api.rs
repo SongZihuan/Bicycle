@@ -1,4 +1,4 @@
-//! `/ui/sessions`: CRUD, pagination and auth for the chat history surface.
+//! `/control/sessions`: CRUD, pagination and auth for the chat history surface.
 
 use std::{
     path::PathBuf,
@@ -103,14 +103,14 @@ async fn sessions_crud_pagination_and_auth() {
     });
 
     // Auth is required.
-    let (status, _) = call(&app, "GET", "/ui/sessions", None, None).await;
+    let (status, _) = call(&app, "GET", "/control/sessions", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // Create: a model is required, the title defaults.
     let (status, _) = call(
         &app,
         "POST",
-        "/ui/sessions",
+        "/control/sessions",
         Some(&token),
         Some(json!({ "model_id": "" })),
     )
@@ -120,7 +120,7 @@ async fn sessions_crud_pagination_and_auth() {
     let (status, created) = call(
         &app,
         "POST",
-        "/ui/sessions",
+        "/control/sessions",
         Some(&token),
         Some(json!({ "model_id": "mock-model" })),
     )
@@ -156,7 +156,7 @@ async fn sessions_crud_pagination_and_auth() {
         .unwrap();
 
     // List.
-    let (status, page) = call(&app, "GET", "/ui/sessions", Some(&token), None).await;
+    let (status, page) = call(&app, "GET", "/control/sessions", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(page["sessions"][0]["message_count"], 2);
@@ -165,7 +165,7 @@ async fn sessions_crud_pagination_and_auth() {
     let (status, detail) = call(
         &app,
         "GET",
-        &format!("/ui/sessions/{id}?limit=1"),
+        &format!("/control/sessions/{id}?limit=1"),
         Some(&token),
         None,
     )
@@ -178,7 +178,7 @@ async fn sessions_crud_pagination_and_auth() {
     let (status, older) = call(
         &app,
         "GET",
-        &format!("/ui/sessions/{id}?limit=10&before={before}"),
+        &format!("/control/sessions/{id}?limit=10&before={before}"),
         Some(&token),
         None,
     )
@@ -191,7 +191,7 @@ async fn sessions_crud_pagination_and_auth() {
     let (status, updated) = call(
         &app,
         "PATCH",
-        &format!("/ui/sessions/{id}"),
+        &format!("/control/sessions/{id}"),
         Some(&token),
         Some(json!({ "title": "问候", "model_id": "other-model" })),
     )
@@ -204,7 +204,7 @@ async fn sessions_crud_pagination_and_auth() {
     let (status, body) = call(
         &app,
         "DELETE",
-        &format!("/ui/sessions/{id}"),
+        &format!("/control/sessions/{id}"),
         Some(&token),
         None,
     )
@@ -215,7 +215,7 @@ async fn sessions_crud_pagination_and_auth() {
     let (status, _) = call(
         &app,
         "GET",
-        &format!("/ui/sessions/{id}"),
+        &format!("/control/sessions/{id}"),
         Some(&token),
         None,
     )
@@ -224,7 +224,7 @@ async fn sessions_crud_pagination_and_auth() {
     let (status, _) = call(
         &app,
         "DELETE",
-        &format!("/ui/sessions/{id}"),
+        &format!("/control/sessions/{id}"),
         Some(&token),
         None,
     )

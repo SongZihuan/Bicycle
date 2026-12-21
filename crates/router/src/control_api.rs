@@ -1,4 +1,4 @@
-//! Desktop UI API (`/ui/*`): router overview and worker model control.
+//! Desktop UI API (`/control/*`): router overview and worker model control.
 //!
 //! These endpoints are for the local desktop client, not for phones. They are
 //! protected by the router's pairing token (the same secret phones present in
@@ -105,7 +105,7 @@ pub struct ModelView {
     pub downloaded: bool,
 }
 
-/// `GET /ui/overview`: router identity, every paired/connected worker and the
+/// `GET /control/overview`: router identity, every paired/connected worker and the
 /// model repository in one snapshot (the UI polls this).
 pub async fn overview(
     State(state): State<AppState>,
@@ -244,7 +244,7 @@ pub struct DeviceView {
     pub name: String,
 }
 
-/// `PATCH /ui/devices/{device_id}` with `{ "name": "..." }`.
+/// `PATCH /control/devices/{device_id}` with `{ "name": "..." }`.
 ///
 /// Renames a paired device. The name is locked afterwards, so a later `Hello`
 /// from the worker does not overwrite it.
@@ -282,7 +282,7 @@ pub struct RemovedDeviceView {
     pub removed: String,
 }
 
-/// `DELETE /ui/devices/{device_id}`: forget a paired device and drop its live
+/// `DELETE /control/devices/{device_id}`: forget a paired device and drop its live
 /// connection. The phone has to pair again before it can reconnect.
 pub async fn remove_device(
     State(state): State<AppState>,
@@ -324,7 +324,7 @@ pub struct ControlOutcome {
     pub error: String,
 }
 
-/// `POST /ui/workers/{device_id}/load` with `{ "model_id": "...", "n_ctx": 4096 }`.
+/// `POST /control/workers/{device_id}/load` with `{ "model_id": "...", "n_ctx": 4096 }`.
 pub async fn load_worker(
     State(state): State<AppState>,
     Path(device_id): Path<String>,
@@ -402,7 +402,7 @@ pub async fn load_worker(
     Ok(Json(outcome))
 }
 
-/// `POST /ui/workers/{device_id}/unload`.
+/// `POST /control/workers/{device_id}/unload`.
 pub async fn unload_worker(
     State(state): State<AppState>,
     Path(device_id): Path<String>,
@@ -501,7 +501,7 @@ pub struct SwitchOutcome {
     pub error: String,
 }
 
-/// `POST /ui/workers/{device_id}/switch` with `{ "model_id": "...", ... }`.
+/// `POST /control/workers/{device_id}/switch` with `{ "model_id": "...", ... }`.
 ///
 /// Waits for the switch to finish (drain + unload + load + warmup) and returns
 /// the final phase. Use `on_busy` = `cancel` to abort running generations, or
@@ -590,7 +590,7 @@ pub struct DeleteModelBody {
     pub model_id: String,
 }
 
-/// `POST /ui/workers/{device_id}/delete-model` with `{ "model_id": "..." }`.
+/// `POST /control/workers/{device_id}/delete-model` with `{ "model_id": "..." }`.
 ///
 /// Removes a synced model from the phone. The worker refuses while the model
 /// is active or still syncing; success is confirmed by its refreshed status.
@@ -700,7 +700,7 @@ fn sync_phase_name(value: i32) -> &'static str {
     }
 }
 
-/// `POST /ui/workers/{device_id}/sync` with `{ "model_id": "...", ... }`.
+/// `POST /control/workers/{device_id}/sync` with `{ "model_id": "...", ... }`.
 ///
 /// Streams `SyncProgress` frames as SSE until the phone finishes (or fails).
 /// Dropping the stream sends `Stop` and cancels the sync on the worker.
@@ -831,7 +831,7 @@ pub struct DownloadListView {
     pub max_bytes: u64,
 }
 
-/// `GET /ui/downloads`: queue snapshot plus repository disk usage.
+/// `GET /control/downloads`: queue snapshot plus repository disk usage.
 pub async fn list_downloads(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -844,7 +844,7 @@ pub async fn list_downloads(
     }))
 }
 
-/// `GET /ui/downloads/events`: SSE stream of download progress events.
+/// `GET /control/downloads/events`: SSE stream of download progress events.
 pub async fn download_events(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -855,14 +855,14 @@ pub async fn download_events(
             Ok(snapshot) => Some(Ok(Event::default().data(
                 serde_json::to_string(&snapshot).expect("download snapshot serializes"),
             ))),
-            // Lagging subscribers miss events; `/ui/downloads` has the latest
+            // Lagging subscribers miss events; `/control/downloads` has the latest
             // state of every job.
             Err(_) => None,
         });
     Ok(Sse::new(stream))
 }
 
-/// `DELETE /ui/downloads`: drop finished records (model files and `.part`
+/// `DELETE /control/downloads`: drop finished records (model files and `.part`
 /// caches are kept).
 pub async fn clear_downloads(
     State(state): State<AppState>,
@@ -874,7 +874,7 @@ pub async fn clear_downloads(
     ))
 }
 
-/// `POST /ui/downloads/{model_id}`: queue a repository model for download.
+/// `POST /control/downloads/{model_id}`: queue a repository model for download.
 pub async fn start_download(
     State(state): State<AppState>,
     Path(model_id): Path<String>,
@@ -892,7 +892,7 @@ pub async fn start_download(
         .map_err(download_error)
 }
 
-/// `POST /ui/downloads/{model_id}/cancel`: stop an active download.
+/// `POST /control/downloads/{model_id}/cancel`: stop an active download.
 pub async fn cancel_download(
     State(state): State<AppState>,
     Path(model_id): Path<String>,
@@ -906,7 +906,7 @@ pub async fn cancel_download(
         .ok_or_else(|| model_not_found(&model_id))
 }
 
-/// `DELETE /ui/models/{model_id}`: remove model files from the PC repository.
+/// `DELETE /control/models/{model_id}`: remove model files from the PC repository.
 ///
 /// Refused while the model is downloading or installed on a connected worker.
 pub async fn delete_model(
@@ -940,7 +940,7 @@ pub async fn delete_model(
 // Logs
 // ============================================================================
 
-/// Default and maximum number of log lines returned by `/ui/logs`.
+/// Default and maximum number of log lines returned by `/control/logs`.
 const LOG_LINES_DEFAULT: usize = 300;
 const LOG_LINES_MAX: usize = 2000;
 /// Bytes read from the end of the file: enough for the requested lines.
@@ -957,7 +957,7 @@ pub struct LogLine {
     pub message: String,
 }
 
-/// `GET /ui/logs` response: the tail of the newest rolling log file.
+/// `GET /control/logs` response: the tail of the newest rolling log file.
 #[derive(Debug, Clone, Serialize)]
 pub struct LogPage {
     pub file: Option<String>,
@@ -975,7 +975,7 @@ pub struct LogQuery {
     pub level: Option<String>,
 }
 
-/// `GET /ui/logs?limit=300&level=warn`: tail of the newest rolling log file.
+/// `GET /control/logs?limit=300&level=warn`: tail of the newest rolling log file.
 pub async fn logs(
     State(state): State<AppState>,
     Query(query): Query<LogQuery>,
@@ -1112,7 +1112,7 @@ pub struct PairingView {
     pub fingerprint: Option<String>,
 }
 
-/// `GET /ui/pairing`: QR payload and rendered SVG for the phone to scan.
+/// `GET /control/pairing`: QR payload and rendered SVG for the phone to scan.
 pub async fn pairing(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1121,7 +1121,7 @@ pub async fn pairing(
     Ok(Json(pairing_view(&state)))
 }
 
-/// `POST /ui/pairing/rotate`: invalidate the current QR and issue a new one.
+/// `POST /control/pairing/rotate`: invalidate the current QR and issue a new one.
 pub async fn rotate_pairing(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1130,7 +1130,7 @@ pub async fn rotate_pairing(
     state.pairing.consume_pairing_secret().map_err(|err| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(UiError {
+            Json(ControlError {
                 error: err.to_string(),
             }),
         )
@@ -1252,14 +1252,14 @@ fn qr_svg(text: &str) -> String {
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize)]
-pub struct UiError {
+pub struct ControlError {
     pub error: String,
 }
 
 fn bad_request(message: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
-        Json(UiError {
+        Json(ControlError {
             error: message.to_owned(),
         }),
     )
@@ -1269,7 +1269,7 @@ fn bad_request(message: &str) -> Response {
 fn conflict(message: &str) -> Response {
     (
         StatusCode::CONFLICT,
-        Json(UiError {
+        Json(ControlError {
             error: message.to_owned(),
         }),
     )
@@ -1279,7 +1279,7 @@ fn conflict(message: &str) -> Response {
 fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
-        Json(UiError {
+        Json(ControlError {
             error: "unauthorized".to_owned(),
         }),
     )
@@ -1289,7 +1289,7 @@ fn unauthorized() -> Response {
 fn internal(message: impl Into<String>) -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(UiError {
+        Json(ControlError {
             error: message.into(),
         }),
     )
@@ -1299,7 +1299,7 @@ fn internal(message: impl Into<String>) -> Response {
 fn device_not_found(device_id: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
-        Json(UiError {
+        Json(ControlError {
             error: format!("device {device_id:?} is not paired"),
         }),
     )
@@ -1313,7 +1313,7 @@ fn link_error(err: LinkError) -> Response {
     };
     (
         status,
-        Json(UiError {
+        Json(ControlError {
             error: err.to_string(),
         }),
     )
@@ -1323,7 +1323,7 @@ fn link_error(err: LinkError) -> Response {
 fn model_not_found(model_id: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
-        Json(UiError {
+        Json(ControlError {
             error: format!("model {model_id:?} not found"),
         }),
     )
@@ -1345,7 +1345,7 @@ fn download_error(err: DownloadError) -> Response {
     };
     (
         status,
-        Json(UiError {
+        Json(ControlError {
             error: err.to_string(),
         }),
     )
@@ -1417,7 +1417,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "bicycle-ui-logs-{name}-{}-{nanos}",
+            "bicycle-desktop-logs-{name}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();

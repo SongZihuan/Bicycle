@@ -1,4 +1,4 @@
-//! API key management (`/ui/api-keys`), guarded by the pairing token.
+//! API key management (`/control/api-keys`), guarded by the pairing token.
 //!
 //! Minting returns the secret exactly once; listing never does. This surface is
 //! for the desktop UI only: clients use the keys on `/v1/*`.
@@ -14,10 +14,10 @@ use bicycle_protocol::openai::ErrorResponse;
 use crate::{
     api_keys::{ApiKeyView, CreateKeyRequest, CreatedKey, UpdateKeyRequest},
     http::AppState,
-    ui_api::authorize,
+    control_api::authorize,
 };
 
-/// `GET /ui/api-keys`
+/// `GET /control/api-keys`
 pub async fn list_keys(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -26,7 +26,7 @@ pub async fn list_keys(
     Ok(Json(state.api_keys.list()))
 }
 
-/// `GET /ui/api-keys/{id}`
+/// `GET /control/api-keys/{id}`
 pub async fn get_key(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -40,7 +40,7 @@ pub async fn get_key(
         .ok_or_else(|| not_found(&id))
 }
 
-/// `POST /ui/api-keys` with `{ name, scopes?, expires_at? }`.
+/// `POST /control/api-keys` with `{ name, scopes?, expires_at? }`.
 pub async fn create_key(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -51,7 +51,7 @@ pub async fn create_key(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-/// `PATCH /ui/api-keys/{id}` with `{ name?, scopes?, enabled?, expires_at? }`.
+/// `PATCH /control/api-keys/{id}` with `{ name?, scopes?, enabled?, expires_at? }`.
 pub async fn update_key(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -67,7 +67,7 @@ pub async fn update_key(
         .ok_or_else(|| not_found(&id))
 }
 
-/// `DELETE /ui/api-keys/{id}`
+/// `DELETE /control/api-keys/{id}`
 pub async fn delete_key(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -80,7 +80,7 @@ pub async fn delete_key(
     Ok(Json(serde_json::json!({ "deleted": id })))
 }
 
-/// `POST /ui/api-keys/{id}/rotate`: new secret, same settings.
+/// `POST /control/api-keys/{id}/rotate`: new secret, same settings.
 pub async fn rotate_key(
     State(state): State<AppState>,
     Path(id): Path<String>,

@@ -1,12 +1,12 @@
 # Bicycle
 
-**把手机变成大模型推理节点，由 PC 统一管理和调度，对外提供 OpenAI 兼容的推理服务。**
+**把手机变成大模型推理节点，由 PC 统一管理和调度，对外提供 OpenAI / Anthropic 兼容的推理服务。**
 
 Bicycle 是一个局域网内自托管的推理系统：
 
 - **PC 端（Router + 控制台）**：Rust（axum / tonic）+ Tauri + React，负责模型仓库、设备发现、配对、调度、会话历史和对外 API。PC 没有显卡也能用。
 - **手机端（Android Worker）**：Kotlin/Compose 界面 + Rust 核心 + llama.cpp，负责下载/存储模型、加载运行、后台常驻推理。
-- **协议**：手机与 PC 之间走 gRPC（TLS），PC 对应用暴露 OpenAI 兼容的 HTTP API。
+- **协议**：手机与 PC 之间走 gRPC（TLS），PC 对应用暴露 OpenAI / Anthropic 兼容的 HTTP API。
 
 ![PC 控制台概览](docs/images/pc-console/overview.png)
 
@@ -31,8 +31,8 @@ Bicycle 是一个局域网内自托管的推理系统：
 - **PC 也是 Worker**：默认启用本机 worker（`[local_worker]`），没有手机时也能完整跑通。
 - **模型只在 PC 下载一次**：PC 维护模型仓库，手机通过局域网同步（断点续传 + sha256 校验）。
 - **扫码配对 + 自动重连**：二维码一次性配对，之后 mDNS 自动发现、TLS 指纹校验、断线指数退避重连；mDNS 被屏蔽时可用缓存地址或 UDP 广播兜底。
-- **OpenAI 兼容接口**：`/v1/models`、`/v1/chat/completions`（SSE 流式）、`/v1/conversations` 全套会话 API，可直接接入 OpenAI SDK、脚本和 Agent。
-- **多层鉴权**：`/v1` 用 API key，`/ui` 用配对令牌，手机端用设备令牌，互不复用。
+- **OpenAI / Anthropic 兼容接口**：`/v1/models`、`/v1/chat/completions`（SSE 流式）、`/v1/conversations` 全套会话 API，以及 `/v1/messages`（Anthropic Messages，SSE 流式），可直接接入 OpenAI SDK、Anthropic SDK（含 Claude Code）、脚本和 Agent。
+- **多层鉴权**：`/v1` 用 API key，`/control` 用配对令牌，手机端用设备令牌，互不复用。
 - **桌面控制台**：设备管理、模型仓库、对话、日志、API 密钥一屏管理。
 
 ## 界面预览
@@ -97,7 +97,7 @@ Bicycle 是一个局域网内自托管的推理系统：
 
 | 端口 | 用途 |
 |---|---|
-| `8443` | Router HTTP API（`/v1`、`/ui`、`/healthz`、模型文件下载） |
+| `8443` | Router HTTP API（`/v1`、`/control`、`/healthz`、模型文件下载） |
 | `8444` | Worker gRPC 链路（手机连接，TLS） |
 | `37020` | UDP 发现兜底 |
 
@@ -137,10 +137,10 @@ bicycle-router --help
 
 - 数据目录 `~/.bicycle`（可用 `BICYCLE_HOME` 覆盖）：配置、配对身份、模型仓库、日志与会话数据库都在这里
 - `bind = "0.0.0.0"` 时手机才能从局域网连入；端口 `8443`（HTTP API）、`8444`（worker gRPC）
-- 无界面时用 curl 或任意 OpenAI 客户端访问 `/v1`；配对二维码由 `GET /ui/pairing` 返回：
+- 无界面时用 curl 或任意 OpenAI 客户端访问 `/v1`；配对二维码由 `GET /control/pairing` 返回：
 
 ```bash
-curl http://127.0.0.1:8443/ui/pairing \
+curl http://127.0.0.1:8443/control/pairing \
   -H "Authorization: Bearer <pairing.json 中的 token>"
 ```
 
@@ -150,7 +150,7 @@ curl http://127.0.0.1:8443/ui/pairing \
 ### 2. 运行 PC 控制台
 
 ```powershell
-cd crates/ui
+cd crates/desktop
 npm install
 npm run tauri dev        # Tauri 窗口 + Vite HMR
 ```
@@ -284,6 +284,26 @@ for chunk in stream:
 ```
 
 可运行版本见 [examples/openai_chat.py](examples/openai_chat.py)。
+
+### Python（Anthropic SDK）
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(
+    base_url="http://127.0.0.1:8443",
+    api_key="sk-bicycle-...",
+)
+
+message = client.messages.create(
+    model="phi-4-mini-instruct-q4_k_m",
+    max_tokens=512,
+    messages=[{"role": "user", "content": "你好，介绍一下你自己"}],
+)
+print(message.content[0].text)
+```
+
+`POST /v1/messages` 支持非流式与 `stream=True` SSE；`system`、`stop_sequences`、`metadata.user_id` 等字段语义与 Anthropic API 一致，详见 [docs/http-api.md](docs/http-api.md)。
 
 ### 会话（Conversations API）
 

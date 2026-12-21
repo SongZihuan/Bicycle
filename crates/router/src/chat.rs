@@ -18,8 +18,8 @@ use crate::{
 use bicycle_protocol::{
     openai::Usage,
     v1::{
-        BusyPolicy, ChatMessage, ErrorCode, GenerateRequest, RequestError, SwitchPhase,
-        SwitchRequest, gen_event, router_message, worker_message,
+        BusyPolicy, ChatMessage, ErrorCode, FinishReason, GenerateRequest, RequestError,
+        SwitchPhase, SwitchRequest, gen_event, router_message, worker_message,
     },
 };
 
@@ -333,6 +333,94 @@ pub async fn mark_worker_model(state: &AppState, device_id: &str, model: Option<
         .lock()
         .await
         .set_active_model(device_id, model.map(str::to_owned));
+}
+
+// ============================================================================
+// Generation pump
+// ============================================================================
+
+/// One decoded frame of a running generation, with transport errors resolved.
+///
+/// HTTP surfaces (`/v1/*`) map these onto their own wire shapes; bookkeeping
+/// frames the surfaces do not care about are skipped inside [`next_event`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PumpEvent {
+    /// Prefill finished; carries the prompt token count.
+    Started { prompt_tokens: u32 },
+    /// A piece of generated text.
+    Token(String),
+    /// The generation finished cleanly.
+    Finished {
+        usage: bicycle_protocol::openai::Usage,
+        finish: bicycle_protocol::openai::FinishReason,
+    },
+    /// The worker reported an error.
+    Failed { code: i32, message: String },
+    /// No frame arrived within the caller's timeout.
+    Timeout,
+    /// The worker connection closed.
+    Disconnected,
+}
+
+/// Map a worker finish code onto the shared OpenAI finish reason.
+pub fn finish_reason(reason: i32) -> bicycle_protocol::openai::FinishReason {
+    match FinishReason::try_from(reason) {
+        Ok(FinishReason::Length) => bicycle_protocol::openai::FinishReason::Length,
+        _ => bicycle_protocol::openai::FinishReason::Stop,
+    }
+}
+
+/// Read the next meaningful frame of a generation.
+///
+/// `Started`, empty and unknown frames are skipped. The deadline is `timeout`
+/// from *now*: callers pass the TTFT budget on the first call and switch to
+/// the per-token timeout from then on.
+pub async fn next_event(generation: &mut Generation, timeout: Duration) -> PumpEvent {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return PumpEvent::Timeout;
+        }
+        let frame = match tokio::time::timeout(left, generation.next()).await {
+            Err(_) => return PumpEvent::Timeout,
+            Ok(None) => return PumpEvent::Disconnected,
+            Ok(Some(frame)) => frame,
+        };
+        match frame.body {
+            Some(worker_message::Body::GenEvent(event)) => match event.event {
+                Some(gen_event::Event::Started(stats)) => {
+                    return PumpEvent::Started {
+                        prompt_tokens: stats.prompt_tokens,
+                    };
+                }
+                Some(gen_event::Event::Token(token)) => return PumpEvent::Token(token.text),
+                Some(gen_event::Event::Finished(stats)) => {
+                    return PumpEvent::Finished {
+                        usage: bicycle_protocol::openai::Usage::new(
+                            stats.prompt_tokens,
+                            stats.completion_tokens,
+                        ),
+                        finish: finish_reason(stats.finish_reason),
+                    };
+                }
+                Some(gen_event::Event::Error(err)) => {
+                    return PumpEvent::Failed {
+                        code: err.code,
+                        message: err.message,
+                    };
+                }
+                None => {}
+            },
+            Some(worker_message::Body::Error(err)) => {
+                return PumpEvent::Failed {
+                    code: err.code,
+                    message: err.message,
+                };
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Persists the user message and the assistant reply of one turn.

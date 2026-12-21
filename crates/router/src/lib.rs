@@ -10,10 +10,13 @@
 
 pub mod api_keys;
 pub mod api_keys_api;
+pub mod anthropic_api;
 pub mod chat;
+pub mod completions_api;
 pub mod config;
 pub mod conversations_api;
 pub mod discovery;
+pub mod embeddings_api;
 pub mod downloader;
 pub mod http;
 pub mod local_worker;
@@ -21,9 +24,10 @@ pub mod logging;
 pub mod pairing;
 pub mod registry;
 pub mod repo;
+pub mod responses_api;
 pub mod scheduler;
 pub mod server;
 pub mod session;
 pub mod session_api;
-pub mod ui_api;
+pub mod control_api;
 pub mod worker_link;

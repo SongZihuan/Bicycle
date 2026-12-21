@@ -1,6 +1,6 @@
 //! Router bootstrap shared by the `bicycle-router` binary and the desktop UI.
 //!
-//! Starts the HTTP API (OpenAI compatibility, model files, `/ui/*`) and the
+//! Starts the HTTP API (OpenAI compatibility, model files, `/control/*`) and the
 //! gRPC worker link on their configured ports, then serves until the HTTP
 //! server stops.
 
@@ -83,7 +83,7 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
 
     // Address phones dial for this PC. mDNS publishes it as an A record only:
     // an IPv6 address resolved by the phone cannot reach the IPv4 worker port.
-    let advertise_host = crate::ui_api::advertise_host(&config);
+    let advertise_host = crate::control_api::advertise_host(&config);
     let advertise_ip = advertise_host
         .parse::<std::net::Ipv4Addr>()
         .ok()

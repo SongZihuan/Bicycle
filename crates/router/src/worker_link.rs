@@ -71,6 +71,7 @@ pub enum RequestKind {
     Switch,
     Status,
     Delete,
+    Embed,
 }
 
 /// One request awaiting worker frames.
@@ -87,6 +88,8 @@ struct PendingRequest {
 struct WorkerHandle {
     tx: mpsc::Sender<RouterMessage>,
     status: DeviceStatus,
+    /// Whether the engine reported an embedding backend in `Hello.caps`.
+    supports_embeddings: bool,
     last_seen: Instant,
     pending: HashMap<String, PendingRequest>,
     /// Monotonic id of this connection. A reconnect replaces the entry, and
@@ -149,6 +152,16 @@ impl ConnectionManager {
             .await
             .get(device_id)
             .map(|w| w.status.clone())
+    }
+
+    /// Whether the worker's engine reported embedding support at Hello time.
+    /// Workers that never connected report `false`.
+    pub async fn supports_embeddings(&self, device_id: &str) -> bool {
+        self.inner
+            .lock()
+            .await
+            .get(device_id)
+            .is_some_and(|w| w.supports_embeddings)
     }
 
     /// Status snapshot of every connected worker.
@@ -906,6 +919,10 @@ impl Router for WorkerLink {
         .map_err(|_| Status::internal("worker went away during handshake"))?;
 
         let device_id = hello.device_id;
+        let supports_embeddings = hello
+            .caps
+            .as_ref()
+            .is_some_and(|caps| caps.supports_embeddings);
         let status = DeviceStatus {
             device_id: device_id.clone(),
             battery_percent: 100,
@@ -922,6 +939,7 @@ impl Router for WorkerLink {
                 WorkerHandle {
                     tx,
                     status,
+                    supports_embeddings,
                     last_seen: Instant::now(),
                     pending: HashMap::new(),
                     connection_id: 0,
@@ -1168,6 +1186,7 @@ mod tests {
         let handle = |tx| WorkerHandle {
             tx,
             status: DeviceStatus::default(),
+            supports_embeddings: false,
             last_seen: Instant::now(),
             pending: HashMap::new(),
             connection_id: 0,

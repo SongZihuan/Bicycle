@@ -2,7 +2,7 @@
 //!
 //! Conversations are the OpenAI-facing name for the router's chat sessions:
 //! `conversation_id` == `session_id`, and conversation items are stored
-//! messages. The desktop UI keeps its richer `/ui/sessions` surface; this one
+//! messages. The desktop UI keeps its richer `/control/sessions` surface; this one
 //! follows the OpenAI wire shapes so standard clients can manage history.
 
 use axum::{

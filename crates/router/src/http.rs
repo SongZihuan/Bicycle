@@ -1,4 +1,5 @@
-//! HTTP API: OpenAI-compatible endpoints and the model file server.
+//! HTTP API: OpenAI- and Anthropic-compatible client endpoints and the model
+//! file server.
 
 use std::{
     convert::Infallible,
@@ -38,18 +39,22 @@ use tokio_util::io::ReaderStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 use crate::{
+    anthropic_api,
     api_keys::{ApiKeyStore, ApiPrincipal, SCOPE_CONVERSATIONS, SCOPE_FILES, SCOPE_INFERENCE},
     api_keys_api,
     chat::{self, ChatError, TurnRecorder},
+    completions_api,
     config::{ApiConfig, RouterConfig},
     conversations_api,
     downloader::DownloadManager,
+    embeddings_api,
     pairing::{PairingManager, constant_time_eq},
     registry::DeviceRegistry,
     repo::ModelRepository,
+    responses_api,
     scheduler::{RouteError, Scheduler},
     session::{MessageStatus, SessionRuntimes, SessionStore, StoredMessage},
-    session_api, ui_api,
+    session_api, control_api,
     worker_link::{ConnectionManager, Generation, LinkError},
 };
 
@@ -67,7 +72,7 @@ pub struct AppState {
     pub workers: ConnectionManager,
     /// Placement pool shared with the worker link.
     pub scheduler: Arc<AsyncMutex<Scheduler>>,
-    /// Router identity and pairing token (also guards `/ui/*`).
+    /// Router identity and pairing token (also guards `/control/*`).
     pub pairing: Arc<PairingManager>,
     /// Client keys for `/v1/*` (the legacy config key is also accepted).
     pub api_keys: Arc<ApiKeyStore>,
@@ -84,7 +89,7 @@ pub fn build_router(state: AppState) -> Router {
     let body_limit = state.config.api.max_body_mb.saturating_mul(1024 * 1024);
 
     Router::new()
-        .merge(openai_routes(&state))
+        .merge(v1_routes(&state))
         .merge(ui_routes())
         .merge(public_routes())
         .layer(TraceLayer::new_for_http())
@@ -93,14 +98,29 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// OpenAI-compatible surface (`/v1/*`), behind an API key when one is set.
-fn openai_routes(state: &AppState) -> Router<AppState> {
+/// Client inference surface (`/v1/*`): OpenAI-compatible chat completions,
+/// Responses, legacy completions and Conversations, Anthropic-compatible
+/// Messages. Behind an API key when one is set.
+fn v1_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         // Models.
         .route("/v1/models", get(list_models))
         .route("/v1/models/{model_id}", get(get_model))
         // Inference.
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(anthropic_api::messages))
+        .route("/v1/responses", post(responses_api::responses))
+        .route("/v1/completions", post(completions_api::completions))
+        .route("/v1/embeddings", post(embeddings_api::embeddings))
+        // Known but unsupported OpenAI surface: a structured error beats a
+        // bare 404 from the router's fallback.
+        .route("/v1/moderations", post(unsupported_endpoint))
+        .route("/v1/images/generations", post(unsupported_endpoint))
+        .route("/v1/images/edits", post(unsupported_endpoint))
+        .route("/v1/images/variations", post(unsupported_endpoint))
+        .route("/v1/audio/speech", post(unsupported_endpoint))
+        .route("/v1/audio/transcriptions", post(unsupported_endpoint))
+        .route("/v1/audio/translations", post(unsupported_endpoint))
         // Conversations (durable sessions).
         .route(
             "/v1/conversations",
@@ -127,69 +147,69 @@ fn openai_routes(state: &AppState) -> Router<AppState> {
         ))
 }
 
-/// Desktop UI (`/ui/*`): handlers check the pairing token themselves.
+/// Desktop UI (`/control/*`): handlers check the pairing token themselves.
 fn ui_routes() -> Router<AppState> {
     Router::new()
-        .route("/ui/overview", get(ui_api::overview))
+        .route("/control/overview", get(control_api::overview))
         .route(
-            "/ui/devices/{device_id}",
-            patch(ui_api::rename_device).delete(ui_api::remove_device),
+            "/control/devices/{device_id}",
+            patch(control_api::rename_device).delete(control_api::remove_device),
         )
-        .route("/ui/workers/{device_id}/load", post(ui_api::load_worker))
+        .route("/control/workers/{device_id}/load", post(control_api::load_worker))
         .route(
-            "/ui/workers/{device_id}/unload",
-            post(ui_api::unload_worker),
+            "/control/workers/{device_id}/unload",
+            post(control_api::unload_worker),
         )
         .route(
-            "/ui/workers/{device_id}/switch",
-            post(ui_api::switch_worker),
+            "/control/workers/{device_id}/switch",
+            post(control_api::switch_worker),
         )
-        .route("/ui/workers/{device_id}/sync", post(ui_api::sync_worker))
+        .route("/control/workers/{device_id}/sync", post(control_api::sync_worker))
         .route(
-            "/ui/workers/{device_id}/delete-model",
-            post(ui_api::delete_worker_model),
+            "/control/workers/{device_id}/delete-model",
+            post(control_api::delete_worker_model),
         )
-        .route("/ui/pairing", get(ui_api::pairing))
-        .route("/ui/pairing/rotate", post(ui_api::rotate_pairing))
+        .route("/control/pairing", get(control_api::pairing))
+        .route("/control/pairing/rotate", post(control_api::rotate_pairing))
         .route(
-            "/ui/downloads",
-            get(ui_api::list_downloads).delete(ui_api::clear_downloads),
+            "/control/downloads",
+            get(control_api::list_downloads).delete(control_api::clear_downloads),
         )
-        .route("/ui/downloads/events", get(ui_api::download_events))
-        .route("/ui/downloads/{model_id}", post(ui_api::start_download))
+        .route("/control/downloads/events", get(control_api::download_events))
+        .route("/control/downloads/{model_id}", post(control_api::start_download))
         .route(
-            "/ui/downloads/{model_id}/cancel",
-            post(ui_api::cancel_download),
+            "/control/downloads/{model_id}/cancel",
+            post(control_api::cancel_download),
         )
-        .route("/ui/models/{model_id}", delete(ui_api::delete_model))
-        .route("/ui/logs", get(ui_api::logs))
+        .route("/control/models/{model_id}", delete(control_api::delete_model))
+        .route("/control/logs", get(control_api::logs))
         // Chat sessions: the desktop view of the Conversations API.
         .route(
-            "/ui/sessions",
+            "/control/sessions",
             get(session_api::list_sessions).post(session_api::create_session),
         )
         .route(
-            "/ui/sessions/{id}",
+            "/control/sessions/{id}",
             get(session_api::session_detail)
                 .patch(session_api::update_session)
                 .delete(session_api::delete_session),
         )
         .route(
-            "/ui/sessions/{id}/messages",
+            "/control/sessions/{id}/messages",
             post(session_api::send_message),
         )
         // Client API keys for /v1.
         .route(
-            "/ui/api-keys",
+            "/control/api-keys",
             get(api_keys_api::list_keys).post(api_keys_api::create_key),
         )
         .route(
-            "/ui/api-keys/{id}",
+            "/control/api-keys/{id}",
             get(api_keys_api::get_key)
                 .patch(api_keys_api::update_key)
                 .delete(api_keys_api::delete_key),
         )
-        .route("/ui/api-keys/{id}/rotate", post(api_keys_api::rotate_key))
+        .route("/control/api-keys/{id}/rotate", post(api_keys_api::rotate_key))
 }
 
 /// Phone-facing endpoints: file downloads use the device/registry token.
@@ -216,6 +236,9 @@ fn cors_layer(api: &ApiConfig) -> CorsLayer {
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             axum::http::HeaderName::from_static("api-key"),
+            axum::http::HeaderName::from_static("x-api-key"),
+            axum::http::HeaderName::from_static("anthropic-version"),
+            axum::http::HeaderName::from_static("anthropic-beta"),
         ])
 }
 
@@ -278,7 +301,8 @@ async fn require_api_key(
     Ok(next.run(request).await)
 }
 
-/// Bearer token from `Authorization`, or the Azure-style `api-key` header.
+/// Bearer token from `Authorization`, the Azure-style `api-key` header, or the
+/// Anthropic `x-api-key` header.
 fn provided_token(headers: &HeaderMap) -> Option<&str> {
     if let Some(authorization) = headers
         .get(header::AUTHORIZATION)
@@ -288,11 +312,26 @@ fn provided_token(headers: &HeaderMap) -> Option<&str> {
     {
         return Some(token);
     }
-    headers.get("api-key").and_then(|value| value.to_str().ok())
+    headers
+        .get("api-key")
+        .or_else(|| headers.get("x-api-key"))
+        .and_then(|value| value.to_str().ok())
 }
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// 501 for OpenAI endpoints this stack cannot serve (images, audio,
+/// moderations): the generation workers only run text-in/text-out GGUF models.
+async fn unsupported_endpoint() -> Response {
+    openai_error(
+        StatusCode::NOT_IMPLEMENTED,
+        "invalid_request_error",
+        "This endpoint is not supported: Bicycle workers serve text generation and embeddings only (images, audio and moderations need model types the router cannot run).",
+        None,
+        Some("not_supported"),
+    )
 }
 
 /// Optional filters for `GET /v1/models`.
@@ -888,27 +927,35 @@ async fn emit_tail(
 }
 
 /// Holds back the tail of the stream that could still become a stop sequence.
-struct StopBuffer<'a> {
+pub struct StopBuffer<'a> {
     stop: Option<&'a Stop>,
     pending: String,
+    matched: Option<String>,
 }
 
 impl<'a> StopBuffer<'a> {
-    fn new(stop: Option<&'a Stop>) -> Self {
+    pub fn new(stop: Option<&'a Stop>) -> Self {
         Self {
             stop,
             pending: String::new(),
+            matched: None,
         }
     }
 
+    /// The stop sequence matched by the last `push` that returned `true`.
+    pub fn matched(&self) -> Option<&str> {
+        self.matched.as_deref()
+    }
+
     /// Feed a token; returns the safe output and whether a stop sequence was hit.
-    fn push(&mut self, text: &str) -> (String, bool) {
+    pub fn push(&mut self, text: &str) -> (String, bool) {
         self.pending.push_str(text);
         let Some(stop) = self.stop else {
             return (std::mem::take(&mut self.pending), false);
         };
         if let Some(index) = stop.find(&self.pending) {
             let out = self.pending[..index].to_owned();
+            self.matched = stop.matched(&self.pending);
             self.pending.clear();
             return (out, true);
         }
@@ -923,7 +970,7 @@ impl<'a> StopBuffer<'a> {
     }
 
     /// Remaining text when the generation ends without a stop match.
-    fn flush(&mut self) -> String {
+    pub fn flush(&mut self) -> String {
         std::mem::take(&mut self.pending)
     }
 }
@@ -957,7 +1004,7 @@ fn worker_error_body(error_code: i32, message: String) -> ErrorResponse {
     ErrorResponse::new(kind, message, None, Some(code))
 }
 
-fn worker_error(error_code: i32, message: String) -> Response {
+pub(crate) fn worker_error(error_code: i32, message: String) -> Response {
     let (kind, code) = worker_error_code(error_code);
     let status = match ErrorCode::try_from(error_code) {
         Ok(ErrorCode::Unauthorized) => StatusCode::UNAUTHORIZED,
@@ -977,7 +1024,7 @@ fn worker_error(error_code: i32, message: String) -> Response {
 }
 
 /// Map a placement failure onto the OpenAI error shape.
-fn chat_error_response(err: ChatError) -> Response {
+pub(crate) fn chat_error_response(err: ChatError) -> Response {
     match err {
         ChatError::Worker { code, message } => worker_error(code, message),
         ChatError::Route(RouteError::NoWorkerForModel(model)) => openai_error(
@@ -1067,7 +1114,7 @@ fn now_secs() -> u64 {
     bicycle_protocol::time::now_unix()
 }
 
-fn openai_error(
+pub(crate) fn openai_error(
     status: StatusCode,
     kind: &str,
     message: impl Into<String>,

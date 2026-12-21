@@ -1,0 +1,649 @@
+//! Anthropic-compatible Messages API (`POST /v1/messages`).
+//!
+//! Same machinery as the OpenAI-compatible surface ([`crate::chat`]): route,
+//! place, stream and record. Only the wire shapes differ; this module stays
+//! a thin adapter over the worker generation.
+
+use std::{convert::Infallible, time::Duration};
+
+use axum::{
+    Json, response::{IntoResponse, Response, sse::Event, sse::Sse},
+    extract::State,
+    http::StatusCode,
+    response::sse::KeepAlive,
+};
+use bicycle_protocol::{
+    anthropic::{
+        ContentBlockDelta, ContentBlockStart, ErrorResponse as AnthropicError, MessageDelta,
+        MessagesRequest, MessagesResponse, OutputUsage, Role as AnthropicRole, SSE_DONE, StopReason,
+        StreamEvent, TextBlock, Usage,
+    },
+    openai::{FinishReason as OpenAiFinish, Stop},
+    v1::{ChatMessage, ErrorCode, GenerateRequest, SamplingParams},
+};
+use tokio::sync::{OwnedMutexGuard, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
+
+use crate::{
+    chat::{self, ChatError, PumpEvent, TurnRecorder},
+    config::ApiConfig,
+    http::{AppState, StopBuffer},
+    scheduler::RouteError,
+    session::MessageStatus,
+    worker_link::{Generation, LinkError},
+};
+
+/// `POST /v1/messages`: Anthropic-compatible chat, non-streaming or SSE.
+pub async fn messages(
+    State(state): State<AppState>,
+    Json(req): Json<MessagesRequest>,
+) -> Response {
+    if state.repo.get(&req.model).is_none() {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            format!("model: {}", req.model),
+        );
+    }
+    if req.tools.as_ref().is_some_and(|tools| !tools.is_null()) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "tools: tool calling is not supported yet",
+        );
+    }
+
+    // The Bicycle session extension wins, then the Anthropic user id; both
+    // keep a conversation on one worker slot. Without either, "default".
+    let explicit_session = req.session_id.is_some();
+    let session_id = req
+        .affinity()
+        .map(str::to_owned)
+        .unwrap_or_else(|| "default".into());
+
+    let Some(session_guard) = state.runtimes.try_lock(&session_id).await else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "invalid_request_error",
+            "another request is already running for this session",
+        );
+    };
+
+    let streaming = req.is_streaming();
+    let stop = req
+        .stop_sequences
+        .as_ref()
+        .filter(|seqs| !seqs.is_empty())
+        .map(|seqs| Stop::Many(seqs.clone()));
+    let model = req.model.clone();
+    let ttft = Duration::from_secs(state.config.api.ttft_timeout_secs);
+    let token_timeout = Duration::from_secs(state.config.api.token_timeout_secs);
+
+    // Replay stored history when the client sends only the new user message.
+    let mut worker_request = to_worker_request(&req, &session_id, &state.config.api);
+    if (explicit_session || req.metadata.is_some()) && req.messages.len() == 1 {
+        match state
+            .sessions
+            .history(&session_id, chat::MAX_HISTORY_MESSAGES)
+        {
+            Ok(recent) => {
+                let messages = std::mem::take(&mut worker_request.messages);
+                worker_request.messages = merge_history(recent, messages);
+            }
+            Err(err) => tracing::warn!(%err, "cannot load session history"),
+        }
+    }
+
+    let mut recorder = TurnRecorder::new(
+        state.sessions.clone(),
+        session_id.clone(),
+        model.clone(),
+        String::new(),
+        req.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == AnthropicRole::User)
+            .map(|m| m.text()),
+    );
+
+    let dispatched = match chat::dispatch_chat(&state, &session_id, &worker_request).await {
+        Ok(dispatched) => dispatched,
+        Err(err) => {
+            recorder.finish(
+                "",
+                MessageStatus::Error,
+                "error",
+                None,
+                Some(&err.to_string()),
+            );
+            return chat_error_response(err);
+        }
+    };
+    recorder.set_device(&dispatched.device_id);
+    let generation = dispatched.generation;
+
+    let id = format!("msg_{}", generation.request_id);
+    if streaming {
+        stream_response(
+            generation,
+            id,
+            model,
+            stop,
+            recorder,
+            ttft,
+            token_timeout,
+            session_guard,
+        )
+    } else {
+        match collect(generation, stop, ttft, token_timeout, &mut recorder).await {
+            Ok(completion) => {
+                let mut response = MessagesResponse::new(id, model, completion.usage);
+                response.content.push(TextBlock::new(completion.text));
+                response.stop_reason = Some(completion.stop_reason);
+                response.stop_sequence = completion.stop_sequence;
+                Json(response).into_response()
+            }
+            Err(response) => response,
+        }
+    }
+}
+
+/// Map an Anthropic request onto the worker's generate request.
+fn to_worker_request(
+    req: &MessagesRequest,
+    session_id: &str,
+    api: &ApiConfig,
+) -> GenerateRequest {
+    let mut messages: Vec<ChatMessage> = Vec::with_capacity(req.messages.len() + 1);
+    if let Some(system) = &req.system {
+        let system = system.text();
+        if !system.is_empty() {
+            messages.push(ChatMessage {
+                role: "system".into(),
+                content: system,
+            });
+        }
+    }
+    messages.extend(req.messages.iter().map(|m| ChatMessage {
+        role: match m.role {
+            AnthropicRole::User => "user",
+            AnthropicRole::Assistant => "assistant",
+        }
+        .into(),
+        content: m.text(),
+    }));
+    GenerateRequest {
+        session_id: session_id.to_owned(),
+        model_id: req.model.clone(),
+        messages,
+        sampling: Some(SamplingParams {
+            temperature: req.temperature.unwrap_or(api.sampling.temperature),
+            top_p: req.top_p.unwrap_or(api.sampling.top_p),
+            top_k: req.top_k.unwrap_or(api.sampling.top_k),
+            repeat_penalty: api.sampling.repeat_penalty,
+            seed: 0,
+            max_tokens: req.max_tokens.unwrap_or(api.default_max_tokens),
+        }),
+        grammar_gbnf: String::new(),
+        chat_template_override: String::new(),
+    }
+}
+
+/// Prepend stored history to the messages sent by the client.
+fn merge_history(
+    history: Vec<crate::session::StoredMessage>,
+    messages: Vec<ChatMessage>,
+) -> Vec<ChatMessage> {
+    let mut merged: Vec<ChatMessage> = history
+        .into_iter()
+        .map(|m| ChatMessage {
+            role: m.role,
+            content: m.content,
+        })
+        .collect();
+    merged.extend(messages);
+    merged
+}
+
+/// Result of aggregating one worker generation.
+struct Completion {
+    text: String,
+    usage: Usage,
+    stop_reason: StopReason,
+    stop_sequence: Option<String>,
+}
+
+/// Aggregate the worker stream into one non-streaming response.
+async fn collect(
+    mut generation: Generation,
+    stop: Option<Stop>,
+    ttft: Duration,
+    token_timeout: Duration,
+    recorder: &mut TurnRecorder,
+) -> Result<Completion, Response> {
+    let mut text = String::new();
+    let mut timeout = ttft;
+
+    let (usage, stop_reason, stop_sequence) = loop {
+        match chat::next_event(&mut generation, timeout).await {
+            PumpEvent::Started { .. } => timeout = token_timeout,
+            PumpEvent::Token(token) => {
+                timeout = token_timeout;
+                text.push_str(&token);
+            }
+            PumpEvent::Finished { usage, finish } => {
+                let reason = if finish == OpenAiFinish::Length {
+                    StopReason::MaxTokens
+                } else {
+                    StopReason::EndTurn
+                };
+                break (Usage::new(usage.prompt_tokens, usage.completion_tokens), reason, None);
+            }
+            PumpEvent::Failed { code, message } => {
+                recorder.finish(&text, MessageStatus::Error, "error", None, Some(&message));
+                return Err(worker_error(code, message));
+            }
+            PumpEvent::Timeout => {
+                recorder.finish(
+                    &text,
+                    MessageStatus::Error,
+                    "timeout",
+                    None,
+                    Some("worker_timeout"),
+                );
+                return Err(api_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "api_error",
+                    "the worker did not answer in time",
+                ));
+            }
+            PumpEvent::Disconnected => {
+                recorder.finish(
+                    &text,
+                    MessageStatus::Error,
+                    "error",
+                    None,
+                    Some("worker_disconnected"),
+                );
+                return Err(api_error(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    "the worker connection closed before the request finished",
+                ));
+            }
+        }
+    };
+
+    // A client stop sequence wins over the worker's own finish reason.
+    let (stop_reason, stop_sequence) = if let Some(stop) = &stop
+        && let Some(index) = stop.find(&text)
+    {
+        let sequence = stop.matched(&text);
+        text.truncate(index);
+        (StopReason::StopSequence, sequence)
+    } else {
+        (stop_reason, stop_sequence)
+    };
+
+    let finish = finish_name(stop_reason);
+    let record_usage = openai_usage(usage);
+    recorder.finish(&text, MessageStatus::Complete, finish, Some(record_usage), None);
+    Ok(Completion {
+        text,
+        usage,
+        stop_reason,
+        stop_sequence,
+    })
+}
+
+/// Forward worker tokens as Anthropic SSE events.
+#[allow(clippy::too_many_arguments)]
+fn stream_response(
+    generation: Generation,
+    id: String,
+    model: String,
+    stop: Option<Stop>,
+    mut recorder: TurnRecorder,
+    ttft: Duration,
+    token_timeout: Duration,
+    // Held by the task until the stream ends: the session stays single-flight
+    // for as long as the response body is alive.
+    session_guard: OwnedMutexGuard<()>,
+) -> Response {
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+
+    tokio::spawn(async move {
+        // Capture the guard so it lives exactly as long as this task.
+        let _session_guard = session_guard;
+        let mut generation = generation;
+        let mut buffer = StopBuffer::new(stop.as_ref());
+        let mut timeout = ttft;
+        let mut emitted = String::new();
+        // Lazily opened so an error before any token emits no empty block.
+        let mut message_started = false;
+        let mut block_open = false;
+
+        loop {
+            match chat::next_event(&mut generation, timeout).await {
+                PumpEvent::Started { prompt_tokens } => {
+                    if !message_started {
+                        timeout = token_timeout;
+                        message_started = true;
+                        send_event(
+                            &tx,
+                            &StreamEvent::MessageStart {
+                                message: MessagesResponse::new(
+                                    &id,
+                                    &model,
+                                    Usage::new(prompt_tokens, 1),
+                                ),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                PumpEvent::Token(token) => {
+                    timeout = token_timeout;
+                    if !message_started {
+                        message_started = true;
+                        send_event(
+                            &tx,
+                            &StreamEvent::MessageStart {
+                                message: MessagesResponse::new(&id, &model, Usage::new(0, 1)),
+                            },
+                        )
+                        .await;
+                    }
+                    if !block_open {
+                        block_open = true;
+                        send_event(
+                            &tx,
+                            &StreamEvent::ContentBlockStart {
+                                index: 0,
+                                content_block: ContentBlockStart::text(),
+                            },
+                        )
+                        .await;
+                    }
+                    let (text, stopped) = buffer.push(&token);
+                    if !text.is_empty() {
+                        emitted.push_str(&text);
+                        if !send_event(
+                            &tx,
+                            &StreamEvent::ContentBlockDelta {
+                                index: 0,
+                                delta: ContentBlockDelta::TextDelta { text },
+                            },
+                        )
+                        .await
+                        {
+                            // The client went away; keep what it saw.
+                            recorder.finish(
+                                &emitted,
+                                MessageStatus::Partial,
+                                "cancelled",
+                                None,
+                                None,
+                            );
+                            break;
+                        }
+                    }
+                    if stopped {
+                        let sequence = buffer.matched().map(str::to_owned);
+                        finish_stream(
+                            &tx,
+                            &mut block_open,
+                            StopReason::StopSequence,
+                            sequence,
+                            Usage::new(0, 0),
+                            &mut recorder,
+                            &emitted,
+                        )
+                        .await;
+                        break;
+                    }
+                }
+                PumpEvent::Finished { usage, finish } => {
+                    if !message_started {
+                        // No token ever arrived; announce the message anyway.
+                        send_event(
+                            &tx,
+                            &StreamEvent::MessageStart {
+                                message: MessagesResponse::new(
+                                    &id,
+                                    &model,
+                                    Usage::new(usage.prompt_tokens, 1),
+                                ),
+                            },
+                        )
+                        .await;
+                    }
+                    emit_tail(&mut buffer, &mut emitted, &tx, &mut block_open).await;
+                    let reason = if finish == OpenAiFinish::Length {
+                        StopReason::MaxTokens
+                    } else {
+                        StopReason::EndTurn
+                    };
+                    finish_stream(
+                        &tx,
+                        &mut block_open,
+                        reason,
+                        None,
+                        Usage::new(usage.prompt_tokens, usage.completion_tokens),
+                        &mut recorder,
+                        &emitted,
+                    )
+                    .await;
+                    break;
+                }
+                PumpEvent::Failed { message, .. } => {
+                    fail_stream(
+                        &mut buffer,
+                        &mut emitted,
+                        &tx,
+                        &mut block_open,
+                        &mut recorder,
+                        &message,
+                        &message,
+                    )
+                    .await;
+                    break;
+                }
+                PumpEvent::Timeout => {
+                    fail_stream(
+                        &mut buffer,
+                        &mut emitted,
+                        &tx,
+                        &mut block_open,
+                        &mut recorder,
+                        "worker_timeout",
+                        "the worker did not answer in time",
+                    )
+                    .await;
+                    break;
+                }
+                PumpEvent::Disconnected => {
+                    fail_stream(
+                        &mut buffer,
+                        &mut emitted,
+                        &tx,
+                        &mut block_open,
+                        &mut recorder,
+                        "worker_disconnected",
+                        "the worker connection closed before the request finished",
+                    )
+                    .await;
+                    break;
+                }
+            }
+        }
+
+        // Dropping the generation below sends a Stop for anything still running.
+        let _ = tx.send(Ok(Event::default().data(SSE_DONE))).await;
+    });
+
+    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response()
+}
+
+/// Send one named SSE event; false when the client is gone.
+async fn send_event(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    event: &StreamEvent,
+) -> bool {
+    let data = serde_json::to_string(event).expect("Anthropic events serialize");
+    tx.send(Ok(Event::default().event(event.event_name()).data(data)))
+        .await
+        .is_ok()
+}
+
+/// Send the held-back tail as content deltas once the generation is over.
+async fn emit_tail(
+    buffer: &mut StopBuffer<'_>,
+    emitted: &mut String,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    block_open: &mut bool,
+) {
+    let tail = buffer.flush();
+    if tail.is_empty() {
+        return;
+    }
+    if !*block_open {
+        *block_open = true;
+        let _ = send_event(
+            tx,
+            &StreamEvent::ContentBlockStart {
+                index: 0,
+                content_block: ContentBlockStart::text(),
+            },
+        )
+        .await;
+    }
+    emitted.push_str(&tail);
+    let _ = send_event(
+        tx,
+        &StreamEvent::ContentBlockDelta {
+            index: 0,
+            delta: ContentBlockDelta::TextDelta { text: tail },
+        },
+    )
+    .await;
+}
+
+/// Close the content block and the message for a finished generation.
+#[allow(clippy::too_many_arguments)]
+async fn finish_stream(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    block_open: &mut bool,
+    stop_reason: StopReason,
+    stop_sequence: Option<String>,
+    usage: Usage,
+    recorder: &mut TurnRecorder,
+    emitted: &str,
+) {
+    if *block_open {
+        let _ = send_event(tx, &StreamEvent::ContentBlockStop { index: 0 }).await;
+    }
+    let finish = finish_name(stop_reason);
+    let record_usage = openai_usage(usage);
+    recorder.finish(emitted, MessageStatus::Complete, finish, Some(record_usage), None);
+    let _ = send_event(
+        tx,
+        &StreamEvent::MessageDelta {
+            delta: MessageDelta {
+                stop_reason: Some(stop_reason),
+                stop_sequence,
+            },
+            usage: OutputUsage::new(0, usage.output_tokens),
+        },
+    )
+    .await;
+    let _ = send_event(tx, &StreamEvent::MessageStop).await;
+}
+
+/// Emit whatever tail is safe, then an `error` event and record the failure.
+async fn fail_stream(
+    buffer: &mut StopBuffer<'_>,
+    emitted: &mut String,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    block_open: &mut bool,
+    recorder: &mut TurnRecorder,
+    record_error: &str,
+    message: &str,
+) {
+    emit_tail(buffer, emitted, tx, block_open).await;
+    if *block_open {
+        let _ = send_event(tx, &StreamEvent::ContentBlockStop { index: 0 }).await;
+    }
+    recorder.finish(emitted, MessageStatus::Error, "error", None, Some(record_error));
+    let _ = send_event(
+        tx,
+        &StreamEvent::Error {
+            error: bicycle_protocol::anthropic::ErrorDetail::new("api_error", message),
+        },
+    )
+    .await;
+}
+
+fn finish_name(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::EndTurn => "end_turn",
+        StopReason::MaxTokens => "max_tokens",
+        StopReason::StopSequence => "stop_sequence",
+        StopReason::ToolUse => "tool_use",
+    }
+}
+
+/// The recorder persists the shared OpenAI usage shape.
+fn openai_usage(usage: Usage) -> bicycle_protocol::openai::Usage {
+    bicycle_protocol::openai::Usage::new(usage.input_tokens, usage.output_tokens)
+}
+
+/// Map a worker error code onto an Anthropic error response.
+fn worker_error(error_code: i32, message: String) -> Response {
+    let (status, kind) = match ErrorCode::try_from(error_code) {
+        Ok(ErrorCode::Unauthorized) => (StatusCode::UNAUTHORIZED, "authentication_error"),
+        Ok(ErrorCode::ModelNotPresent) => (StatusCode::NOT_FOUND, "not_found_error"),
+        Ok(ErrorCode::QueueFull) => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
+        Ok(ErrorCode::ContextOverflow | ErrorCode::Protocol) => {
+            (StatusCode::BAD_REQUEST, "invalid_request_error")
+        }
+        Ok(
+            ErrorCode::ModelSwitching
+            | ErrorCode::OutOfMemory
+            | ErrorCode::ThermalLimit
+            | ErrorCode::BatteryLow
+            | ErrorCode::SyncFailed,
+        ) => (StatusCode::SERVICE_UNAVAILABLE, "overloaded_error"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "api_error"),
+    };
+    api_error(status, kind, format!("{message} (worker code {error_code})"))
+}
+
+/// Map a placement failure onto the Anthropic error shape.
+fn chat_error_response(err: ChatError) -> Response {
+    match err {
+        ChatError::Worker { code, message } => worker_error(code, message),
+        ChatError::Route(
+            RouteError::NoWorkerForModel(_)
+            | RouteError::AllWorkersUnhealthy(_)
+            | RouteError::AllWorkersBusy(_),
+        ) => api_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", err.to_string()),
+        ChatError::Link(LinkError::Offline(_)) => {
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", err.to_string())
+        }
+        ChatError::Link(LinkError::Busy(_)) => {
+            api_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", err.to_string())
+        }
+        ChatError::Load(_) | ChatError::LoadTimeout => {
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", err.to_string())
+        }
+        ChatError::Timeout => api_error(StatusCode::GATEWAY_TIMEOUT, "api_error", err.to_string()),
+        ChatError::Disconnected => {
+            api_error(StatusCode::BAD_GATEWAY, "api_error", err.to_string())
+        }
+    }
+}
+
+fn api_error(status: StatusCode, kind: &str, message: impl Into<String>) -> Response {
+    (status, Json(AnthropicError::new(kind, message.into()))).into_response()
+}

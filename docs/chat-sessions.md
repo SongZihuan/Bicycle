@@ -2,7 +2,7 @@
 
 > 版本：v0.1
 > 日期：2026-12-18
-> 范围：PC Router 的会话历史、`/ui/sessions` API、模型调用编排与 KV 复用
+> 范围：PC Router 的会话历史、`/control/sessions` API、模型调用编排与 KV 复用
 
 ---
 
@@ -10,8 +10,8 @@
 
 ```
 React 会话页
-  │  /ui/sessions/*（历史 CRUD）
-  │  /ui/sessions/{id}/messages（生成，SSE）
+  │  /control/sessions/*（历史 CRUD）
+  │  /control/sessions/{id}/messages（生成，SSE）
   ▼
 Router HTTP（薄 handler）
   ▼
@@ -25,7 +25,7 @@ chat.rs：模型调用编排
 原则：
 
 1. HTTP 层不直接操作 `worker_link`。
-2. `/v1/chat/completions`（OpenAI 兼容）与 `/ui/sessions/{id}/messages`（原生事件）共用 `chat::dispatch_chat` 与 `chat::TurnRecorder`。
+2. `/v1/chat/completions`（OpenAI 兼容）与 `/control/sessions/{id}/messages`（原生事件）共用 `chat::dispatch_chat` 与 `chat::TurnRecorder`。
 3. 手机端只持有临时 KV，历史永远在 PC 端 SQLite（架构文档 D6）。
 
 ---
@@ -56,16 +56,16 @@ messages(id INTEGER PK AUTOINCREMENT,
 
 ## 3. HTTP API
 
-所有 `/ui/*` 端点使用 pairing token（`Authorization: Bearer <token>`）。
+所有 `/control/*` 端点使用 pairing token（`Authorization: Bearer <token>`）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/ui/sessions?limit=&cursor=&q=` | 会话列表，键集分页，`q` 过滤标题 |
-| POST | `/ui/sessions` | `{ model_id, title? }` 创建 |
-| GET | `/ui/sessions/{id}?before=&limit=` | 会话摘要 + 消息分页（旧 → 新） |
-| PATCH | `/ui/sessions/{id}` | `{ title?, model_id? }` |
-| DELETE | `/ui/sessions/{id}` | 删除会话与消息，释放调度亲和 |
-| POST | `/ui/sessions/{id}/messages` | 发送消息并流式生成 |
+| GET | `/control/sessions?limit=&cursor=&q=` | 会话列表，键集分页，`q` 过滤标题 |
+| POST | `/control/sessions` | `{ model_id, title? }` 创建 |
+| GET | `/control/sessions/{id}?before=&limit=` | 会话摘要 + 消息分页（旧 → 新） |
+| PATCH | `/control/sessions/{id}` | `{ title?, model_id? }` |
+| DELETE | `/control/sessions/{id}` | 删除会话与消息，释放调度亲和 |
+| POST | `/control/sessions/{id}/messages` | 发送消息并流式生成 |
 
 生成请求体：
 
@@ -88,7 +88,7 @@ messages(id INTEGER PK AUTOINCREMENT,
 
 ## 4. 原生流事件
 
-`POST /ui/sessions/{id}/messages` 返回 SSE，每帧 `data: <json>`：
+`POST /control/sessions/{id}/messages` 返回 SSE，每帧 `data: <json>`：
 
 ```
 data: {"type":"started","request_id":"...","device_id":"phone-1","model_id":"...","prompt_tokens":123,"kv_reused":true}
@@ -108,7 +108,7 @@ data: [DONE]
 ## 5. 调用流程
 
 ```
-POST /ui/sessions/{id}/messages
+POST /control/sessions/{id}/messages
  1. 鉴权、校验会话与模型
  2. 获取会话锁（已有一个生成时返回 409 session_busy）
  3. 先落库用户消息（失败也保留）

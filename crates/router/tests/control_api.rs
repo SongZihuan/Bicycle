@@ -1,4 +1,4 @@
-//! `/ui/*` API: pairing-token auth, overview snapshot and worker model
+//! `/control/*` API: pairing-token auth, overview snapshot and worker model
 //! control against a real loopback worker session with a `MockEngine`.
 
 use std::{
@@ -38,7 +38,7 @@ fn temp_dir(name: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let dir =
-        std::env::temp_dir().join(format!("bicycle-ui-{name}-{}-{nanos}", std::process::id()));
+        std::env::temp_dir().join(format!("bicycle-desktop-{name}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -125,7 +125,7 @@ async fn overview_auth_and_worker_model_control() {
     write_model(&config.repo.path, "mock-model");
 
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
-    let ui_token = pairing.identity().token.clone();
+    let control_token = pairing.identity().token.clone();
     let pairing_secret = pairing.pairing_secret().0;
 
     // A paired but offline phone must still show up in the overview.
@@ -183,11 +183,11 @@ async fn overview_auth_and_worker_model_control() {
         downloads,
     });
 
-    // `/ui/*` is guarded by the pairing token.
-    let (status, _) = call(&app, "GET", "/ui/overview", None, None).await;
+    // `/control/*` is guarded by the pairing token.
+    let (status, _) = call(&app, "GET", "/control/overview", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let (status, overview) = call(&app, "GET", "/ui/overview", Some(&ui_token), None).await;
+    let (status, overview) = call(&app, "GET", "/control/overview", Some(&control_token), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(overview["router"]["name"], "Test-PC");
     assert_eq!(overview["models"][0]["id"], "mock-model");
@@ -214,8 +214,8 @@ async fn overview_auth_and_worker_model_control() {
     let (status, outcome) = call(
         &app,
         "POST",
-        "/ui/workers/phone-1/load",
-        Some(&ui_token),
+        "/control/workers/phone-1/load",
+        Some(&control_token),
         Some(json!({ "model_id": "mock-model", "n_ctx": 2048 })),
     )
     .await;
@@ -227,8 +227,8 @@ async fn overview_auth_and_worker_model_control() {
     let (status, outcome) = call(
         &app,
         "POST",
-        "/ui/workers/phone-1/unload",
-        Some(&ui_token),
+        "/control/workers/phone-1/unload",
+        Some(&control_token),
         None,
     )
     .await;
@@ -239,8 +239,8 @@ async fn overview_auth_and_worker_model_control() {
     let (status, _) = call(
         &app,
         "POST",
-        "/ui/workers/phone-off/load",
-        Some(&ui_token),
+        "/control/workers/phone-off/load",
+        Some(&control_token),
         Some(json!({ "model_id": "mock-model" })),
     )
     .await;
@@ -250,15 +250,15 @@ async fn overview_auth_and_worker_model_control() {
     let (status, _) = call(
         &app,
         "POST",
-        "/ui/workers/phone-1/load",
-        Some(&ui_token),
+        "/control/workers/phone-1/load",
+        Some(&control_token),
         Some(json!({ "model_id": "" })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Pairing: QR payload carries the current secret and the worker endpoint.
-    let (status, pairing) = call(&app, "GET", "/ui/pairing", Some(&ui_token), None).await;
+    let (status, pairing) = call(&app, "GET", "/control/pairing", Some(&control_token), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(pairing["qr_svg"].as_str().unwrap().starts_with("<svg"));
     assert!(pairing["endpoint"].as_str().unwrap().ends_with(":8444"));
@@ -269,7 +269,7 @@ async fn overview_auth_and_worker_model_control() {
     assert_eq!(payload.token, pairing["secret"].as_str().unwrap());
 
     // Rotating invalidates the old QR.
-    let (status, rotated) = call(&app, "POST", "/ui/pairing/rotate", Some(&ui_token), None).await;
+    let (status, rotated) = call(&app, "POST", "/control/pairing/rotate", Some(&control_token), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_ne!(rotated["secret"], pairing["secret"]);
 
@@ -278,14 +278,14 @@ async fn overview_auth_and_worker_model_control() {
     let (status, renamed) = call(
         &app,
         "PATCH",
-        "/ui/devices/phone-off",
-        Some(&ui_token),
+        "/control/devices/phone-off",
+        Some(&control_token),
         Some(json!({ "name": "Desk Phone" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(renamed["name"], "Desk Phone");
-    let (_, overview) = call(&app, "GET", "/ui/overview", Some(&ui_token), None).await;
+    let (_, overview) = call(&app, "GET", "/control/overview", Some(&control_token), None).await;
     let offline = overview["workers"]
         .as_array()
         .unwrap()
@@ -300,8 +300,8 @@ async fn overview_auth_and_worker_model_control() {
     let (status, _) = call(
         &app,
         "PATCH",
-        "/ui/devices/phone-off",
-        Some(&ui_token),
+        "/control/devices/phone-off",
+        Some(&control_token),
         Some(json!({ "name": "  " })),
     )
     .await;
@@ -309,8 +309,8 @@ async fn overview_auth_and_worker_model_control() {
     let (status, _) = call(
         &app,
         "PATCH",
-        "/ui/devices/phone-off",
-        Some(&ui_token),
+        "/control/devices/phone-off",
+        Some(&control_token),
         Some(json!({ "name": "x".repeat(65) })),
     )
     .await;
@@ -320,8 +320,8 @@ async fn overview_auth_and_worker_model_control() {
     let (status, _) = call(
         &app,
         "PATCH",
-        "/ui/devices/nope",
-        Some(&ui_token),
+        "/control/devices/nope",
+        Some(&control_token),
         Some(json!({ "name": "Ghost" })),
     )
     .await;
@@ -331,14 +331,14 @@ async fn overview_auth_and_worker_model_control() {
     let (status, removed) = call(
         &app,
         "DELETE",
-        "/ui/devices/phone-off",
-        Some(&ui_token),
+        "/control/devices/phone-off",
+        Some(&control_token),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(removed["removed"], "phone-off");
-    let (_, overview) = call(&app, "GET", "/ui/overview", Some(&ui_token), None).await;
+    let (_, overview) = call(&app, "GET", "/control/overview", Some(&control_token), None).await;
     assert!(
         overview["workers"]
             .as_array()
@@ -349,8 +349,8 @@ async fn overview_auth_and_worker_model_control() {
     let (status, _) = call(
         &app,
         "DELETE",
-        "/ui/devices/phone-off",
-        Some(&ui_token),
+        "/control/devices/phone-off",
+        Some(&control_token),
         None,
     )
     .await;

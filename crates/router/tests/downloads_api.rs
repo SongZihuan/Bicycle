@@ -1,4 +1,4 @@
-//! `/ui/downloads*` and `DELETE /ui/models/{id}`: auth, queueing a model,
+//! `/control/downloads*` and `DELETE /control/models/{id}`: auth, queueing a model,
 //! watching it finish and deleting it again.
 
 use std::{
@@ -106,7 +106,7 @@ async fn call(
 }
 
 #[tokio::test]
-async fn download_lifecycle_over_the_ui_api() {
+async fn download_lifecycle_over_the_control_api() {
     let dir = temp_dir("lifecycle");
     let config = RouterConfig {
         bind: "127.0.0.1".into(),
@@ -139,28 +139,28 @@ async fn download_lifecycle_over_the_ui_api() {
     });
 
     // Auth is required on every download endpoint.
-    let (status, _) = call(&app, "GET", "/ui/downloads", None, None).await;
+    let (status, _) = call(&app, "GET", "/control/downloads", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _) = call(&app, "POST", "/ui/downloads/mock-model", None, None).await;
+    let (status, _) = call(&app, "POST", "/control/downloads/mock-model", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // Unknown models cannot be queued.
-    let (status, _) = call(&app, "POST", "/ui/downloads/nope", Some(&token), None).await;
+    let (status, _) = call(&app, "POST", "/control/downloads/nope", Some(&token), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Queue the model and watch it finish.
     let (status, started) =
-        call(&app, "POST", "/ui/downloads/mock-model", Some(&token), None).await;
+        call(&app, "POST", "/control/downloads/mock-model", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{started}");
     assert!(started["state"].is_string());
 
     // Queueing the same model twice is a conflict while it runs.
-    let (status, _) = call(&app, "POST", "/ui/downloads/mock-model", Some(&token), None).await;
+    let (status, _) = call(&app, "POST", "/control/downloads/mock-model", Some(&token), None).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
     let mut finished = None;
     for _ in 0..300 {
-        let (status, list) = call(&app, "GET", "/ui/downloads", Some(&token), None).await;
+        let (status, list) = call(&app, "GET", "/control/downloads", Some(&token), None).await;
         assert_eq!(status, StatusCode::OK);
         let entry = list["downloads"]
             .as_array()
@@ -186,7 +186,7 @@ async fn download_lifecycle_over_the_ui_api() {
     let (status, _) = call(
         &app,
         "POST",
-        "/ui/downloads/mock-model/cancel",
+        "/control/downloads/mock-model/cancel",
         Some(&token),
         None,
     )
@@ -196,10 +196,10 @@ async fn download_lifecycle_over_the_ui_api() {
     // Delete the files; a second delete is a no-op.
     let model_dir = dir.join("repo").join("models").join("mock-model");
     assert!(model_dir.join("mock.gguf").exists());
-    let (status, body) = call(&app, "DELETE", "/ui/models/mock-model", Some(&token), None).await;
+    let (status, body) = call(&app, "DELETE", "/control/models/mock-model", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!model_dir.exists());
-    let (status, _) = call(&app, "DELETE", "/ui/models/mock-model", Some(&token), None).await;
+    let (status, _) = call(&app, "DELETE", "/control/models/mock-model", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
 
     std::fs::remove_dir_all(dir).unwrap();

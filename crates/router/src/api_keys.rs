@@ -138,7 +138,7 @@ impl Default for KeysFile {
     }
 }
 
-/// Request body of `POST /ui/api-keys`.
+/// Request body of `POST /control/api-keys`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateKeyRequest {
     #[serde(default)]
@@ -149,7 +149,7 @@ pub struct CreateKeyRequest {
     pub expires_at: Option<u64>,
 }
 
-/// Request body of `PATCH /ui/api-keys/{id}`.
+/// Request body of `PATCH /control/api-keys/{id}`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateKeyRequest {
     #[serde(default)]

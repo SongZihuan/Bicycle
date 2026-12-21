@@ -77,7 +77,7 @@ async fn handshake_status_heartbeat_disconnect() {
     tx.send(WorkerMessage::session(worker_message::Body::Hello(Hello {
         device_id: "phone-1".into(),
         client_name: "Pixel".into(),
-        protocol_version: 1,
+        protocol_version: bicycle_protocol::version::PROTOCOL_VERSION,
         client_nonce: vec![1],
         pairing_secret: String::new(),
         device_token: "wrong".into(),
@@ -98,7 +98,7 @@ async fn handshake_status_heartbeat_disconnect() {
     tx.send(WorkerMessage::session(worker_message::Body::Hello(Hello {
         device_id: "phone-1".into(),
         client_name: "Pixel".into(),
-        protocol_version: 1,
+        protocol_version: bicycle_protocol::version::PROTOCOL_VERSION,
         client_nonce: vec![2],
         pairing_secret,
         device_token: String::new(),

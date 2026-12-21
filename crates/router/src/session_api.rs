@@ -1,9 +1,9 @@
-//! Chat session API (`/ui/sessions`): durable history behind the chat page.
+//! Chat session API (`/control/sessions`): durable history behind the chat page.
 //!
 //! Generation itself stays on `/v1/chat/completions` (OpenAI compatible); this
 //! surface only lists, reads, renames, re-models and deletes conversations.
 //! Everything is guarded by the router's pairing token, like the rest of
-//! `/ui/*`.
+//! `/control/*`.
 
 use std::{convert::Infallible, time::Duration};
 
@@ -32,7 +32,7 @@ use crate::{
     http::AppState,
     scheduler::RouteError,
     session::{MessagePage, MessageStatus, SessionPage, SessionSummary},
-    ui_api::{UiError, authorize},
+    control_api::{ControlError, authorize},
     worker_link::LinkError,
 };
 
@@ -81,7 +81,7 @@ pub struct SessionDetail {
     pub messages: MessagePage,
 }
 
-/// `GET /ui/sessions?limit=&cursor=&q=`
+/// `GET /control/sessions?limit=&cursor=&q=`
 pub async fn list_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -96,7 +96,7 @@ pub async fn list_sessions(
         .map_err(internal)
 }
 
-/// `POST /ui/sessions` with `{ "model_id": "...", "title": "..." }`.
+/// `POST /control/sessions` with `{ "model_id": "...", "title": "..." }`.
 pub async fn create_session(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -114,7 +114,7 @@ pub async fn create_session(
     Ok((StatusCode::CREATED, Json(session)))
 }
 
-/// `GET /ui/sessions/{id}?before=&limit=`
+/// `GET /control/sessions/{id}?before=&limit=`
 pub async fn session_detail(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -135,7 +135,7 @@ pub async fn session_detail(
     Ok(Json(SessionDetail { session, messages }))
 }
 
-/// `PATCH /ui/sessions/{id}` with `{ "title": "...", "model_id": "..." }`.
+/// `PATCH /control/sessions/{id}` with `{ "title": "...", "model_id": "..." }`.
 pub async fn update_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -168,7 +168,7 @@ pub async fn update_session(
     Ok(Json(session))
 }
 
-/// `DELETE /ui/sessions/{id}`
+/// `DELETE /control/sessions/{id}`
 pub async fn delete_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -186,7 +186,7 @@ pub async fn delete_session(
 // Generation
 // ============================================================================
 
-/// Body of `POST /ui/sessions/{id}/messages`.
+/// Body of `POST /control/sessions/{id}/messages`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SendMessageBody {
     pub content: String,
@@ -236,7 +236,7 @@ pub enum SessionEvent {
     },
 }
 
-/// `POST /ui/sessions/{id}/messages` with `{ "content": "..." }`.
+/// `POST /control/sessions/{id}/messages` with `{ "content": "..." }`.
 ///
 /// Streams [`SessionEvent`]s as SSE and persists the turn. The stream ends
 /// with `data: [DONE]`.
@@ -538,7 +538,7 @@ fn chat_error(err: ChatError) -> Response {
     };
     (
         status,
-        Json(UiError {
+        Json(ControlError {
             error: err.to_string(),
         }),
     )
@@ -548,7 +548,7 @@ fn chat_error(err: ChatError) -> Response {
 fn bad_request(message: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
-        Json(UiError {
+        Json(ControlError {
             error: message.to_owned(),
         }),
     )
@@ -558,7 +558,7 @@ fn bad_request(message: &str) -> Response {
 fn conflict(message: &str) -> Response {
     (
         StatusCode::CONFLICT,
-        Json(UiError {
+        Json(ControlError {
             error: message.to_owned(),
         }),
     )
@@ -568,7 +568,7 @@ fn conflict(message: &str) -> Response {
 fn model_not_found(model_id: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
-        Json(UiError {
+        Json(ControlError {
             error: format!("model {model_id:?} not found"),
         }),
     )
@@ -578,7 +578,7 @@ fn model_not_found(model_id: &str) -> Response {
 fn not_found(id: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
-        Json(UiError {
+        Json(ControlError {
             error: format!("session {id:?} not found"),
         }),
     )
@@ -588,7 +588,7 @@ fn not_found(id: &str) -> Response {
 fn internal(err: impl std::fmt::Display) -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(UiError {
+        Json(ControlError {
             error: err.to_string(),
         }),
     )

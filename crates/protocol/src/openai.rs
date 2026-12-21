@@ -4,11 +4,13 @@
 //! permissively (serde ignores unknown fields by default), responses are
 //! serialized exactly as clients expect.
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 pub const OBJECT_CHAT_COMPLETION: &str = "chat.completion";
 pub const OBJECT_CHAT_COMPLETION_CHUNK: &str = "chat.completion.chunk";
 pub const OBJECT_LIST: &str = "list";
+pub const OBJECT_EMBEDDING: &str = "embedding";
 pub const OBJECT_MODEL: &str = "model";
 
 // ============================================================================
@@ -154,6 +156,15 @@ impl Stop {
     /// Earliest byte index of any stop sequence in `text`.
     pub fn find(&self, text: &str) -> Option<usize> {
         self.sequences().iter().filter_map(|seq| text.find(seq)).min()
+    }
+
+    /// The stop sequence that occurs earliest in `text`, if any.
+    pub fn matched(&self, text: &str) -> Option<String> {
+        self.sequences()
+            .iter()
+            .filter(|seq| text.contains(*seq))
+            .min_by_key(|seq| text.find(*seq).unwrap_or(usize::MAX))
+            .cloned()
     }
 }
 
@@ -654,6 +665,227 @@ impl ItemList {
             has_more,
         }
     }
+}
+
+// ============================================================================
+// Legacy text completions
+// ============================================================================
+//
+// The pre-chat `POST /v1/completions` surface. Bicycle serves it through the
+// chat pipeline: the prompt is wrapped as a single user message and goes
+// through the model's chat template (documented; true raw completion is not
+// expressible in the worker protocol).
+
+pub const OBJECT_TEXT_COMPLETION: &str = "text_completion";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Prompt {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Prompt {
+    /// The single prompt string; `None` when the client sent a batch.
+    pub fn single(&self) -> Option<&str> {
+        match self {
+            Self::One(text) => Some(text),
+            Self::Many(texts) if texts.len() == 1 => texts.first().map(String::as_str),
+            Self::Many(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompletionsRequest {
+    pub model: String,
+    pub prompt: Prompt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Stop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    /// Bicycle extension: the chat session this request belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+impl CompletionsRequest {
+    pub fn is_streaming(&self) -> bool {
+        self.stream.unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompletionChoice {
+    pub text: String,
+    pub index: u32,
+    pub finish_reason: Option<FinishReason>,
+    pub logprobs: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompletionResponse {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<CompletionChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+impl CompletionResponse {
+    pub fn new(id: impl Into<String>, model: impl Into<String>, created: u64) -> Self {
+        Self {
+            id: id.into(),
+            object: OBJECT_TEXT_COMPLETION.into(),
+            created,
+            model: model.into(),
+            choices: Vec::new(),
+            usage: None,
+        }
+    }
+}
+
+/// Legacy streaming chunk: same shape, `finish_reason` set on the last one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompletionChunk {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<CompletionChoice>,
+}
+
+impl CompletionChunk {
+    pub fn new(id: impl Into<String>, model: impl Into<String>, created: u64) -> Self {
+        Self {
+            id: id.into(),
+            object: OBJECT_TEXT_COMPLETION.into(),
+            created,
+            model: model.into(),
+            choices: Vec::new(),
+        }
+    }
+
+    pub fn text(id: impl Into<String>, model: impl Into<String>, created: u64, text: impl Into<String>) -> Self {
+        let mut chunk = Self::new(id, model, created);
+        chunk.choices.push(CompletionChoice {
+            index: 0,
+            text: text.into(),
+            finish_reason: None,
+            logprobs: None,
+        });
+        chunk
+    }
+
+    pub fn finish(
+        id: impl Into<String>,
+        model: impl Into<String>,
+        created: u64,
+        reason: FinishReason,
+    ) -> Self {
+        let mut chunk = Self::new(id, model, created);
+        chunk.choices.push(CompletionChoice {
+            index: 0,
+            text: String::new(),
+            finish_reason: Some(reason),
+            logprobs: None,
+        });
+        chunk
+    }
+}
+
+// ============================================================================
+// Embeddings
+//
+// `POST /v1/embeddings`. OpenAI shape: a list of embedding objects plus
+// token usage. `encoding_format: "base64"` returns each vector as base64 of
+// its little-endian `f32` bytes, matching the OpenAI wire format.
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingsRequest {
+    pub model: String,
+    pub input: Prompt,
+    /// `"float"` (default) or `"base64"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding_format: Option<String>,
+    /// OpenAI accepts this to truncate/zero-pad dimensions; Bicycle treats
+    /// it as an upper bound and truncates longer vectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+impl EmbeddingsRequest {
+    pub fn wants_base64(&self) -> bool {
+        self.encoding_format.as_deref() == Some("base64")
+    }
+
+    /// Input texts, in request order. An empty batch is a caller error and
+    /// surfaces as `None`.
+    pub fn texts(&self) -> Option<Vec<String>> {
+        match &self.input {
+            Prompt::One(text) => Some(vec![text.clone()]),
+            Prompt::Many(texts) if !texts.is_empty() => Some(texts.clone()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EmbeddingValue {
+    Floats(Vec<f32>),
+    Base64(String),
+}
+
+impl EmbeddingValue {
+    pub fn from_vector(vector: Vec<f32>, as_base64: bool) -> Self {
+        if as_base64 {
+            let mut bytes = Vec::with_capacity(vector.len() * 4);
+            for value in &vector {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            Self::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
+        } else {
+            Self::Floats(vector)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingObject {
+    pub object: String,
+    pub index: u32,
+    pub embedding: EmbeddingValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingsUsage {
+    pub prompt_tokens: u32,
+    pub total_tokens: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingsResponse {
+    pub object: String,
+    pub data: Vec<EmbeddingObject>,
+    pub model: String,
+    pub usage: EmbeddingsUsage,
 }
 
 // ============================================================================
