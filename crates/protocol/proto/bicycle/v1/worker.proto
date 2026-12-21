@@ -41,6 +41,7 @@ message WorkerMessage {
     GenEvent gen_event = 17;
     RequestError error = 18;
     RepoListRequest repo_list_request = 19;
+    EmbedResponse embed_response = 20;
   }
 }
 
@@ -58,6 +59,7 @@ message RouterMessage {
     GetStatusRequest get_status = 18;
     DeleteModelRequest delete_model = 19;
     RepoModels repo_models = 20;
+    EmbedRequest embed = 21;
   }
 }
 
@@ -116,6 +118,10 @@ message Capabilities {
   // The model the phone would run by default (last loaded, persisted in the
   // model store). It may not be loaded right now.
   string default_model = 13;
+  // Whether the engine can serve `EmbedRequest` (llama.cpp embedding path).
+  // Workers that cannot (e.g. remote engines) leave this false and the
+  // router fails embedding requests before dispatch.
+  bool supports_embeddings = 14;
 }
 
 // ---------------------------------------------------------------------------
@@ -386,6 +392,30 @@ message GenEvent {
     GenFinished finished = 3;
     RequestError error = 4;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Embeddings
+//
+// Sent over the same request/response correlation as generate: the router
+// sends one EmbedRequest and the worker answers with one EmbedResponse (or an
+// error frame). Engines without an embedding backend reject the request.
+// ---------------------------------------------------------------------------
+
+message EmbedRequest {
+  string model_id = 1;
+  // Raw texts; no chat template is applied.
+  repeated string inputs = 2;
+}
+
+message Embedding {
+  uint32 index = 1;
+  repeated float vector = 2;
+}
+
+message EmbedResponse {
+  repeated Embedding embeddings = 1;
+  uint32 prompt_tokens = 2;
 }
 
 message StopRequest {

@@ -53,6 +53,8 @@ pub enum EngineError {
     Cancelled,
     #[error("context overflow: prompt has {prompt_tokens} tokens, context holds {n_ctx}")]
     ContextOverflow { prompt_tokens: u32, n_ctx: u32 },
+    #[error("unsupported: {0}")]
+    Unsupported(&'static str),
     #[error("engine error: {0}")]
     Other(String),
 }
@@ -64,7 +66,7 @@ impl EngineError {
             Self::NotLoaded | Self::ModelMissing(_) => ErrorCode::ModelNotPresent,
             Self::Cancelled => ErrorCode::Cancelled,
             Self::ContextOverflow { .. } => ErrorCode::ContextOverflow,
-            Self::Other(_) => ErrorCode::Internal,
+            Self::Unsupported(_) | Self::Other(_) => ErrorCode::Internal,
         }
     }
 
@@ -81,6 +83,20 @@ pub struct GenerateInput<'a> {
     pub grammar: Option<&'a str>,
     /// Overrides the chat template stored in the GGUF when set.
     pub chat_template: Option<&'a str>,
+}
+
+/// Everything an engine needs for one embedding batch, borrowed from the request.
+pub struct EmbedInput<'a> {
+    pub model_id: &'a str,
+    /// Raw texts; no chat template is applied.
+    pub inputs: &'a [String],
+}
+
+/// Result of embedding a batch of inputs.
+pub struct EmbedStats {
+    /// One vector per input, in request order.
+    pub embeddings: Vec<Vec<f32>>,
+    pub prompt_tokens: u32,
 }
 
 /// Backend interface. Implementations: `MockEngine` (desktop tests),
@@ -104,6 +120,18 @@ pub trait Engine: Send {
         on_start: &mut dyn FnMut(GenStart),
         on_token: &mut dyn FnMut(EngineToken) -> bool,
     ) -> Result<GenStats, EngineError>;
+    /// Embed raw texts with the loaded model. Engines without an embedding
+    /// backend reject the request (default).
+    fn embed(&mut self, input: EmbedInput<'_>, abort: &AtomicBool) -> Result<EmbedStats, EngineError> {
+        let _ = (input, abort);
+        Err(EngineError::Unsupported(
+            "this engine has no embedding backend",
+        ))
+    }
+    /// Whether [`Engine::embed`] is implemented.
+    fn supports_embed(&self) -> bool {
+        false
+    }
     fn active_model(&self) -> Option<&str>;
 }
 
@@ -264,6 +292,46 @@ impl Engine for MockEngine {
                 FinishReason::Stop
             },
         })
+    }
+
+    fn embed(
+        &mut self,
+        input: EmbedInput<'_>,
+        abort: &AtomicBool,
+    ) -> Result<EmbedStats, EngineError> {
+        let loaded = self.loaded.as_deref().ok_or(EngineError::NotLoaded)?;
+        if loaded != input.model_id {
+            return Err(EngineError::ModelMissing(input.model_id.to_owned()));
+        }
+        let mut embeddings = Vec::with_capacity(input.inputs.len());
+        let mut prompt_tokens = 0u32;
+        for text in input.inputs {
+            if abort.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            prompt_tokens += (text.len() as u32 / 4 + 1).max(1);
+            // Deterministic 8-dim pseudo-embedding so tests can assert exact
+            // values without a real model.
+            let mut slots = [0u32; 8];
+            for (index, byte) in text.bytes().enumerate() {
+                let hash = (byte as u32).wrapping_mul(0x0100_0193) ^ index as u32;
+                slots[index % 8] = slots[index % 8].wrapping_add(hash);
+            }
+            embeddings.push(
+                slots
+                    .iter()
+                    .map(|&value| (value % 2000) as f32 / 1000.0 - 1.0)
+                    .collect(),
+            );
+        }
+        Ok(EmbedStats {
+            embeddings,
+            prompt_tokens,
+        })
+    }
+
+    fn supports_embed(&self) -> bool {
+        true
     }
 
     fn active_model(&self) -> Option<&str> {

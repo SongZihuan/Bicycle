@@ -148,6 +148,7 @@ mod tests {
                 app_version: "0.1.0 (1)".into(),
                 cpu_abi: "arm64-v8a".into(),
                 default_model: "qwen".into(),
+                supports_embeddings: true,
             }),
         }));
         let bytes = hello.encode_to_vec();

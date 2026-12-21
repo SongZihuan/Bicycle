@@ -17,15 +17,15 @@ use std::{
 use bicycle_protocol::{
     session::Seq,
     v1::{
-        BusyPolicy, ErrorCode, GenEvent, GenFinished, GenStarted, GenerateRequest, ModelState,
-        RequestError, RuntimeState, SwitchEvent, SwitchPhase, SwitchRequest, Token, WorkerMessage,
-        gen_event, worker_message,
+        BusyPolicy, EmbedRequest, EmbedResponse, Embedding, ErrorCode, GenEvent, GenFinished,
+        GenStarted, GenerateRequest, ModelState, RequestError, RuntimeState, SwitchEvent,
+        SwitchPhase, SwitchRequest, Token, WorkerMessage, gen_event, worker_message,
     },
 };
 use tokio::sync::mpsc;
 
 use crate::{
-    engine::{Engine, EngineToken, GenStart, GenerateInput},
+    engine::{EmbedInput, Engine, EngineToken, GenStart, GenerateInput},
     lifecycle::{Lifecycle, LifecycleEvent, transition},
     switch::{SwitchMachine, busy_policy},
 };
@@ -84,6 +84,11 @@ enum RunnerCommand {
         events: mpsc::Sender<WorkerMessage>,
         abort: Arc<AtomicBool>,
     },
+    Embed {
+        request_id: String,
+        request: EmbedRequest,
+        events: mpsc::Sender<WorkerMessage>,
+    },
     Switch {
         request_id: String,
         request: SwitchRequest,
@@ -123,6 +128,7 @@ pub struct RunnerHandle {
     aborts: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     status: Arc<Mutex<RunnerStatus>>,
     switching: Arc<AtomicUsize>,
+    supports_embed: bool,
 }
 
 impl RunnerHandle {
@@ -132,6 +138,7 @@ impl RunnerHandle {
         let aborts = Arc::new(Mutex::new(HashMap::new()));
         let status = Arc::new(Mutex::new(RunnerStatus::default()));
         let switching = Arc::new(AtomicUsize::new(0));
+        let supports_embed = engine.supports_embed();
 
         let thread_aborts = aborts.clone();
         let thread_status = status.clone();
@@ -148,7 +155,13 @@ impl RunnerHandle {
             aborts,
             status,
             switching,
+            supports_embed,
         }
+    }
+
+    /// Whether the engine behind this runner can serve embedding requests.
+    pub fn supports_embed(&self) -> bool {
+        self.supports_embed
     }
 
     pub fn status(&self) -> RunnerStatus {
@@ -229,6 +242,25 @@ impl RunnerHandle {
                     .remove(&request_id);
                 Err(map_send_error(err))
             }
+        }
+    }
+
+    /// Queue an embedding batch. The reply is a single `EmbedResponse` (or an
+    /// `Error`) on `events`; unlike generation there is no token stream and no
+    /// abort handle.
+    pub async fn embed(
+        &self,
+        request_id: String,
+        request: EmbedRequest,
+        events: mpsc::Sender<WorkerMessage>,
+    ) -> Result<(), DispatchError> {
+        match self.tx.try_send(RunnerCommand::Embed {
+            request_id,
+            request,
+            events,
+        }) {
+            Ok(()) => Ok(()),
+            Err(err) => Err(map_send_error(err)),
         }
     }
 
@@ -464,6 +496,26 @@ fn runner_loop(
                 );
             }
 
+            RunnerCommand::Embed {
+                request_id,
+                request,
+                events,
+            } => {
+                if switching.load(Ordering::SeqCst) > 0 {
+                    let _ = events.blocking_send(WorkerMessage::event(
+                        &request_id,
+                        1,
+                        worker_message::Body::Error(RequestError {
+                            code: ErrorCode::ModelSwitching as i32,
+                            message: "a model switch is in progress".into(),
+                            retryable: true,
+                        }),
+                    ));
+                    continue;
+                }
+                embed(&mut *engine, &request_id, request, &events);
+            }
+
             RunnerCommand::Switch {
                 request_id,
                 request,
@@ -501,6 +553,56 @@ fn publish(
         lifecycle,
         switch_phase,
     };
+}
+
+/// Embed a batch of inputs and reply with a single `EmbedResponse` frame
+/// (or a terminal `Error`). No abort handle: embedding is one-shot and
+/// expected to be fast, so the only cancellation point is a switch, which is
+/// rejected before the engine is touched.
+fn embed(
+    engine: &mut dyn Engine,
+    request_id: &str,
+    request: EmbedRequest,
+    events: &mpsc::Sender<WorkerMessage>,
+) {
+    let input = EmbedInput {
+        model_id: &request.model_id,
+        inputs: &request.inputs,
+    };
+
+    match engine.embed(input, &AtomicBool::new(false)) {
+        Ok(stats) => {
+            let frame = WorkerMessage::event(
+                request_id,
+                1,
+                worker_message::Body::EmbedResponse(EmbedResponse {
+                    embeddings: stats
+                        .embeddings
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, vector)| Embedding {
+                            index: index as u32,
+                            vector,
+                        })
+                        .collect(),
+                    prompt_tokens: stats.prompt_tokens,
+                }),
+            );
+            let _ = events.blocking_send(frame);
+        }
+        Err(err) => {
+            let frame = WorkerMessage::event(
+                request_id,
+                1,
+                worker_message::Body::Error(RequestError {
+                    code: err.code() as i32,
+                    message: err.to_string(),
+                    retryable: err.retryable(),
+                }),
+            );
+            let _ = events.blocking_send(frame);
+        }
+    }
 }
 
 fn generate(

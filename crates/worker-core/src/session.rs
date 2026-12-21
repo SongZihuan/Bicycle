@@ -544,6 +544,24 @@ impl Session {
                         send_dispatch_error(out_tx, &request_id, &err).await;
                     }
                 }
+                Some(router_message::Body::Embed(request)) => {
+                    if self.runner.is_switching() {
+                        send_error(
+                            out_tx,
+                            &request_id,
+                            bicycle_protocol::v1::ErrorCode::ModelSwitching,
+                            "a model switch is in progress",
+                            true,
+                        )
+                        .await;
+                    } else if let Err(err) = self
+                        .runner
+                        .embed(request_id.clone(), request, out_tx.clone())
+                        .await
+                    {
+                        send_dispatch_error(out_tx, &request_id, &err).await;
+                    }
+                }
                 Some(router_message::Body::Stop(stop)) => {
                     let cancel = self
                         .sync_cancels
@@ -823,6 +841,7 @@ impl Session {
             app_version: device.app_version.clone(),
             cpu_abi: device.cpu_abi.clone(),
             default_model: self.default_model(),
+            supports_embeddings: self.runner.supports_embed(),
         }
     }
 

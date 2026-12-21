@@ -18,7 +18,7 @@
 3. 重连简单：断线后重新握手一次，所有逻辑通道按 id 重新关联。
 4. 大文件不挤占控制通道：模型文件走独立的 HTTPS Range 下载，进度通过会话上报。
 
-本文档是协议与两端运行时的设计基线。附录 A 是修订后的 `worker.proto`，落地时替换现有文件（现有 proto 尚未有代码生成，也未发布，因此不构成破坏性变更，`PROTOCOL_VERSION` 保持 1）。
+本文档是协议与两端运行时的设计基线。附录 A 是修订后的 `worker.proto`，落地时替换现有文件。协议已随实现发布：`PROTOCOL_VERSION` 在新增嵌入请求（`EmbedRequest`，协议 v1 的对端会静默忽略该帧）时升为 2；此后字段只增不改，语义破坏才继续升版本。
 
 ---
 
@@ -485,7 +485,7 @@ crates/worker-core/src/
    ├── /v1/models            → ModelRepository
    ├── /v1/chat/completions  → SessionStore + Scheduler + ConnectionManager
    ├── /models/{id}/{file}   → ModelRepository（Range + device token）
-   └── /ui/*                → SSE 事件
+   └── /control/*                → SSE 事件
                 │
    ┌────────────▼──────────────┐      ┌─────────────────────────┐
    │ Scheduler (已有)           │─────►│ ConnectionManager        │
@@ -735,6 +735,7 @@ message WorkerMessage {
     GenEvent gen_event = 17;
     RequestError error = 18;
     RepoListRequest repo_list_request = 19;
+    EmbedResponse embed_response = 20;
   }
 }
 
@@ -752,6 +753,7 @@ message RouterMessage {
     GetStatusRequest get_status = 18;
     DeleteModelRequest delete_model = 19;
     RepoModels repo_models = 20;
+    EmbedRequest embed = 21;
   }
 }
 
@@ -809,6 +811,11 @@ message Capabilities {
   string cpu_abi = 12;      // 例如 "arm64-v8a"
   // 手机默认模型：最近一次加载的模型，持久化在 state.json；当前可能未加载。
   string default_model = 13;
+  // Whether the engine can serve `EmbedRequest` (llama.cpp embedding path).
+  // Reported in Hello so the router can reject embedding requests for
+  // workers that cannot serve them; the router fails embedding requests
+  // before dispatch.
+  bool supports_embeddings = 14;
 }
 
 // ---------------------------------------------------------------------------
@@ -1074,6 +1081,30 @@ message GenEvent {
     GenFinished finished = 3;
     RequestError error = 4;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Embeddings
+//
+// Sent over the same request/response correlation as generate: the router
+// sends one EmbedRequest and the worker answers with one EmbedResponse (or an
+// error frame). Engines without an embedding backend reject the request.
+// ---------------------------------------------------------------------------
+
+message EmbedRequest {
+  string model_id = 1;
+  // Raw texts; no chat template is applied.
+  repeated string inputs = 2;
+}
+
+message Embedding {
+  uint32 index = 1;
+  repeated float vector = 2;
+}
+
+message EmbedResponse {
+  repeated Embedding embeddings = 1;
+  uint32 prompt_tokens = 2;
 }
 
 message StopRequest {

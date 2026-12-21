@@ -25,7 +25,7 @@ use std::{
 use bicycle_llama_sys as sys;
 use bicycle_protocol::v1::{ChatMessage, FinishReason, SamplingParams};
 use bicycle_worker_core::engine::{
-    Engine, EngineError, EngineToken, GenStart, GenStats, GenerateInput,
+    EmbedInput, EmbedStats, Engine, EngineError, EngineToken, GenStart, GenStats, GenerateInput,
 };
 
 /// Seed value telling llama.cpp to pick a random seed.
@@ -239,6 +239,108 @@ impl LlamaEngine {
     /// Locate the GGUF file of an installed model.
     fn resolve_model(&self, model_id: &str) -> Result<PathBuf, EngineError> {
         resolve_model_file(&self.models_dir, model_id)
+    }
+
+    /// Encode each input and extract its pooled embedding vector.
+    ///
+    /// llama.cpp computes mean/CLS pooling per sequence when the model
+    /// declares a pooling type; unpooled (causal) models fall back to the
+    /// last token's embedding. Must be called with embeddings mode enabled
+    /// (see [`Engine::embed`]).
+    fn embed_batch(
+        &mut self,
+        model_id: &str,
+        inputs: &[String],
+        abort: &AtomicBool,
+    ) -> Result<EmbedStats, EngineError> {
+        let n_embd = usize::try_from(unsafe { sys::llama_model_n_embd(self.model) })
+            .map_err(|_| EngineError::Other("model reports no embedding size".into()))?;
+        if n_embd == 0 {
+            return Err(EngineError::Unsupported(
+                "the loaded model has no embedding output",
+            ));
+        }
+        // SAFETY: the context is loaded; pooling reflects the model metadata.
+        let pooling = unsafe { sys::llama_pooling_type(self.ctx) };
+        let pooled = matches!(
+            pooling,
+            sys::llama_pooling_type_LLAMA_POOLING_TYPE_MEAN
+                | sys::llama_pooling_type_LLAMA_POOLING_TYPE_CLS
+                | sys::llama_pooling_type_LLAMA_POOLING_TYPE_LAST
+        );
+
+        let mut embeddings = Vec::with_capacity(inputs.len());
+        let mut prompt_tokens = 0u32;
+        for (seq, text) in inputs.iter().enumerate() {
+            if abort.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            // SAFETY: the vocab outlives the call.
+            let tokens = unsafe { tokenize(self.vocab, text)? };
+            if tokens.is_empty() {
+                return Err(EngineError::Other(format!("input {seq} is empty")));
+            }
+            if tokens.len() as u32 >= self.n_ctx {
+                return Err(EngineError::ContextOverflow {
+                    prompt_tokens: tokens.len() as u32,
+                    n_ctx: self.n_ctx,
+                });
+            }
+            prompt_tokens += tokens.len() as u32;
+
+            // SAFETY: the context is loaded and this thread owns it; the
+            // pointers copied out of llama.cpp are read-only and copied
+            // immediately into owned vectors.
+            unsafe {
+                llama_clear(self.ctx);
+                let batch = sys::llama_batch_ext_init(self.ctx);
+                if batch.is_null() {
+                    return Err(EngineError::Other("failed to allocate llama batch".into()));
+                }
+                let mut ok = true;
+                for (i, &token) in tokens.iter().enumerate() {
+                    let index = sys::llama_batch_ext_add_token(batch, seq as i32, token);
+                    if index < 0 {
+                        ok = false;
+                        break;
+                    }
+                    let pos: sys::llama_pos = i as i32;
+                    sys::llama_batch_ext_set_pos(batch, index, &pos);
+                }
+                let rc = if ok {
+                    sys::llama_process(
+                        self.ctx,
+                        sys::llama_process_type_LLAMA_PROCESS_TYPE_ENCODE,
+                        batch,
+                    )
+                } else {
+                    -1
+                };
+                sys::llama_batch_ext_free(batch);
+                if rc != 0 {
+                    return Err(EngineError::Other(format!(
+                        "llama_encode failed for input {seq}"
+                    )));
+                }
+
+                let source = if pooled {
+                    sys::llama_get_embeddings_seq(self.ctx, seq as i32)
+                } else {
+                    // No pooling metadata: causal models embed via the last
+                    // token.
+                    sys::llama_get_embeddings_ith(self.ctx, tokens.len() as i32 - 1)
+                };
+                if source.is_null() {
+                    return Err(EngineError::Other(format!("no embedding for input {seq}")));
+                }
+                embeddings.push(std::slice::from_raw_parts(source, n_embd).to_vec());
+            }
+        }
+        tracing::debug!(%model_id, inputs = inputs.len(), prompt_tokens, "embedded inputs");
+        Ok(EmbedStats {
+            embeddings,
+            prompt_tokens,
+        })
     }
 }
 
@@ -529,6 +631,47 @@ impl Engine for LlamaEngine {
             decode_ms: elapsed_ms,
             finish_reason,
         })
+    }
+
+    fn embed(
+        &mut self,
+        input: EmbedInput<'_>,
+        abort: &AtomicBool,
+    ) -> Result<EmbedStats, EngineError> {
+        let EmbedInput { model_id, inputs } = input;
+        if self.ctx.is_null() || self.vocab.is_null() {
+            return Err(EngineError::NotLoaded);
+        }
+        if self.active.as_deref() != Some(model_id) {
+            return Err(EngineError::ModelMissing(model_id.to_owned()));
+        }
+        if inputs.is_empty() {
+            return Err(EngineError::Other("no inputs to embed".into()));
+        }
+
+        // SAFETY: the context/model are loaded and owned by this thread. All
+        // embedding state is reset before returning so generation keeps
+        // working with the same context.
+        unsafe {
+            sys::llama_set_embeddings(self.ctx, true);
+            sys::llama_set_causal_attn(self.ctx, false);
+        }
+        let result = self.embed_batch(model_id, inputs, abort);
+
+        // SAFETY: same context; restores generation mode and clears the KV
+        // used by the embedding encodes.
+        unsafe {
+            sys::llama_set_embeddings(self.ctx, false);
+            sys::llama_set_causal_attn(self.ctx, true);
+            llama_clear(self.ctx);
+        }
+        self.cached_tokens.clear();
+
+        result
+    }
+
+    fn supports_embed(&self) -> bool {
+        true
     }
 
     fn active_model(&self) -> Option<&str> {

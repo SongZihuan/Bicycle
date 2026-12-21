@@ -309,6 +309,7 @@ fn error_event(err: &EngineError) -> serde_json::Value {
             EngineError::NotLoaded | EngineError::ModelMissing(_) => "model_not_present",
             EngineError::Cancelled => "cancelled",
             EngineError::ContextOverflow { .. } => "context_overflow",
+            EngineError::Unsupported(_) => "not_supported",
             EngineError::Other(_) => "internal",
         },
     });
