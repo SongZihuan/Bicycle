@@ -25,7 +25,7 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 pub const CATALOG_FILE: &str = "catalog.json";
 /// Catalog shipped inside the binary; written to `<root>/catalog.json` on
 /// first run so the repository starts with usable development data.
-pub const DEFAULT_CATALOG: &str = include_str!("../assets/model-catalog.json");
+pub const DEFAULT_CATALOG: &str = include_str!("../assets/catalog.json");
 
 /// In-memory view of the repository, scanned once at startup.
 ///

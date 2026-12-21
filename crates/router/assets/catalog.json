@@ -1,0 +1,451 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "id": "qwen2.5-1.5b-instruct-q4_k_m",
+      "display_name": "Qwen2.5 1.5B Instruct (Q4_K_M)",
+      "family": "qwen2.5",
+      "params_b": 1.54,
+      "quant": "Q4_K_M",
+      "file": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "size_bytes": 1117320736,
+      "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+      "n_ctx_max": 32768,
+      "n_ctx_default": 8192,
+      "chat_template": "chatml",
+      "min_ram_mb": 2048,
+      "min_free_disk_mb": 1200,
+      "license": "apache-2.0",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/master/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
+      "id": "qwen2.5-3b-instruct-q4_k_m",
+      "display_name": "Qwen2.5 3B Instruct (Q4_K_M)",
+      "family": "qwen2.5",
+      "params_b": 3.09,
+      "quant": "Q4_K_M",
+      "file": "qwen2.5-3b-instruct-q4_k_m.gguf",
+      "size_bytes": 2104932768,
+      "sha256": "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
+      "n_ctx_max": 32768,
+      "n_ctx_default": 8192,
+      "chat_template": "chatml",
+      "min_ram_mb": 3072,
+      "min_free_disk_mb": 2200,
+      "license": "apache-2.0",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/master/qwen2.5-3b-instruct-q4_k_m.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
+      "id": "qwen2.5-7b-instruct-q4_k_m",
+      "display_name": "Qwen2.5 7B Instruct (Q4_K_M)",
+      "family": "qwen2.5",
+      "params_b": 7.62,
+      "quant": "Q4_K_M",
+      "file": "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+      "size_bytes": 4683074240,
+      "sha256": "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423",
+      "n_ctx_max": 32768,
+      "n_ctx_default": 8192,
+      "chat_template": "chatml",
+      "min_ram_mb": 6144,
+      "min_free_disk_mb": 4800,
+      "license": "apache-2.0",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/master/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
+      "id": "llama-3.2-3b-instruct-q4_k_m",
+      "display_name": "Llama 3.2 3B Instruct (Q4_K_M)",
+      "family": "llama3.2",
+      "params_b": 3.21,
+      "quant": "Q4_K_M",
+      "file": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+      "size_bytes": 2019377696,
+      "sha256": "6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff",
+      "n_ctx_max": 131072,
+      "n_ctx_default": 8192,
+      "min_ram_mb": 4096,
+      "min_free_disk_mb": 2100,
+      "license": "llama3.2",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/master/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
+      "id": "gemma-3-4b-it-q4_k_m",
+      "display_name": "Gemma 3 4B Instruct (Q4_K_M)",
+      "family": "gemma3",
+      "params_b": 4.3,
+      "quant": "Q4_K_M",
+      "file": "google_gemma-3-4b-it-Q4_K_M.gguf",
+      "size_bytes": 2489758112,
+      "sha256": "4996030242583a40aa151ff93f49ed787ac8c25e4120c3ae4588b2e2a7d1ae94",
+      "n_ctx_max": 131072,
+      "n_ctx_default": 8192,
+      "min_ram_mb": 4096,
+      "min_free_disk_mb": 2600,
+      "license": "gemma",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/main/google_gemma-3-4b-it-Q4_K_M.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/bartowski/google_gemma-3-4b-it-GGUF/resolve/main/google_gemma-3-4b-it-Q4_K_M.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/bartowski/google_gemma-3-4b-it-GGUF/resolve/master/google_gemma-3-4b-it-Q4_K_M.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
+      "id": "phi-4-mini-instruct-q4_k_m",
+      "display_name": "Phi-4 Mini Instruct (Q4_K_M)",
+      "family": "phi4",
+      "params_b": 3.8,
+      "quant": "Q4_K_M",
+      "file": "microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
+      "size_bytes": 2491874688,
+      "sha256": "01999f17c39cc3074afae5e9c539bc82d45f2dd7faa3917c66cbef76fce8c0c2",
+      "n_ctx_max": 131072,
+      "n_ctx_default": 8192,
+      "min_ram_mb": 4096,
+      "min_free_disk_mb": 2600,
+      "license": "mit",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/bartowski/microsoft_Phi-4-mini-instruct-GGUF/resolve/main/microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/bartowski/microsoft_Phi-4-mini-instruct-GGUF/resolve/main/microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/bartowski/microsoft_Phi-4-mini-instruct-GGUF/resolve/master/microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
+      "id": "deepseek-r1-distill-qwen-7b-q4_k_m",
+      "display_name": "DeepSeek R1 Distill 7B (Q4_K_M)",
+      "family": "deepseek-r1",
+      "params_b": 7.62,
+      "quant": "Q4_K_M",
+      "file": "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
+      "size_bytes": 4683073504,
+      "sha256": "731ece8d06dc7eda6f6572997feb9ee1258db0784827e642909d9b565641937b",
+      "n_ctx_max": 32768,
+      "n_ctx_default": 8192,
+      "min_ram_mb": 6144,
+      "min_free_disk_mb": 4900,
+      "license": "mit",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF/resolve/master/DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
+      "id": "minicpm5-15b-a2.5b-q4_k_m",
+      "display_name": "MiniCPM5 15B-A2.5B (Q4_K_M)",
+      "family": "minicpm5",
+      "params_b": 15.0,
+      "quant": "Q4_K_M",
+      "file": "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+      "size_bytes": 9115883936,
+      "sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n_ctx_max": 524288,
+      "n_ctx_default": 8192,
+      "min_ram_mb": 12288,
+      "min_free_disk_mb": 9200,
+      "license": "apache-2.0",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/OpenBMB/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/OpenBMB/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/OpenBMB/MiniCPM5-15B-A2.5B-GGUF/resolve/master/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
+      "id": "all-minilm-l6-v2-q4_k_m",
+      "display_name": "All-MiniLM-L6-v2 Embedding (Q4_K_M)",
+      "family": "minilm",
+      "params_b": 0.023,
+      "quant": "Q4_K_M",
+      "file": "all-MiniLM-L6-v2-Q4_K_M.gguf",
+      "size_bytes": 20999104,
+      "sha256": "2ec4cee28a27a9c973d5f5230930d6ef6e52694bd2bc71be26a9bef5b1d755e6",
+      "n_ctx_max": 512,
+      "n_ctx_default": 512,
+      "min_ram_mb": 512,
+      "min_free_disk_mb": 150,
+      "license": "apache-2.0",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/second-state/All-MiniLM-L6-v2-Embedding-GGUF/resolve/main/all-MiniLM-L6-v2-Q4_K_M.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/second-state/All-MiniLM-L6-v2-Embedding-GGUF/resolve/main/all-MiniLM-L6-v2-Q4_K_M.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/second-state/All-MiniLM-L6-v2-Embedding-GGUF/resolve/master/all-MiniLM-L6-v2-Q4_K_M.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
+      "id": "bge-small-en-v1.5-q4_k_m",
+      "display_name": "BGE Small EN v1.5 (Q4_K_M)",
+      "family": "bge",
+      "params_b": 0.033,
+      "quant": "Q4_K_M",
+      "file": "bge-small-en-v1.5-q4_k_m.gguf",
+      "size_bytes": 24808576,
+      "sha256": "363a0a4855dff6c653e06efe3209157debcf7f74e52d0d7c71e2747cd523043e",
+      "n_ctx_max": 512,
+      "n_ctx_default": 512,
+      "min_ram_mb": 512,
+      "min_free_disk_mb": 150,
+      "license": "mit",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q4_k_m.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q4_k_m.gguf",
+          "priority": 1
+        }
+      ]
+    },
+    {
+      "id": "nomic-embed-text-v1.5-q4_k_m",
+      "display_name": "Nomic Embed Text v1.5 (Q4_K_M)",
+      "family": "nomic-embed",
+      "params_b": 0.137,
+      "quant": "Q4_K_M",
+      "file": "nomic-embed-text-v1.5.Q4_K_M.gguf",
+      "size_bytes": 84106624,
+      "sha256": "d4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac",
+      "n_ctx_max": 2048,
+      "n_ctx_default": 2048,
+      "min_ram_mb": 512,
+      "min_free_disk_mb": 220,
+      "license": "apache-2.0",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/master/nomic-embed-text-v1.5.Q4_K_M.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
+      "id": "embeddinggemma-300m-q4_0",
+      "display_name": "EmbeddingGemma 300M (Q4_0)",
+      "family": "embeddinggemma",
+      "params_b": 0.303,
+      "quant": "Q4_0",
+      "file": "embeddinggemma-300m-Q4_0.gguf",
+      "size_bytes": 277852192,
+      "sha256": "edc6015cb15694c27be7d1d33f1bc015db9a358ff51ed524628c027504907ba9",
+      "n_ctx_max": 2048,
+      "n_ctx_default": 2048,
+      "min_ram_mb": 768,
+      "min_free_disk_mb": 400,
+      "license": "gemma",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/unsloth/embeddinggemma-300m-GGUF/resolve/main/embeddinggemma-300m-Q4_0.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/unsloth/embeddinggemma-300m-GGUF/resolve/main/embeddinggemma-300m-Q4_0.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/unsloth/embeddinggemma-300m-GGUF/resolve/master/embeddinggemma-300m-Q4_0.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
+      "id": "bge-m3-q4_k_m",
+      "display_name": "BGE-M3 (Q4_K_M)",
+      "family": "bge",
+      "params_b": 0.567,
+      "quant": "Q4_K_M",
+      "file": "bge-m3-Q4_K_M.gguf",
+      "size_bytes": 437778496,
+      "sha256": "6d39681b26c61279ac1f82db35a04a05009e94c415b51c858ff571489a82fc06",
+      "n_ctx_max": 8192,
+      "n_ctx_default": 2048,
+      "min_ram_mb": 1024,
+      "min_free_disk_mb": 550,
+      "license": "mit",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/gpustack/bge-m3-GGUF/resolve/main/bge-m3-Q4_K_M.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/gpustack/bge-m3-GGUF/resolve/main/bge-m3-Q4_K_M.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/gpustack/bge-m3-GGUF/resolve/master/bge-m3-Q4_K_M.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
+      "id": "qwen3-embedding-0.6b-q8_0",
+      "display_name": "Qwen3 Embedding 0.6B (Q8_0)",
+      "family": "qwen3",
+      "params_b": 0.596,
+      "quant": "Q8_0",
+      "file": "Qwen3-Embedding-0.6B-Q8_0.gguf",
+      "size_bytes": 639150592,
+      "sha256": "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439",
+      "n_ctx_max": 32768,
+      "n_ctx_default": 2048,
+      "min_ram_mb": 1024,
+      "min_free_disk_mb": 750,
+      "license": "apache-2.0",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/master/Qwen3-Embedding-0.6B-Q8_0.gguf",
+          "priority": 2
+        }
+      ]
+    }
+  ]
+}
