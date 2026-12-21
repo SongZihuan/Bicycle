@@ -29,7 +29,7 @@ interface Access {
 let cached: Access | null = null;
 
 /**
- * Where the router API lives and the pairing token that guards `/ui/*`.
+ * Where the router API lives and the pairing token that guards `/control/*`.
  *
  * Inside the Tauri shell the Rust side hands both over; in a plain browser
  * (Vite dev without Tauri) fall back to localStorage so the UI can still be
@@ -48,7 +48,7 @@ export async function getAccess(): Promise<Access> {
   return cached;
 }
 
-async function uiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+async function controlFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const { endpoint, token } = await getAccess();
   const res = await fetch(`${endpoint}${path}`, {
     ...init,
@@ -74,73 +74,73 @@ async function uiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-export const fetchOverview = () => uiFetch<Overview>("/ui/overview");
+export const fetchOverview = () => controlFetch<Overview>("/control/overview");
 
 export const fetchLogs = (limit = 300, level?: string) => {
   const params = new URLSearchParams({ limit: String(limit) });
   if (level) params.set("level", level);
-  return uiFetch<LogPage>(`/ui/logs?${params}`);
+  return controlFetch<LogPage>(`/control/logs?${params}`);
 };
 
-export const fetchPairing = () => uiFetch<PairingInfo>("/ui/pairing");
+export const fetchPairing = () => controlFetch<PairingInfo>("/control/pairing");
 
 export const rotatePairing = () =>
-  uiFetch<PairingInfo>("/ui/pairing/rotate", { method: "POST" });
+  controlFetch<PairingInfo>("/control/pairing/rotate", { method: "POST" });
 
 // --------------------------------------------------------------- api keys
 
-export const fetchApiKeys = () => uiFetch<ApiKeyView[]>("/ui/api-keys");
+export const fetchApiKeys = () => controlFetch<ApiKeyView[]>("/control/api-keys");
 
 export const createApiKey = (request: CreateApiKeyRequest) =>
-  uiFetch<CreatedApiKey>("/ui/api-keys", {
+  controlFetch<CreatedApiKey>("/control/api-keys", {
     method: "POST",
     body: JSON.stringify(request),
   });
 
 export const updateApiKey = (id: string, request: UpdateApiKeyRequest) =>
-  uiFetch<ApiKeyView>(`/ui/api-keys/${encodeURIComponent(id)}`, {
+  controlFetch<ApiKeyView>(`/control/api-keys/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(request),
   });
 
 export const deleteApiKey = (id: string) =>
-  uiFetch<{ deleted: string }>(`/ui/api-keys/${encodeURIComponent(id)}`, {
+  controlFetch<{ deleted: string }>(`/control/api-keys/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
 
 export const rotateApiKey = (id: string) =>
-  uiFetch<CreatedApiKey>(`/ui/api-keys/${encodeURIComponent(id)}/rotate`, {
+  controlFetch<CreatedApiKey>(`/control/api-keys/${encodeURIComponent(id)}/rotate`, {
     method: "POST",
   });
 
 export const loadModel = (deviceId: string, modelId: string, nCtx?: number) =>
-  uiFetch<ControlOutcome>(`/ui/workers/${encodeURIComponent(deviceId)}/load`, {
+  controlFetch<ControlOutcome>(`/control/workers/${encodeURIComponent(deviceId)}/load`, {
     method: "POST",
     body: JSON.stringify({ model_id: modelId, n_ctx: nCtx }),
   });
 
 export const unloadModel = (deviceId: string) =>
-  uiFetch<ControlOutcome>(`/ui/workers/${encodeURIComponent(deviceId)}/unload`, {
+  controlFetch<ControlOutcome>(`/control/workers/${encodeURIComponent(deviceId)}/unload`, {
     method: "POST",
   });
 
-export const fetchDownloads = () => uiFetch<DownloadList>("/ui/downloads");
+export const fetchDownloads = () => controlFetch<DownloadList>("/control/downloads");
 
 export const clearDownloads = () =>
-  uiFetch<{ cleared: number }>("/ui/downloads", { method: "DELETE" });
+  controlFetch<{ cleared: number }>("/control/downloads", { method: "DELETE" });
 
 export const startDownload = (modelId: string) =>
-  uiFetch<DownloadSnapshot>(`/ui/downloads/${encodeURIComponent(modelId)}`, {
+  controlFetch<DownloadSnapshot>(`/control/downloads/${encodeURIComponent(modelId)}`, {
     method: "POST",
   });
 
 export const cancelDownload = (modelId: string) =>
-  uiFetch<DownloadSnapshot>(`/ui/downloads/${encodeURIComponent(modelId)}/cancel`, {
+  controlFetch<DownloadSnapshot>(`/control/downloads/${encodeURIComponent(modelId)}/cancel`, {
     method: "POST",
   });
 
 export const deleteModel = (modelId: string) =>
-  uiFetch<{ deleted: string }>(`/ui/models/${encodeURIComponent(modelId)}`, {
+  controlFetch<{ deleted: string }>(`/control/models/${encodeURIComponent(modelId)}`, {
     method: "DELETE",
   });
 
@@ -149,27 +149,27 @@ export const switchModel = (
   modelId: string,
   onBusy: "drain" | "cancel" | "queue" = "drain",
 ) =>
-  uiFetch<SwitchOutcome>(`/ui/workers/${encodeURIComponent(deviceId)}/switch`, {
+  controlFetch<SwitchOutcome>(`/control/workers/${encodeURIComponent(deviceId)}/switch`, {
     method: "POST",
     body: JSON.stringify({ model_id: modelId, on_busy: onBusy }),
   });
 
 export const deleteWorkerModel = (deviceId: string, modelId: string) =>
-  uiFetch<ControlOutcome>(
-    `/ui/workers/${encodeURIComponent(deviceId)}/delete-model`,
+  controlFetch<ControlOutcome>(
+    `/control/workers/${encodeURIComponent(deviceId)}/delete-model`,
     { method: "POST", body: JSON.stringify({ model_id: modelId }) },
   );
 
 // ------------------------------------------------------------------ devices
 
 export const renameDevice = (deviceId: string, name: string) =>
-  uiFetch<{ device_id: string; name: string }>(
-    `/ui/devices/${encodeURIComponent(deviceId)}`,
+  controlFetch<{ device_id: string; name: string }>(
+    `/control/devices/${encodeURIComponent(deviceId)}`,
     { method: "PATCH", body: JSON.stringify({ name }) },
   );
 
 export const removeDevice = (deviceId: string) =>
-  uiFetch<{ removed: string }>(`/ui/devices/${encodeURIComponent(deviceId)}`, {
+  controlFetch<{ removed: string }>(`/control/devices/${encodeURIComponent(deviceId)}`, {
     method: "DELETE",
   });
 
@@ -185,7 +185,7 @@ export async function streamSync(
 ): Promise<void> {
   const { endpoint, token } = await getAccess();
   const res = await fetch(
-    `${endpoint}/ui/workers/${encodeURIComponent(deviceId)}/sync`,
+    `${endpoint}/control/workers/${encodeURIComponent(deviceId)}/sync`,
     {
       method: "POST",
       headers: {
@@ -235,11 +235,11 @@ export const fetchSessions = (limit = 50, cursor?: string | null, q?: string) =>
   const params = new URLSearchParams({ limit: String(limit) });
   if (cursor) params.set("cursor", cursor);
   if (q) params.set("q", q);
-  return uiFetch<SessionPage>(`/ui/sessions?${params}`);
+  return controlFetch<SessionPage>(`/control/sessions?${params}`);
 };
 
 export const createSession = (modelId: string, title?: string) =>
-  uiFetch<SessionSummary>("/ui/sessions", {
+  controlFetch<SessionSummary>("/control/sessions", {
     method: "POST",
     body: JSON.stringify({ model_id: modelId, title }),
   });
@@ -247,8 +247,8 @@ export const createSession = (modelId: string, title?: string) =>
 export const fetchSession = (id: string, before?: number | null, limit = 100) => {
   const params = new URLSearchParams({ limit: String(limit) });
   if (before != null) params.set("before", String(before));
-  return uiFetch<SessionDetail>(
-    `/ui/sessions/${encodeURIComponent(id)}?${params}`,
+  return controlFetch<SessionDetail>(
+    `/control/sessions/${encodeURIComponent(id)}?${params}`,
   );
 };
 
@@ -256,13 +256,13 @@ export const updateSession = (
   id: string,
   body: { title?: string; model_id?: string },
 ) =>
-  uiFetch<SessionSummary>(`/ui/sessions/${encodeURIComponent(id)}`, {
+  controlFetch<SessionSummary>(`/control/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(body),
   });
 
 export const deleteSession = (id: string) =>
-  uiFetch<{ deleted: string }>(`/ui/sessions/${encodeURIComponent(id)}`, {
+  controlFetch<{ deleted: string }>(`/control/sessions/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
 
@@ -281,7 +281,7 @@ export async function streamSessionMessage(
 ): Promise<void> {
   const { endpoint, token } = await getAccess();
   const res = await fetch(
-    `${endpoint}/ui/sessions/${encodeURIComponent(sessionId)}/messages`,
+    `${endpoint}/control/sessions/${encodeURIComponent(sessionId)}/messages`,
     {
       method: "POST",
       headers: {

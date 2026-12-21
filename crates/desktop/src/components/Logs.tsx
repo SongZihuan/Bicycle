@@ -29,7 +29,7 @@ function levelClass(level: string): string {
 }
 
 /**
- * Router log viewer: tails the newest rolling file from `/ui/logs`.
+ * Router log viewer: tails the newest rolling file from `/control/logs`.
  *
  * Polls while visible, keeps the newest line in view only while the reader is
  * already at the bottom, and filters by minimum level and free text.

@@ -1,5 +1,5 @@
 [package]
-name = "bicycle-ui"
+name = "bicycle-desktop"
 description = "Bicycle desktop client (Tauri): router control and chat UI"
 version.workspace = true
 edition.workspace = true

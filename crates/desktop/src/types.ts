@@ -126,7 +126,7 @@ export interface ChatMessage {
   content: string;
 }
 
-/** One persisted conversation, as returned by `/ui/sessions`. */
+/** One persisted conversation, as returned by `/control/sessions`. */
 export interface SessionSummary {
   id: string;
   title: string;
@@ -171,7 +171,7 @@ export interface SessionDetail {
 /** Coarse permission a client API key may carry. */
 export type ApiScope = "inference" | "conversations" | "files";
 
-/** One client key as listed by `/ui/api-keys`; never includes the secret. */
+/** One client key as listed by `/control/api-keys`; never includes the secret. */
 export interface ApiKeyView {
   id: string;
   name: string;
@@ -213,7 +213,7 @@ export interface LogLine {
   message: string;
 }
 
-/** Tail of the newest rolling log file, as returned by `/ui/logs`. */
+/** Tail of the newest rolling log file, as returned by `/control/logs`. */
 export interface LogPage {
   file: string | null;
   lines: LogLine[];
@@ -221,7 +221,7 @@ export interface LogPage {
   truncated: boolean;
 }
 
-/** Frames of the native `/ui/sessions/{id}/messages` SSE stream. */
+/** Frames of the native `/control/sessions/{id}/messages` SSE stream. */
 export type SessionStreamEvent =
   | {
       type: "started";

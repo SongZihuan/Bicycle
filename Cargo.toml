@@ -7,10 +7,10 @@ members = [
     "crates/worker-llama",
     "crates/worker-android",
     "crates/llama-sys",
-    "crates/llama-server-sys",
-    "crates/ui/src-tauri",
+    # "crates/llama-server-sys",
+    "crates/desktop/src-tauri",
 ]
-default-members=["crates/ui/src-tauri"]
+default-members=["crates/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +21,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 anyhow = "1"
 axum = "0.8"
+base64 = "0.22"
 jiff = "1"
 bicycle-protocol = { path = "crates/protocol" }
 bicycle-router = { path = "crates/router" }

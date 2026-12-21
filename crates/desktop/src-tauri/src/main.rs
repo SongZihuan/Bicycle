@@ -11,8 +11,8 @@ use serde::Serialize;
 use tauri::Manager;
 
 /// Access info handed to the webview: where the router API lives and the
-/// pairing token that guards `/ui/*`.
-struct UiState {
+/// pairing token that guards `/control/*`.
+struct AccessInfo {
     endpoint: String,
     token: String,
 }
@@ -27,7 +27,7 @@ struct RouterAccess {
 }
 
 #[tauri::command]
-fn router_access(state: tauri::State<'_, UiState>) -> RouterAccess {
+fn router_access(state: tauri::State<'_, AccessInfo>) -> RouterAccess {
     RouterAccess { endpoint: state.endpoint.clone(), token: state.token.clone() }
 }
 
@@ -42,7 +42,7 @@ fn main() {
             let log_guard = logging::init(&config.log)?;
             app.manage(LogState(log_guard));
             let pairing = PairingManager::load_or_create(&config.data_dir, &config.router_name)?;
-            app.manage(UiState {
+            app.manage(AccessInfo {
                 endpoint: format!("http://127.0.0.1:{}", config.port),
                 token: pairing.identity().token.clone(),
             });
