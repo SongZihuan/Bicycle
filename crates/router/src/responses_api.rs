@@ -8,10 +8,11 @@
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
-    Json, response::{IntoResponse, Response as HttpResponse, sse::Event, sse::Sse},
+    Json,
     extract::State,
     http::StatusCode,
     response::sse::KeepAlive,
+    response::{IntoResponse, Response as HttpResponse, sse::Event, sse::Sse},
 };
 use bicycle_protocol::{
     openai::{FinishReason as OpenAiFinish, Stop},
@@ -27,7 +28,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::{
     chat::{self, PumpEvent, TurnRecorder},
     config::ApiConfig,
-    http::{AppState, StopBuffer, chat_error_response, openai_error, worker_error},
+    http::{AppState, OpenAiJson, StopBuffer, chat_error_response, openai_error, worker_error},
     session::MessageStatus,
     worker_link::Generation,
 };
@@ -35,7 +36,7 @@ use crate::{
 /// `POST /v1/responses`: OpenAI Responses API, non-streaming or SSE.
 pub async fn responses(
     State(state): State<AppState>,
-    Json(req): Json<ResponsesRequest>,
+    OpenAiJson(req): OpenAiJson<ResponsesRequest>,
 ) -> HttpResponse {
     if state.repo.get(&req.model).is_none() {
         return openai_error(
@@ -98,10 +99,7 @@ pub async fn responses(
     }
 
     let explicit_session = req.session_id.is_some();
-    let session_id = req
-        .session_id
-        .clone()
-        .unwrap_or_else(|| "default".into());
+    let session_id = req.session_id.clone().unwrap_or_else(|| "default".into());
 
     let Some(session_guard) = state.runtimes.try_lock(&session_id).await else {
         return openai_error(
@@ -205,11 +203,7 @@ fn is_message_item(item: &InputItem) -> bool {
 }
 
 /// Map a Responses request onto the worker's generate request.
-fn to_worker_request(
-    req: &ResponsesRequest,
-    session_id: &str,
-    api: &ApiConfig,
-) -> GenerateRequest {
+fn to_worker_request(req: &ResponsesRequest, session_id: &str, api: &ApiConfig) -> GenerateRequest {
     let mut messages: Vec<ChatMessage> = Vec::with_capacity(2);
     if let Some(instructions) = &req.instructions {
         messages.push(ChatMessage {
@@ -344,7 +338,13 @@ async fn collect(
         OpenAiFinish::Length => "length",
         _ => "stop",
     };
-    recorder.finish(&text, MessageStatus::Complete, finish_name, Some(usage), None);
+    recorder.finish(
+        &text,
+        MessageStatus::Complete,
+        finish_name,
+        Some(usage),
+        None,
+    );
     Ok(Completion {
         request_id,
         text,
@@ -407,28 +407,24 @@ fn stream_response(
                             })))
                             .await;
                         let _ = tx
-                            .send(Ok(send(
-                                &ResponseStreamEvent::ResponseContentPartAdded {
-                                    item_id: message_id.clone(),
-                                    output_index: 0,
-                                    content_index: 0,
-                                    part: OutputText::new(""),
-                                },
-                            )))
+                            .send(Ok(send(&ResponseStreamEvent::ResponseContentPartAdded {
+                                item_id: message_id.clone(),
+                                output_index: 0,
+                                content_index: 0,
+                                part: OutputText::new(""),
+                            })))
                             .await;
                     }
                     let (text, stopped) = buffer.push(&token);
                     if !text.is_empty() {
                         emitted.push_str(&text);
                         if tx
-                            .send(Ok(send(
-                                &ResponseStreamEvent::ResponseOutputTextDelta {
-                                    item_id: message_id.clone(),
-                                    output_index: 0,
-                                    content_index: 0,
-                                    delta: text,
-                                },
-                            )))
+                            .send(Ok(send(&ResponseStreamEvent::ResponseOutputTextDelta {
+                                item_id: message_id.clone(),
+                                output_index: 0,
+                                content_index: 0,
+                                delta: text,
+                            })))
                             .await
                             .is_err()
                         {
@@ -477,16 +473,43 @@ fn stream_response(
                     break 'stream;
                 }
                 PumpEvent::Failed { code, message } => {
-                    fail_response(&tx, &send, &mut response, &message_id, &mut recorder, &emitted, &message).await;
+                    fail_response(
+                        &tx,
+                        &send,
+                        &mut response,
+                        &message_id,
+                        &mut recorder,
+                        &emitted,
+                        &message,
+                    )
+                    .await;
                     let _ = code;
                     break 'stream;
                 }
                 PumpEvent::Timeout => {
-                    fail_response(&tx, &send, &mut response, &message_id, &mut recorder, &emitted, "worker_timeout").await;
+                    fail_response(
+                        &tx,
+                        &send,
+                        &mut response,
+                        &message_id,
+                        &mut recorder,
+                        &emitted,
+                        "worker_timeout",
+                    )
+                    .await;
                     break 'stream;
                 }
                 PumpEvent::Disconnected => {
-                    fail_response(&tx, &send, &mut response, &message_id, &mut recorder, &emitted, "worker_disconnected").await;
+                    fail_response(
+                        &tx,
+                        &send,
+                        &mut response,
+                        &message_id,
+                        &mut recorder,
+                        &emitted,
+                        "worker_disconnected",
+                    )
+                    .await;
                     break 'stream;
                 }
             }
@@ -496,7 +519,9 @@ fn stream_response(
         let _ = tx.send(Ok(Event::default().data(SSE_DONE))).await;
     });
 
-    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response()
+    Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 /// Flush the stop buffer and close the output text part.
@@ -554,7 +579,13 @@ async fn finish_response(
         OpenAiFinish::Length => "length",
         _ => "stop",
     };
-    recorder.finish(emitted, MessageStatus::Complete, finish_name, Some(usage), None);
+    recorder.finish(
+        emitted,
+        MessageStatus::Complete,
+        finish_name,
+        Some(usage),
+        None,
+    );
 
     let mut item = OutputMessage::new(message_id);
     item.status = "completed".into();
@@ -594,7 +625,13 @@ async fn fail_response(
     emitted: &str,
     record_error: &str,
 ) {
-    recorder.finish(emitted, MessageStatus::Error, "error", None, Some(record_error));
+    recorder.finish(
+        emitted,
+        MessageStatus::Error,
+        "error",
+        None,
+        Some(record_error),
+    );
     response.status = ResponseStatus::Failed;
     response.error = Some(serde_json::json!({
         "message": record_error,

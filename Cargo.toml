@@ -20,6 +20,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
+async-openai = { version = "0.43.0", default-features = false }
 axum = "0.8"
 base64 = "0.22"
 jiff = "1"

@@ -109,16 +109,31 @@ pub struct ChatMessage {
 
 impl ChatMessage {
     pub fn user(text: impl Into<String>) -> Self {
-        Self { role: Role::User, content: Some(MessageContent::Text(text.into())), name: None, tool_calls: None, tool_call_id: None }
+        Self {
+            role: Role::User,
+            content: Some(MessageContent::Text(text.into())),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }
     }
 
     pub fn system(text: impl Into<String>) -> Self {
-        Self { role: Role::System, content: Some(MessageContent::Text(text.into())), name: None, tool_calls: None, tool_call_id: None }
+        Self {
+            role: Role::System,
+            content: Some(MessageContent::Text(text.into())),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }
     }
 
     /// Message text, empty when the message carries no content.
     pub fn text(&self) -> String {
-        self.content.as_ref().map(MessageContent::text).unwrap_or_default()
+        self.content
+            .as_ref()
+            .map(MessageContent::text)
+            .unwrap_or_default()
     }
 }
 
@@ -155,7 +170,10 @@ impl Stop {
 
     /// Earliest byte index of any stop sequence in `text`.
     pub fn find(&self, text: &str) -> Option<usize> {
-        self.sequences().iter().filter_map(|seq| text.find(seq)).min()
+        self.sequences()
+            .iter()
+            .filter_map(|seq| text.find(seq))
+            .min()
     }
 
     /// The stop sequence that occurs earliest in `text`, if any.
@@ -172,6 +190,8 @@ impl Stop {
 pub struct StreamOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_usage: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_obfuscation: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -193,7 +213,7 @@ pub struct ChatCompletionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<Stop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<u64>,
+    pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,7 +257,10 @@ impl ChatCompletionRequest {
     }
 
     pub fn include_usage(&self) -> bool {
-        self.stream_options.as_ref().and_then(|o| o.include_usage).unwrap_or(false)
+        self.stream_options
+            .as_ref()
+            .and_then(|o| o.include_usage)
+            .unwrap_or(false)
     }
 }
 
@@ -254,7 +277,11 @@ pub struct Usage {
 
 impl Usage {
     pub fn new(prompt_tokens: u32, completion_tokens: u32) -> Self {
-        Self { prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens }
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+        }
     }
 }
 
@@ -280,7 +307,12 @@ pub struct AssistantMessage {
 
 impl AssistantMessage {
     pub fn text(text: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, content: Some(text.into()), tool_calls: None, refusal: None }
+        Self {
+            role: Role::Assistant,
+            content: Some(text.into()),
+            tool_calls: None,
+            refusal: None,
+        }
     }
 }
 
@@ -339,15 +371,36 @@ pub struct ChunkChoice {
     pub finish_reason: Option<FinishReason>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ChatCompletionChunk {
     pub id: String,
     pub object: String,
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChunkChoice>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub usage: Option<Usage>,
+    /// When `stream_options.include_usage` is set, every chunk carries a
+    /// `usage` field (`null` until the final usage-only chunk).
+    #[serde(skip)]
+    pub include_usage: bool,
+}
+
+impl Serialize for ChatCompletionChunk {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+
+        let mut state = serializer.serialize_struct("ChatCompletionChunk", 7)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("object", &self.object)?;
+        state.serialize_field("created", &self.created)?;
+        state.serialize_field("model", &self.model)?;
+        state.serialize_field("choices", &self.choices)?;
+        if self.include_usage {
+            state.serialize_field("usage", &self.usage)?;
+        }
+        state.end()
+    }
 }
 
 impl ChatCompletionChunk {
@@ -359,15 +412,29 @@ impl ChatCompletionChunk {
             model: model.into(),
             choices: Vec::new(),
             usage: None,
+            include_usage: false,
         }
     }
 
+    pub fn with_include_usage(mut self, include_usage: bool) -> Self {
+        self.include_usage = include_usage;
+        self
+    }
+
     /// One content delta for choice 0.
-    pub fn content(id: impl Into<String>, model: impl Into<String>, created: u64, text: impl Into<String>) -> Self {
+    pub fn content(
+        id: impl Into<String>,
+        model: impl Into<String>,
+        created: u64,
+        text: impl Into<String>,
+    ) -> Self {
         let mut chunk = Self::new(id, model, created);
         chunk.choices.push(ChunkChoice {
             index: 0,
-            delta: Delta { content: Some(text.into()), ..Delta::default() },
+            delta: Delta {
+                content: Some(text.into()),
+                ..Delta::default()
+            },
             finish_reason: None,
         });
         chunk
@@ -381,14 +448,24 @@ impl ChatCompletionChunk {
         reason: FinishReason,
     ) -> Self {
         let mut chunk = Self::new(id, model, created);
-        chunk.choices.push(ChunkChoice { index: 0, delta: Delta::default(), finish_reason: Some(reason) });
+        chunk.choices.push(ChunkChoice {
+            index: 0,
+            delta: Delta::default(),
+            finish_reason: Some(reason),
+        });
         chunk
     }
 
-    /// Usage-only chunk (sent when `stream_options.include_usage` is set).
-    pub fn usage(id: impl Into<String>, model: impl Into<String>, created: u64, usage: Usage) -> Self {
+    /// Usage-only chunk (sent after the finish chunk when `include_usage` is set).
+    pub fn usage(
+        id: impl Into<String>,
+        model: impl Into<String>,
+        created: u64,
+        usage: Usage,
+    ) -> Self {
         let mut chunk = Self::new(id, model, created);
         chunk.usage = Some(usage);
+        chunk.include_usage = true;
         chunk
     }
 }
@@ -410,7 +487,12 @@ pub struct Model {
 
 impl Model {
     pub fn new(id: impl Into<String>, owned_by: impl Into<String>, created: u64) -> Self {
-        Self { id: id.into(), object: OBJECT_MODEL.into(), created, owned_by: owned_by.into() }
+        Self {
+            id: id.into(),
+            object: OBJECT_MODEL.into(),
+            created,
+            owned_by: owned_by.into(),
+        }
     }
 }
 
@@ -422,7 +504,10 @@ pub struct ModelList {
 
 impl ModelList {
     pub fn new(data: Vec<Model>) -> Self {
-        Self { object: OBJECT_LIST.into(), data }
+        Self {
+            object: OBJECT_LIST.into(),
+            data,
+        }
     }
 }
 
@@ -448,11 +533,7 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    pub fn new(
-        id: impl Into<String>,
-        created_at: u64,
-        metadata: serde_json::Value,
-    ) -> Self {
+    pub fn new(id: impl Into<String>, created_at: u64, metadata: serde_json::Value) -> Self {
         Self {
             id: id.into(),
             object: OBJECT_CONVERSATION.into(),
@@ -596,7 +677,10 @@ impl ConversationItemInput {
     }
 
     pub fn text(&self) -> String {
-        self.content.as_ref().map(ItemContentInput::text).unwrap_or_default()
+        self.content
+            .as_ref()
+            .map(ItemContentInput::text)
+            .unwrap_or_default()
     }
 }
 
@@ -629,7 +713,11 @@ impl ConversationItem {
         text: impl Into<String>,
         created_at: u64,
     ) -> Self {
-        let kind = if role == "assistant" { "output_text" } else { "input_text" };
+        let kind = if role == "assistant" {
+            "output_text"
+        } else {
+            "input_text"
+        };
         Self {
             id: id.into(),
             object: OBJECT_CONVERSATION_ITEM.into(),
@@ -683,16 +771,23 @@ pub const OBJECT_TEXT_COMPLETION: &str = "text_completion";
 pub enum Prompt {
     One(String),
     Many(Vec<String>),
+    Tokens(Vec<u32>),
+    TokenBatches(Vec<Vec<u32>>),
 }
 
 impl Prompt {
-    /// The single prompt string; `None` when the client sent a batch.
+    /// The single prompt string; `None` when the client sent a batch or tokens.
     pub fn single(&self) -> Option<&str> {
         match self {
             Self::One(text) => Some(text),
             Self::Many(texts) if texts.len() == 1 => texts.first().map(String::as_str),
-            Self::Many(_) => None,
+            _ => None,
         }
+    }
+
+    /// Raw token IDs, which the tokenizer-less router cannot detokenize.
+    pub fn is_tokens(&self) -> bool {
+        matches!(self, Self::Tokens(_) | Self::TokenBatches(_))
     }
 }
 
@@ -713,9 +808,25 @@ pub struct CompletionsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<Stop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<u64>,
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logit_bias: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_of: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     /// Bicycle extension: the chat session this request belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -724,6 +835,13 @@ pub struct CompletionsRequest {
 impl CompletionsRequest {
     pub fn is_streaming(&self) -> bool {
         self.stream.unwrap_or(false)
+    }
+
+    pub fn include_usage(&self) -> bool {
+        self.stream_options
+            .as_ref()
+            .and_then(|o| o.include_usage)
+            .unwrap_or(false)
     }
 }
 
@@ -744,6 +862,8 @@ pub struct CompletionResponse {
     pub choices: Vec<CompletionChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_fingerprint: Option<String>,
 }
 
 impl CompletionResponse {
@@ -755,18 +875,42 @@ impl CompletionResponse {
             model: model.into(),
             choices: Vec::new(),
             usage: None,
+            system_fingerprint: None,
         }
     }
 }
 
 /// Legacy streaming chunk: same shape, `finish_reason` set on the last one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct CompletionChunk {
     pub id: String,
     pub object: String,
     pub created: u64,
     pub model: String,
     pub choices: Vec<CompletionChoice>,
+    #[serde(default)]
+    pub usage: Option<Usage>,
+    /// When `stream_options.include_usage` is set, every chunk carries a
+    /// `usage` field (`null` until the final usage-only chunk).
+    #[serde(skip)]
+    pub include_usage: bool,
+}
+
+impl Serialize for CompletionChunk {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+
+        let mut state = serializer.serialize_struct("CompletionChunk", 7)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("object", &self.object)?;
+        state.serialize_field("created", &self.created)?;
+        state.serialize_field("model", &self.model)?;
+        state.serialize_field("choices", &self.choices)?;
+        if self.include_usage {
+            state.serialize_field("usage", &self.usage)?;
+        }
+        state.end()
+    }
 }
 
 impl CompletionChunk {
@@ -777,10 +921,22 @@ impl CompletionChunk {
             created,
             model: model.into(),
             choices: Vec::new(),
+            usage: None,
+            include_usage: false,
         }
     }
 
-    pub fn text(id: impl Into<String>, model: impl Into<String>, created: u64, text: impl Into<String>) -> Self {
+    pub fn with_include_usage(mut self, include_usage: bool) -> Self {
+        self.include_usage = include_usage;
+        self
+    }
+
+    pub fn text(
+        id: impl Into<String>,
+        model: impl Into<String>,
+        created: u64,
+        text: impl Into<String>,
+    ) -> Self {
         let mut chunk = Self::new(id, model, created);
         chunk.choices.push(CompletionChoice {
             index: 0,
@@ -806,6 +962,19 @@ impl CompletionChunk {
         });
         chunk
     }
+
+    /// Usage-only chunk sent after the finish chunk when `include_usage` is set.
+    pub fn usage(
+        id: impl Into<String>,
+        model: impl Into<String>,
+        created: u64,
+        usage: Usage,
+    ) -> Self {
+        let mut chunk = Self::new(id, model, created);
+        chunk.usage = Some(usage);
+        chunk.include_usage = true;
+        chunk
+    }
 }
 
 // ============================================================================
@@ -815,13 +984,21 @@ impl CompletionChunk {
 // token usage. `encoding_format: "base64"` returns each vector as base64 of
 // its little-endian `f32` bytes, matching the OpenAI wire format.
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EncodingFormat {
+    #[default]
+    Float,
+    Base64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EmbeddingsRequest {
     pub model: String,
     pub input: Prompt,
     /// `"float"` (default) or `"base64"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub encoding_format: Option<String>,
+    pub encoding_format: Option<EncodingFormat>,
     /// OpenAI accepts this to truncate/zero-pad dimensions; Bicycle treats
     /// it as an upper bound and truncates longer vectors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -832,15 +1009,17 @@ pub struct EmbeddingsRequest {
 
 impl EmbeddingsRequest {
     pub fn wants_base64(&self) -> bool {
-        self.encoding_format.as_deref() == Some("base64")
+        self.encoding_format == Some(EncodingFormat::Base64)
     }
 
-    /// Input texts, in request order. An empty batch is a caller error and
-    /// surfaces as `None`.
+    /// Input texts, in request order. Empty batches, empty strings and raw
+    /// token IDs are caller errors and surface as `None`.
     pub fn texts(&self) -> Option<Vec<String>> {
         match &self.input {
-            Prompt::One(text) => Some(vec![text.clone()]),
-            Prompt::Many(texts) if !texts.is_empty() => Some(texts.clone()),
+            Prompt::One(text) if !text.is_empty() => Some(vec![text.clone()]),
+            Prompt::Many(texts) if !texts.is_empty() && texts.iter().all(|t| !t.is_empty()) => {
+                Some(texts.clone())
+            }
             _ => None,
         }
     }
@@ -1021,6 +1200,56 @@ mod tests {
     }
 
     #[test]
+    fn include_usage_emits_null_usage_until_final_chunk() {
+        let chunk = ChatCompletionChunk::content("c1", "qwen", 1, "hi").with_include_usage(true);
+        let v: Value = serde_json::to_value(&chunk).unwrap();
+        assert!(v.get("usage").is_some_and(Value::is_null));
+
+        let finish = ChatCompletionChunk::finish("c1", "qwen", 1, FinishReason::Stop)
+            .with_include_usage(true);
+        let v: Value = serde_json::to_value(&finish).unwrap();
+        assert!(v.get("usage").is_some_and(Value::is_null));
+
+        let usage = ChatCompletionChunk::usage("c1", "qwen", 1, Usage::new(4, 2));
+        let v: Value = serde_json::to_value(&usage).unwrap();
+        assert_eq!(v["usage"]["total_tokens"], 6);
+    }
+
+    #[test]
+    fn prompt_accepts_openapi_variants() {
+        let tokens: Prompt = serde_json::from_value(json!([1, 2, 3])).unwrap();
+        assert!(tokens.is_tokens());
+        assert!(tokens.single().is_none());
+
+        let batches: Prompt = serde_json::from_value(json!([[1, 2], [3]])).unwrap();
+        assert!(batches.is_tokens());
+
+        let single: Prompt = serde_json::from_value(json!(["only"])).unwrap();
+        assert!(!single.is_tokens());
+        assert_eq!(single.single(), Some("only"));
+    }
+
+    #[test]
+    fn embeddings_validate_empty_and_token_inputs() {
+        let base = json!({ "model": "m" });
+        let with_input = |input: Value| {
+            let mut v = base.clone();
+            v["input"] = input;
+            serde_json::from_value::<EmbeddingsRequest>(v).unwrap()
+        };
+        assert!(with_input(json!("")).texts().is_none());
+        assert!(with_input(json!(["a", ""])).texts().is_none());
+        assert!(with_input(json!([])).texts().is_none());
+        assert!(with_input(json!([12, 34])).texts().is_none());
+        assert_eq!(with_input(json!(["a", "b"])).texts().unwrap(), ["a", "b"]);
+
+        let mut req = with_input(json!("hello"));
+        assert!(!req.wants_base64());
+        req.encoding_format = Some(EncodingFormat::Base64);
+        assert!(req.wants_base64());
+    }
+
+    #[test]
     fn sse_done_marker() {
         assert_eq!(SSE_DONE, "[DONE]");
     }
@@ -1036,7 +1265,12 @@ mod tests {
 
     #[test]
     fn error_shape() {
-        let err = ErrorResponse::new("invalid_request_error", "bad model", Some("model"), Some("model_not_found"));
+        let err = ErrorResponse::new(
+            "invalid_request_error",
+            "bad model",
+            Some("model"),
+            Some("model_not_found"),
+        );
         let v: Value = serde_json::to_value(&err).unwrap();
         assert_eq!(v["error"]["type"], "invalid_request_error");
         assert_eq!(v["error"]["param"], "model");

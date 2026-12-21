@@ -35,4 +35,5 @@ tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+async-openai = { workspace = true, features = ["chat-completion", "completions", "embedding", "model", "rustls-no-provider"] }
 tower = { workspace = true, features = ["util"] }

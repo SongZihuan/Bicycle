@@ -7,14 +7,15 @@
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
-    Json, response::{IntoResponse, Response, sse::Event, sse::Sse},
+    Json,
     extract::State,
     http::StatusCode,
     response::sse::KeepAlive,
+    response::{IntoResponse, Response, sse::Event, sse::Sse},
 };
 use bicycle_protocol::{
     openai::{
-        CompletionChunk, CompletionChoice, CompletionResponse, CompletionsRequest,
+        CompletionChoice, CompletionChunk, CompletionResponse, CompletionsRequest,
         FinishReason as OpenAiFinish, SSE_DONE, Stop, Usage,
     },
     v1::{ChatMessage, GenerateRequest, SamplingParams},
@@ -24,7 +25,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     chat::{self, PumpEvent, TurnRecorder},
-    http::{AppState, StopBuffer, chat_error_response, openai_error, worker_error},
+    http::{AppState, OpenAiJson, StopBuffer, chat_error_response, openai_error, worker_error},
     session::MessageStatus,
     worker_link::Generation,
 };
@@ -32,7 +33,7 @@ use crate::{
 /// `POST /v1/completions`: legacy text completion, non-streaming or SSE.
 pub async fn completions(
     State(state): State<AppState>,
-    Json(req): Json<CompletionsRequest>,
+    OpenAiJson(req): OpenAiJson<CompletionsRequest>,
 ) -> Response {
     if state.repo.get(&req.model).is_none() {
         return openai_error(
@@ -44,10 +45,15 @@ pub async fn completions(
         );
     }
     let Some(prompt) = req.prompt.single() else {
+        let message = if req.prompt.is_tokens() {
+            "Token ID prompts are not supported; send text instead."
+        } else {
+            "Batch prompts (`prompt` arrays with more than one entry) are not supported."
+        };
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "Batch prompts (`prompt` arrays with more than one entry) are not supported.",
+            message,
             Some("prompt"),
             Some("unsupported_parameter"),
         );
@@ -58,6 +64,24 @@ pub async fn completions(
             "invalid_request_error",
             "`n` greater than 1 is not supported.",
             Some("n"),
+            Some("unsupported_parameter"),
+        );
+    }
+    if req.best_of.is_some_and(|best_of| best_of > 1) {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "`best_of` greater than 1 is not supported.",
+            Some("best_of"),
+            Some("unsupported_parameter"),
+        );
+    }
+    if req.echo == Some(true) {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "`echo` is not supported because prompts go through the chat template.",
+            Some("echo"),
             Some("unsupported_parameter"),
         );
     }
@@ -74,6 +98,7 @@ pub async fn completions(
     };
 
     let streaming = req.is_streaming();
+    let include_usage = req.include_usage();
     let stop = req.stop.clone();
     let model = req.model.clone();
     let ttft = Duration::from_secs(state.config.api.ttft_timeout_secs);
@@ -87,12 +112,16 @@ pub async fn completions(
             content: prompt.to_owned(),
         }],
         sampling: Some(SamplingParams {
-            temperature: req.temperature.unwrap_or(state.config.api.sampling.temperature),
+            temperature: req
+                .temperature
+                .unwrap_or(state.config.api.sampling.temperature),
             top_p: req.top_p.unwrap_or(state.config.api.sampling.top_p),
             top_k: state.config.api.sampling.top_k,
             repeat_penalty: state.config.api.sampling.repeat_penalty,
-            seed: req.seed.unwrap_or(0),
-            max_tokens: req.max_tokens.unwrap_or(state.config.api.default_max_tokens),
+            seed: req.seed.map_or(0, |seed| seed as u64),
+            max_tokens: req
+                .max_tokens
+                .unwrap_or(state.config.api.default_max_tokens),
         }),
         grammar_gbnf: String::new(),
         chat_template_override: String::new(),
@@ -130,6 +159,7 @@ pub async fn completions(
             id,
             model,
             stop,
+            include_usage,
             recorder,
             ttft,
             token_timeout,
@@ -233,8 +263,18 @@ async fn collect(
         OpenAiFinish::Length => "length",
         _ => "stop",
     };
-    recorder.finish(&text, MessageStatus::Complete, finish_name, Some(usage), None);
-    Ok(Completion { text, usage, finish })
+    recorder.finish(
+        &text,
+        MessageStatus::Complete,
+        finish_name,
+        Some(usage),
+        None,
+    );
+    Ok(Completion {
+        text,
+        usage,
+        finish,
+    })
 }
 
 /// Forward worker tokens as legacy completion SSE chunks.
@@ -244,6 +284,7 @@ fn stream_response(
     id: String,
     model: String,
     stop: Option<Stop>,
+    include_usage: bool,
     mut recorder: TurnRecorder,
     ttft: Duration,
     token_timeout: Duration,
@@ -271,9 +312,10 @@ fn stream_response(
                     if !text.is_empty() {
                         emitted.push_str(&text);
                         if tx
-                            .send(Ok(sse_json(&CompletionChunk::text(
-                                &id, &model, created, text,
-                            ))))
+                            .send(Ok(sse_json(
+                                &CompletionChunk::text(&id, &model, created, text)
+                                    .with_include_usage(include_usage),
+                            )))
                             .await
                             .is_err()
                         {
@@ -288,17 +330,14 @@ fn stream_response(
                         }
                     }
                     if stopped {
-                        finish_chunk(
-                            &tx,
-                            &id,
-                            &model,
-                            created,
-                            OpenAiFinish::Stop,
-                            &mut recorder,
-                            &emitted,
-                            Usage::new(0, 0),
-                        )
-                        .await;
+                        // Usage is unknown when we cancel at a stop sequence.
+                        recorder.finish(&emitted, MessageStatus::Complete, "stop", None, None);
+                        let _ = tx
+                            .send(Ok(sse_json(
+                                &CompletionChunk::finish(&id, &model, created, OpenAiFinish::Stop)
+                                    .with_include_usage(include_usage),
+                            )))
+                            .await;
                         break;
                     }
                 }
@@ -307,13 +346,30 @@ fn stream_response(
                     if !tail.is_empty() {
                         emitted.push_str(&tail);
                         let _ = tx
-                            .send(Ok(sse_json(&CompletionChunk::text(
-                                &id, &model, created, tail,
+                            .send(Ok(sse_json(
+                                &CompletionChunk::text(&id, &model, created, tail)
+                                    .with_include_usage(include_usage),
+                            )))
+                            .await;
+                    }
+                    finish_chunk(
+                        &tx,
+                        &id,
+                        &model,
+                        created,
+                        finish,
+                        &mut recorder,
+                        &emitted,
+                        Some(usage),
+                    )
+                    .await;
+                    if include_usage {
+                        let _ = tx
+                            .send(Ok(sse_json(&CompletionChunk::usage(
+                                &id, &model, created, usage,
                             ))))
                             .await;
                     }
-                    finish_chunk(&tx, &id, &model, created, finish, &mut recorder, &emitted, usage)
-                        .await;
                     break;
                 }
                 PumpEvent::Failed { message, .. } => {
@@ -335,7 +391,9 @@ fn stream_response(
         let _ = tx.send(Ok(Event::default().data(SSE_DONE))).await;
     });
 
-    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response()
+    Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 /// Emit the terminal chunk and record the turn.
@@ -348,26 +406,30 @@ async fn finish_chunk(
     finish: OpenAiFinish,
     recorder: &mut TurnRecorder,
     emitted: &str,
-    usage: Usage,
+    usage: Option<Usage>,
 ) {
     let finish_name = match finish {
         OpenAiFinish::Stop => "stop",
         OpenAiFinish::Length => "length",
         _ => "stop",
     };
-    recorder.finish(emitted, MessageStatus::Complete, finish_name, Some(usage), None);
+    recorder.finish(emitted, MessageStatus::Complete, finish_name, usage, None);
     let _ = tx
-        .send(Ok(sse_json(&CompletionChunk::finish(id, model, created, finish))))
+        .send(Ok(sse_json(&CompletionChunk::finish(
+            id, model, created, finish,
+        ))))
         .await;
 }
 
 /// Record the failure; legacy streams just end (the error is in the logs).
-async fn fail_chunk(
-    recorder: &mut TurnRecorder,
-    emitted: &str,
-    record_error: &str,
-) {
-    recorder.finish(emitted, MessageStatus::Error, "error", None, Some(record_error));
+async fn fail_chunk(recorder: &mut TurnRecorder, emitted: &str, record_error: &str) {
+    recorder.finish(
+        emitted,
+        MessageStatus::Error,
+        "error",
+        None,
+        Some(record_error),
+    );
 }
 
 fn sse_json<T: serde::Serialize>(value: &T) -> Event {

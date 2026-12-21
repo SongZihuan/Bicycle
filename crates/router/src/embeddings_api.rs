@@ -12,8 +12,8 @@ use axum::{
 };
 use bicycle_protocol::{
     openai::{
-        EmbeddingObject, EmbeddingValue, EmbeddingsRequest, EmbeddingsResponse,
-        EmbeddingsUsage, OBJECT_EMBEDDING, OBJECT_LIST,
+        EmbeddingObject, EmbeddingValue, EmbeddingsRequest, EmbeddingsResponse, EmbeddingsUsage,
+        OBJECT_EMBEDDING, OBJECT_LIST,
     },
     v1::{EmbedRequest, EmbedResponse, router_message, worker_message},
 };
@@ -21,7 +21,7 @@ use tokio::time;
 
 use crate::{
     chat::{ChatError, MAX_PLACEMENT_RETRIES, ensure_model_ready},
-    http::{AppState, chat_error_response, openai_error},
+    http::{AppState, OpenAiJson, chat_error_response, openai_error},
     scheduler::RouteRequest,
     worker_link::RequestKind,
 };
@@ -33,7 +33,7 @@ const EMBED_SESSION_ID: &str = "embeddings";
 /// `POST /v1/embeddings`: embed one or many inputs.
 pub async fn embeddings(
     State(state): State<AppState>,
-    Json(req): Json<EmbeddingsRequest>,
+    OpenAiJson(req): OpenAiJson<EmbeddingsRequest>,
 ) -> Response {
     if state.repo.get(&req.model).is_none() {
         return openai_error(
@@ -44,27 +44,24 @@ pub async fn embeddings(
             Some("model_not_found"),
         );
     }
+    if req.input.is_tokens() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "Token ID inputs are not supported; send text instead.",
+            Some("input"),
+            Some("unsupported_parameter"),
+        );
+    }
     let Some(inputs) = req.texts() else {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "`input` must be a non-empty string or a non-empty array of strings.",
+            "`input` must be a non-empty string or a non-empty array of non-empty strings.",
             Some("input"),
-            Some("missing_required_parameter"),
-        );
-    };
-    if let Some(format) = req.encoding_format.as_deref()
-        && format != "float"
-        && format != "base64"
-    {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "`encoding_format` must be `float` or `base64`.",
-            Some("encoding_format"),
             Some("invalid_value"),
         );
-    }
+    };
 
     let as_base64 = req.wants_base64();
     let dimensions = req.dimensions;
@@ -137,7 +134,11 @@ async fn dispatch_embed(
         // left, the router fails fast instead of dispatching into an error.
         if !state.workers.supports_embeddings(&device_id).await {
             excluded.push(device_id.clone());
-            state.scheduler.lock().await.release_session(EMBED_SESSION_ID);
+            state
+                .scheduler
+                .lock()
+                .await
+                .release_session(EMBED_SESSION_ID);
             if attempts >= MAX_PLACEMENT_RETRIES {
                 return Err(ChatError::Worker {
                     code: bicycle_protocol::v1::ErrorCode::Internal as i32,
@@ -152,7 +153,11 @@ async fn dispatch_embed(
             && let Err(err) = ensure_model_ready(state, &device_id, &model_id).await
         {
             excluded.push(device_id);
-            state.scheduler.lock().await.release_session(EMBED_SESSION_ID);
+            state
+                .scheduler
+                .lock()
+                .await
+                .release_session(EMBED_SESSION_ID);
             if attempts >= MAX_PLACEMENT_RETRIES {
                 return Err(err);
             }
@@ -172,7 +177,11 @@ async fn dispatch_embed(
             Ok(generation) => generation,
             Err(err) => {
                 excluded.push(device_id);
-                state.scheduler.lock().await.release_session(EMBED_SESSION_ID);
+                state
+                    .scheduler
+                    .lock()
+                    .await
+                    .release_session(EMBED_SESSION_ID);
                 if attempts >= MAX_PLACEMENT_RETRIES {
                     return Err(ChatError::Link(err));
                 }
@@ -194,12 +203,10 @@ async fn dispatch_embed(
         {
             Ok(Some(frame)) => match frame.body {
                 Some(worker_message::Body::EmbedResponse(response)) => Ok(response),
-                Some(worker_message::Body::Error(error)) => {
-                    Err(ChatError::Worker {
-                        code: error.code,
-                        message: error.message,
-                    })
-                }
+                Some(worker_message::Body::Error(error)) => Err(ChatError::Worker {
+                    code: error.code,
+                    message: error.message,
+                }),
                 _ => Err(ChatError::Worker {
                     code: bicycle_protocol::v1::ErrorCode::Protocol as i32,
                     message: "unexpected frame from worker".into(),

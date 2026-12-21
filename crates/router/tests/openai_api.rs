@@ -175,7 +175,14 @@ async fn v1_models_lists_only_usable_models_by_default() {
     assert_eq!(body["data"].as_array().unwrap().len(), 1);
 
     // ?downloaded=true only keeps models whose weights are on the PC.
-    let (status, body) = call(&app, "GET", "/v1/models?all=true&downloaded=true", None, None).await;
+    let (status, body) = call(
+        &app,
+        "GET",
+        "/v1/models?all=true&downloaded=true",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body["data"].as_array().unwrap().is_empty());
 
@@ -222,6 +229,70 @@ async fn v1_validates_parameters_and_model() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["param"], "response_format");
+
+    // Empty `messages` violates the OpenAPI `minItems: 1` constraint.
+    let (status, body) = chat(json!({ "model": "mock-model", "messages": [] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["param"], "messages");
+
+    // `tool_choice` other than `"none"` needs a tool engine.
+    let (status, body) = chat(json!({
+        "model": "mock-model",
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tool_choice": "required"
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["param"], "tool_choice");
+
+    // OpenAPI no-op defaults pass validation and reach placement (503 with no worker).
+    for body in [json!({
+        "model": "mock-model",
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [],
+        "tool_choice": "none",
+        "response_format": { "type": "text" },
+        "seed": -42
+    })] {
+        let (status, body) = chat(body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "no_worker");
+    }
+
+    // Schema/type mismatches are reported as structured OpenAI 400 errors,
+    // not Axum's plain-text 422.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/embeddings",
+        None,
+        Some(json!({ "model": "mock-model", "input": "hi", "encoding_format": "hex" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/embeddings",
+        None,
+        Some(json!({ "model": "mock-model", "input": [1, 2, 3] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["param"], "input");
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/completions",
+        None,
+        Some(json!({ "model": "mock-model", "prompt": [[1, 2], [3]] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["param"], "prompt");
 
     let (status, body) =
         chat(json!({ "model": "nope", "messages": [{ "role": "user", "content": "hi" }] })).await;

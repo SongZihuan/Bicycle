@@ -49,6 +49,13 @@
 - 两者存在且请求只带一条新消息时，路由端自动回放历史；`user` 仍可作为旧式亲和键。
 - `top_k`、`repeat_penalty`：llama.cpp 风格采样扩展。
 
+`/v1/chat/completions` 与 [OpenAI OpenAPI 规范](https://github.com/openai/openai-openapi) 对齐的细节：
+
+- `messages` 至少包含一条消息（`minItems: 1`）；`seed` 接受有符号 64 位整数（`int64`）。
+- 接受客户端常用的无操作默认值：`response_format: {"type": "text"}`、`tools: []`、`tool_choice: "none"`；非空 `tools` 或其他 `tool_choice` 返回 400 `unsupported_parameter`。
+- `stream_options.include_usage: true` 时，中间 chunk 显式携带 `"usage": null`，顺序为 finish chunk → usage-only chunk（`choices: []`）→ `data: [DONE]`；SSE 流启用了 keep-alive 注释帧。
+- JSON 语法错误、字段类型/枚举值不匹配返回结构化 400（`code: "invalid_json"` / `"invalid_parameter"`），Content-Type 非 JSON 返回 415。
+
 以下 OpenAI 端点有路由但返回结构化 501（`code: "not_supported"`），因为 worker 只跑文本生成 GGUF 模型：`/v1/images/generations`、`/v1/images/edits`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/images/variations`、`/v1/moderations`。
 
 ### 2.2 `/v1/responses` 与 `/v1/completions`
@@ -61,7 +68,7 @@
 - `tools` / `tool_choice` 明确拒绝（400）；`session_id`（Bicycle 扩展）与会话持久化语义同 `/v1/chat/completions`。
 - 未实现：reasoning、background、encrypted `store`、function calling。
 
-**legacy completions**（`POST /v1/completions`）：`prompt`（单字符串；批量数组与 `n>1` 拒绝）包装为单条 user 消息走聊天管线——**包括模型的 chat template**，不是真正的裸补全（worker 协议无法表达）；响应为标准 `text_completion` 形状，支持 SSE 流式。
+**legacy completions**（`POST /v1/completions`）：`prompt`（单字符串；批量数组与 `n>1` 拒绝）包装为单条 user 消息走聊天管线——**包括模型的 chat template**，不是真正的裸补全（worker 协议无法表达）；响应为标准 `text_completion` 形状，支持 SSE 流式（含 `stream_options.include_usage`、SSE keep-alive）。OpenAPI 中的 token ID 数组 `prompt`、`best_of > 1`、`echo: true` 返回 400 `unsupported_parameter`。
 
 ### 2.3 `/v1/messages`：Anthropic 兼容面
 
@@ -85,12 +92,14 @@
 
 `POST /v1/embeddings` 实现 [OpenAI Embeddings API](https://platform.openai.com/docs/api-reference/embeddings)：
 
-- `input`：单条字符串或非空字符串数组，批量输入一次性下发、按序返回。
-- `encoding_format`：`"float"`（默认）或 `"base64"`（f32 小端字节的 base64，与 OpenAI 线格式一致）；其他值 400。
+- `input`：非空单条字符串或非空字符串数组，批量输入一次性下发、按序返回；空字符串与 token ID 数组输入返回 400。
+- `encoding_format`：`"float"`（默认）或 `"base64"`（f32 小端字节的 base64，与 OpenAI 线格式一致）；其他值返回结构化 400（`code: "invalid_parameter"`）。
 - `dimensions`：作为上限截断更长的向量（不补零）。
 - `user`：接受并忽略。
 - 响应为标准 `list` 形状：`data: [{object: "embedding", index, embedding}]` + `usage: {prompt_tokens, total_tokens}`。
 - worker 需要模型支持嵌入（llama.cpp 引擎按模型的 pooling 类型取序列向量，NONE 时取末 token 向量）；引擎不支持时返回结构化错误。无需会话状态， embedding 请求之间不共享 KV。
+
+协议层与路由层测试直接引入 `async-openai = "0.43.0"`（仅按需启用 types / client feature）做双向线格式校验：既验证 `async-openai` 构造的请求可被解析，也通过真实的 `async_openai::Client`（见 `crates/router/tests/openai_sdk_e2e.rs`）跑通 models、chat/completions、completions 与 embeddings 的非流式和 SSE 流式调用。
 
 ### 2.5 `/control`：桌面端控制面
 
