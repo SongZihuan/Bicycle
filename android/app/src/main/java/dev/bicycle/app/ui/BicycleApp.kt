@@ -5,6 +5,11 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -152,9 +157,11 @@ fun BicycleApp() {
                                     }
                                 },
                                 icon = {
+                                    // The label below is announced already:
+                                    // a description here would read it twice.
                                     Icon(
                                         if (selected) destination.selectedIcon else destination.unselectedIcon,
-                                        contentDescription = destination.label,
+                                        contentDescription = null,
                                     )
                                 },
                                 label = { Text(destination.label) },
@@ -175,6 +182,12 @@ fun BicycleApp() {
             navController = navController,
             startDestination = Destination.Home.route,
             modifier = Modifier.padding(padding),
+            // Tabs cross-fade: a directional slide between peer tabs would
+            // imply an order they do not have.
+            enterTransition = { fadeIn(tween(200)) },
+            exitTransition = { fadeOut(tween(150)) },
+            popEnterTransition = { fadeIn(tween(200)) },
+            popExitTransition = { fadeOut(tween(150)) },
         ) {
             composable(Destination.Home.route) {
                 HomeScreen(onOpenConnect = { navController.navigate(ROUTE_CONNECT) })
@@ -187,7 +200,18 @@ fun BicycleApp() {
                     onOpenModels = { navController.navigate(Destination.Models.route) },
                 )
             }
-            composable(ROUTE_CONNECT) {
+            // The pairing flow is a detail page: slide it in from the edge.
+            composable(
+                ROUTE_CONNECT,
+                enterTransition = {
+                    slideInHorizontally(tween(260)) { it / 4 } + fadeIn(tween(260))
+                },
+                exitTransition = { fadeOut(tween(150)) },
+                popEnterTransition = { fadeIn(tween(200)) },
+                popExitTransition = {
+                    slideOutHorizontally(tween(220)) { it / 4 } + fadeOut(tween(220))
+                },
+            ) {
                 ConnectScreen(onDone = { navController.popBackStack() })
             }
         }

@@ -162,6 +162,15 @@ fun SettingsScreen(
         ActivityResultContracts.RequestPermission(),
     ) { epoch++ }
 
+    /** Applies the auto-start preference now, not only at the next launch. */
+    fun setAutoStart(enabled: Boolean) {
+        autoStart = enabled
+        store.autoStart = enabled
+        if (enabled && store.paired && !WorkerService.running) {
+            WorkerService.start(context)
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -212,17 +221,13 @@ fun SettingsScreen(
                 icon = Icons.Filled.PowerSettingsNew,
                 title = "自动启动服务",
                 subtitle = "打开 App 或开机后自动运行并连接路由端",
+                // The whole row toggles, not only the small switch.
+                onClick = { setAutoStart(!autoStart) },
+                showChevron = false,
                 trailing = {
                     Switch(
                         checked = autoStart,
-                        onCheckedChange = { enabled ->
-                            autoStart = enabled
-                            store.autoStart = enabled
-                            // Turning it on applies now, not only at the next launch.
-                            if (enabled && store.paired && !WorkerService.running) {
-                                WorkerService.start(context)
-                            }
-                        },
+                        onCheckedChange = { setAutoStart(it) },
                     )
                 },
             )
@@ -269,7 +274,11 @@ fun SettingsScreen(
             )
         }
 
-        SectionCard("模型优化", icon = Icons.Filled.Tune) {
+        SectionCard(
+            "模型优化",
+            icon = Icons.Filled.Tune,
+            trailing = { if (engineDirty) StatusChip("未保存", Tone.Warn) },
+        ) {
             Text(
                 "保存在本机，每次加载模型时应用，重启 App 后仍然有效。",
                 style = MaterialTheme.typography.bodySmall,
@@ -447,6 +456,9 @@ private fun PermissionRow(
         icon = icon,
         title = title,
         subtitle = detail,
+        // Tapping anywhere on the row opens the same settings as the button.
+        onClick = if (granted) null else onAction,
+        showChevron = false,
         trailing = {
             if (granted) {
                 StatusChip("已允许", Tone.Ok)

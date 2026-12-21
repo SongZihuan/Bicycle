@@ -1,9 +1,15 @@
 package dev.bicycle.app.ui.screens
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -103,6 +109,7 @@ fun HomeScreen(onOpenConnect: () -> Unit, modifier: Modifier = Modifier) {
 }
 
 /** Router link summary; tapping it opens the pairing page. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ConnectionHero(status: WorkerStatus, onOpenConnect: () -> Unit) {
     val headline = when {
@@ -132,11 +139,18 @@ private fun ConnectionHero(status: WorkerStatus, onOpenConnect: () -> Unit) {
         status.paired -> "已停止" to Tone.Neutral
         else -> "未配对" to Tone.Neutral
     }
+    val dotColor by animateColorAsState(
+        targetValue = connectionColor(status),
+        animationSpec = tween(300),
+        label = "connection-dot",
+    )
     ElevatedCard(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenConnect),
     ) {
         Column(
-            Modifier.padding(18.dp),
+            // Diagnostics appear and disappear with the link state: animate
+            // the height so the page below does not jump.
+            Modifier.padding(18.dp).animateContentSize(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
@@ -161,13 +175,21 @@ private fun ConnectionHero(status: WorkerStatus, onOpenConnect: () -> Unit) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        StatusDot(connectionColor(status))
-                        Text(
-                            headline,
-                            style = MaterialTheme.typography.titleLarge,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        StatusDot(dotColor)
+                        // Fade between states (连接中 -> 已连接) instead of
+                        // swapping the text abruptly.
+                        Crossfade(
+                            targetState = headline,
+                            animationSpec = tween(180),
+                            label = "headline",
+                        ) { text ->
+                            Text(
+                                text,
+                                style = MaterialTheme.typography.titleLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     Text(
                         detail,
@@ -183,9 +205,10 @@ private fun ConnectionHero(status: WorkerStatus, onOpenConnect: () -> Unit) {
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Row(
+            // Wraps instead of clipping on narrow screens or with large fonts.
+            FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 StatusChip(chip.first, chip.second)
                 if (status.online) {

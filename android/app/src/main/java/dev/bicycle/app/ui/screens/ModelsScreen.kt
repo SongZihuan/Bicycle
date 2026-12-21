@@ -1,5 +1,6 @@
 package dev.bicycle.app.ui.screens
 
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -8,10 +9,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
@@ -20,6 +24,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -27,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,6 +45,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -66,11 +74,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** 模型: synced models, storage usage and the active model. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ModelsScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val status by WorkerState.status.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
     var snapshot by remember { mutableStateOf(ModelSnapshot()) }
     var loading by remember { mutableStateOf(true) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -96,6 +106,7 @@ fun ModelsScreen(modifier: Modifier = Modifier) {
     // state.json lives on disk: parse it off the main thread so a big
     // catalog never stalls the first frame or a scroll.
     fun reload() {
+        loading = true
         scope.launch {
             val next = withContext(Dispatchers.IO) { ModelCatalog.load(context) }
             snapshot = next
@@ -107,115 +118,120 @@ fun ModelsScreen(modifier: Modifier = Modifier) {
     // Reload when a sync starts, finishes or fails.
     LaunchedEffect(status.sync?.phase, status.serviceRunning) { reload() }
 
-    LazyColumn(
+    // Pull down to refresh the on-disk catalog, like any list screen.
+    PullToRefreshBox(
+        isRefreshing = loading,
+        onRefresh = { reload() },
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item { PageTitle("模型", "本机模型与存储") }
-        item {
-            StorageCard(
-                used = snapshot.usedBytes,
-                free = snapshot.freeBytes,
-                quota = snapshot.quotaBytes,
-                installed = snapshot.models.count { it.installed },
-                total = snapshot.models.size,
-            )
-        }
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().imePadding(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item { PageTitle("模型", "本机模型与存储") }
+            item {
+                StorageCard(
+                    used = snapshot.usedBytes,
+                    free = snapshot.freeBytes,
+                    quota = snapshot.quotaBytes,
+                    installed = snapshot.models.count { it.installed },
+                    total = snapshot.models.size,
+                )
+            }
 
-        status.sync?.let { sync ->
-            item { SyncCard(sync) }
-        }
+            status.sync?.let { sync ->
+                item { SyncCard(sync) }
+            }
 
-        item {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = { Text("搜索模型名称、系列或量化…") },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                trailingIcon = {
-                    if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }) {
-                            Icon(Icons.Filled.Close, contentDescription = "清空搜索")
+            item {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("搜索模型名称、系列或量化…") },
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (query.isNotEmpty()) {
+                            IconButton(onClick = { query = "" }) {
+                                Icon(Icons.Filled.Close, contentDescription = "清空搜索")
+                            }
                         }
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "本地模型",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (snapshot.models.isNotEmpty()) {
+                        StatusChip("${snapshot.models.size} 个", Tone.Neutral)
                     }
-                },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "本地模型",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.weight(1f),
-                )
-                if (snapshot.models.isNotEmpty()) {
-                    StatusChip("${snapshot.models.size} 个", Tone.Neutral)
-                }
-                IconButton(onClick = { reload() }, enabled = !loading) {
-                    Icon(Icons.Filled.Refresh, contentDescription = "刷新模型列表")
+                    IconButton(onClick = { reload() }, enabled = !loading) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "刷新模型列表")
+                    }
                 }
             }
-        }
 
-        if (loading) {
-            item {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (!loading && visibleModels.isEmpty()) {
+                item {
+                    EmptyState(
+                        title = if (needle.isEmpty()) "还没有模型" else "没有匹配的模型",
+                        detail = if (needle.isEmpty()) {
+                            "在 PC 端为这台手机选择模型后，会自动同步到这里。"
+                        } else {
+                            "换个关键词试试，或清空搜索。"
+                        },
+                    )
+                }
+            } else {
+                items(visibleModels, key = { it.id }) { model ->
+                    ModelCard(
+                        modifier = Modifier.animateItem(),
+                        model = model,
+                        active = model.id == activeModel,
+                        isDefault = model.id == defaultModel,
+                        onToggleDefault = {
+                            val next = if (defaultModel == model.id) "" else model.id
+                            prefs.defaultModel = next
+                            defaultModel = next
+                            if (WorkerService.running) {
+                                // The default is read at session start and
+                                // reported to the router in Hello: reconnect
+                                // so it applies.
+                                WorkerService.restart(context)
+                            }
+                            UiMessages.show(
+                                when {
+                                    next.isEmpty() -> "已取消默认模型"
+                                    WorkerService.running -> "已设为默认：$next，正在重新连接"
+                                    else -> "已设为默认：$next"
+                                },
+                            )
+                        },
+                    )
+                }
             }
-        }
 
-        if (!loading && visibleModels.isEmpty()) {
-            item {
-                EmptyState(
-                    title = if (needle.isEmpty()) "还没有模型" else "没有匹配的模型",
-                    detail = if (needle.isEmpty()) {
-                        "在 PC 端为这台手机选择模型后，会自动同步到这里。"
-                    } else {
-                        "换个关键词试试，或清空搜索。"
-                    },
-                )
-            }
-        } else {
-            items(visibleModels, key = { it.id }) { model ->
-                ModelCard(
-                    model = model,
-                    active = model.id == activeModel,
-                    isDefault = model.id == defaultModel,
-                    onToggleDefault = {
-                        val next = if (defaultModel == model.id) "" else model.id
-                        prefs.defaultModel = next
-                        defaultModel = next
-                        if (WorkerService.running) {
-                            // The default is read at session start and reported
-                            // to the router in Hello: reconnect so it applies.
-                            WorkerService.restart(context)
-                        }
-                        UiMessages.show(
-                            when {
-                                next.isEmpty() -> "已取消默认模型"
-                                WorkerService.running -> "已设为默认：$next，正在重新连接"
-                                else -> "已设为默认：$next"
-                            },
-                        )
-                    },
-                )
-            }
-        }
-
-        if (snapshot.models.isNotEmpty()) {
-            item {
-                Text(
-                    "共 ${snapshot.models.size} 个本地模型 · 支持 GGUF 格式，由 PC 端仓库同步",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 4.dp),
-                )
+            if (snapshot.models.isNotEmpty()) {
+                item {
+                    Text(
+                        "共 ${snapshot.models.size} 个本地模型 · 支持 GGUF 格式，由 PC 端仓库同步",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
+                }
             }
         }
     }
@@ -303,6 +319,7 @@ private fun ModelCard(
     active: Boolean,
     isDefault: Boolean,
     onToggleDefault: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val profile = remember(model.id) { profileOf(model.id) }
     val meta = listOfNotNull(
@@ -322,7 +339,23 @@ private fun ModelCard(
         else -> model.state to Tone.Neutral
     }
 
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+    ElevatedCard(
+        modifier = modifier
+            .fillMaxWidth()
+            // The model in memory gets an outline: "当前" is easy to miss
+            // when scrolling a long list.
+            .then(
+                if (active) {
+                    Modifier.border(
+                        1.dp,
+                        MaterialTheme.colorScheme.primary,
+                        RoundedCornerShape(12.dp),
+                    )
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,

@@ -1,5 +1,7 @@
 package dev.bicycle.app.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -35,6 +37,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -80,7 +84,7 @@ enum class Tone { Neutral, Brand, Ok, Warn, Error }
 @Composable
 fun StatusChip(text: String, tone: Tone, modifier: Modifier = Modifier) {
     val dark = isSystemInDarkTheme()
-    val (container, content) = when (tone) {
+    val (containerTarget, contentTarget) = when (tone) {
         Tone.Neutral -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
         Tone.Brand -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
         Tone.Ok ->
@@ -91,6 +95,9 @@ fun StatusChip(text: String, tone: Tone, modifier: Modifier = Modifier) {
             else Color(0xFFFFF0C2) to Color(0xFF6B4E00)
         Tone.Error -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
     }
+    // Tone changes (连接中 -> 已连接) fade instead of snapping.
+    val container by animateColorAsState(containerTarget, label = "chip-container")
+    val content by animateColorAsState(contentTarget, label = "chip-content")
     Text(
         text = text,
         color = content,
@@ -119,7 +126,9 @@ fun SectionCard(
 ) {
     ElevatedCard(modifier = modifier.fillMaxWidth()) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            // Progress, diagnostics and sync details appear in place: animate
+            // the height change so the page does not jump.
+            modifier = Modifier.padding(16.dp).animateContentSize(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (title != null) {
@@ -214,6 +223,9 @@ fun SettingsRow(
     modifier: Modifier = Modifier,
     subtitle: String? = null,
     onClick: (() -> Unit)? = null,
+    // Rows whose trailing slot is a control (switch, button) should not also
+    // show the "navigates somewhere" chevron.
+    showChevron: Boolean = onClick != null,
     trailing: (@Composable RowScope.() -> Unit)? = null,
 ) {
     Row(
@@ -237,7 +249,7 @@ fun SettingsRow(
             }
         }
         trailing?.invoke(this)
-        if (onClick != null) {
+        if (showChevron) {
             Icon(
                 Icons.Filled.ChevronRight,
                 contentDescription = null,
@@ -408,13 +420,21 @@ fun ConfirmDialog(
     dismissLabel: String = "取消",
     destructive: Boolean = false,
 ) {
+    val haptics = LocalHapticFeedback.current
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = { Text(text) },
         confirmButton = {
             TextButton(
-                onClick = onConfirm,
+                onClick = {
+                    // Destructive confirms get a short haptic so the tap is
+                    // felt even when the dialog closes instantly.
+                    if (destructive) {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    }
+                    onConfirm()
+                },
                 colors = if (destructive) {
                     ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
                 } else {

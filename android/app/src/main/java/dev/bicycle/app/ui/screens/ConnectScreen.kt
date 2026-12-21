@@ -64,6 +64,7 @@ import dev.bicycle.app.state.AppLog
 import dev.bicycle.app.state.WorkerState
 import dev.bicycle.app.state.WorkerStatus
 import dev.bicycle.app.ui.UiMessages
+import dev.bicycle.app.ui.components.ConfirmDialog
 import dev.bicycle.app.ui.components.InfoRow
 import dev.bicycle.app.ui.components.LeadingIcon
 import dev.bicycle.app.ui.components.LinkDiagnostics
@@ -340,6 +341,8 @@ private fun ConnectionCard(
     onReconnect: () -> Unit,
     onStop: () -> Unit,
 ) {
+    // Stopping interrupts work in flight: confirm it like the 概览 page does.
+    var confirmStop by remember { mutableStateOf(false) }
     SectionCard("当前连接", icon = Icons.Filled.Link) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("状态", style = MaterialTheme.typography.bodyMedium)
@@ -371,7 +374,10 @@ private fun ConnectionCard(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             when {
                 status.serviceRunning -> {
-                    OutlinedButton(onClick = onStop, modifier = Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = { confirmStop = true },
+                        modifier = Modifier.weight(1f),
+                    ) {
                         Text("断开")
                     }
                     Button(onClick = onReconnect, modifier = Modifier.weight(1f)) {
@@ -383,6 +389,20 @@ private fun ConnectionCard(
                 }
             }
         }
+    }
+
+    if (confirmStop) {
+        ConfirmDialog(
+            title = "断开连接？",
+            text = "正在进行的生成会中断，手机将不再接受 PC 的推理请求，直到重新启动服务。",
+            confirmLabel = "断开",
+            destructive = true,
+            onConfirm = {
+                confirmStop = false
+                onStop()
+            },
+            onDismiss = { confirmStop = false },
+        )
     }
 }
 
