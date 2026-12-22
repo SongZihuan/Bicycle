@@ -7,6 +7,10 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use axum_extra::{
+    TypedHeader, headers::Authorization, headers::authorization::Bearer,
+    typed_header::TypedHeaderRejection,
+};
 
 use crate::{
     api::{RouterError, errors::openai_error},
@@ -24,6 +28,7 @@ use crate::{
 /// configured the API stays open (development mode).
 pub async fn require_api_key(
     State(state): State<AppState>,
+    bearer: Result<TypedHeader<Authorization<Bearer>>, TypedHeaderRejection>,
     headers: HeaderMap,
     request: Request,
     next: Next,
@@ -34,7 +39,10 @@ pub async fn require_api_key(
         .key
         .as_deref()
         .or(state.config.auth_token.as_deref());
-    let provided = provided_token(&headers);
+    // A missing or non-Bearer `Authorization` header falls back to `api-key` /
+    // `x-api-key` (and ultimately 401) rather than failing extractor decoding.
+    let bearer = bearer.ok();
+    let provided = provided_token(bearer.as_ref().map(|auth| auth.token()), &headers);
 
     let mut principal = None;
     if let Some(token) = provided {
@@ -76,21 +84,15 @@ pub async fn require_api_key(
     Ok(next.run(request).await)
 }
 
-/// Bearer token from `Authorization`, the Azure-style `api-key` header, or the
-/// Anthropic `x-api-key` header.
-fn provided_token(headers: &HeaderMap) -> Option<&str> {
-    if let Some(authorization) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        && let Some((scheme, token)) = authorization.split_once(' ')
-        && scheme.eq_ignore_ascii_case("bearer")
-    {
-        return Some(token);
-    }
-    headers
-        .get("api-key")
-        .or_else(|| headers.get("x-api-key"))
-        .and_then(|value| value.to_str().ok())
+/// Bearer token (decoded by [`TypedHeader`]), the Azure-style `api-key` header,
+/// or the Anthropic `x-api-key` header.
+fn provided_token<'a>(bearer: Option<&'a str>, headers: &'a HeaderMap) -> Option<&'a str> {
+    bearer.or_else(|| {
+        headers
+            .get("api-key")
+            .or_else(|| headers.get("x-api-key"))
+            .and_then(|value| value.to_str().ok())
+    })
 }
 
 pub fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), RouterError> {

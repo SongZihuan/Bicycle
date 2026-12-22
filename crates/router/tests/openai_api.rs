@@ -153,6 +153,38 @@ async fn v1_requires_api_key() {
 }
 
 #[tokio::test]
+async fn v1_accepts_typed_bearer_and_fallback_key_headers() {
+    let dir = temp_dir("auth-headers");
+    let mut app_state = state(&dir).await;
+    Arc::get_mut(&mut app_state.config).unwrap().api.key = Some("sk-test".into());
+    let app = build_router(app_state);
+
+    let get_with = |headers: &[(&str, &str)]| {
+        let mut builder = Request::builder().method("GET").uri("/v1/models?all=true");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(Body::empty()).unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+
+    // Bearer scheme is case-insensitive.
+    assert_eq!(
+        get_with(&[("authorization", "bearer sk-test")]).await,
+        StatusCode::OK
+    );
+    // Non-Bearer Authorization does not block the `api-key` / `x-api-key` fallback.
+    assert_eq!(
+        get_with(&[("authorization", "Basic abc"), ("api-key", "sk-test")]).await,
+        StatusCode::OK
+    );
+    assert_eq!(get_with(&[("x-api-key", "sk-test")]).await, StatusCode::OK);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn v1_falls_back_to_auth_token() {
     let dir = temp_dir("fallback");
     let mut app_state = state(&dir).await;

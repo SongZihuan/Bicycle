@@ -2,10 +2,11 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use axum_extra::extract::Query;
 use bicycle_protocol::openai::{Model, ModelList};
 
 use crate::{api::errors::openai_error, state::AppState};

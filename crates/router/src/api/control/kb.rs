@@ -2,9 +2,10 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::HeaderMap,
 };
+use axum_extra::extract::Query;
 
 use crate::{
     api::{RouterError, auth::authorize},

@@ -7,10 +7,11 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use axum_extra::extract::Query;
 use bicycle_protocol::openai::{
     Conversation, ConversationCreateRequest, ConversationDeleted, ConversationItem,
     ConversationItemInput, ConversationList, ConversationUpdateRequest, ErrorResponse, ItemContent,

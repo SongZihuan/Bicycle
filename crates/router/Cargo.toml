@@ -15,6 +15,7 @@ local-worker = ["dep:bicycle-worker-core", "dep:bicycle-worker-llama"]
 [dependencies]
 anyhow = { workspace = true }
 axum = { workspace = true }
+axum-extra = { workspace = true }
 bicycle-protocol = { workspace = true }
 bicycle-worker-core = { path = "../worker-core", optional = true }
 bicycle-worker-llama = { path = "../worker-llama", optional = true }

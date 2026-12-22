@@ -8,10 +8,11 @@ use std::convert::Infallible;
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::sse::{Event, Sse},
 };
+use axum_extra::extract::Query;
 use serde::{Deserialize, Serialize};
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 

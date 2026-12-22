@@ -8,9 +8,10 @@ use std::path::PathBuf;
 
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
 };
+use axum_extra::extract::Query;
 use serde::{Deserialize, Serialize};
 
 use crate::{

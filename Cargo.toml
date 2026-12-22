@@ -22,6 +22,7 @@ license = "MIT OR Apache-2.0"
 anyhow = "1"
 async-openai = { version = "0.43.0", default-features = false }
 axum = "0.8"
+axum-extra = { version = "0.12", default-features = false, features = ["query", "typed-header"] }
 base64 = "0.22"
 hex = "0.4.3"
 jiff = "1"
@@ -45,9 +46,9 @@ prost = "0.14"
 tonic = { version = "0.14", features = ["tls-ring"] }
 tonic-prost = "0.14"
 tokio-stream = { version = "0.1", features = ["sync", "net"] }
-tower = { version = "0.5" }
+tower = { version = "0.5", features = ["util"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6", features = ["catch-panic", "compression-gzip", "cors", "request-id", "sensitive-headers", "trace"] }
 tauri = { version = "2", features = [] }
 tauri-build = "2"
 # TLS: ring is the single crypto provider across the workspace.
