@@ -265,6 +265,7 @@ fn ui_routes() -> Router<AppState> {
             get(kb_api::list_documents).post(kb_api::add_document),
         )
         .route("/control/kb/collections/{id}/search", post(kb_api::search))
+        .route("/control/kb/query", post(kb_api::console_query))
         .route(
             "/control/kb/documents/{id}/chunks",
             get(kb_api::list_chunks),

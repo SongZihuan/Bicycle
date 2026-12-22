@@ -316,6 +316,41 @@ async fn ingest_search_and_answer_with_citations() {
     assert_eq!(citations[0]["document_name"], "员工手册.md");
     assert!(citations[0]["text"].as_str().unwrap().contains("年假"));
 
+    // The desktop console reaches the same answer with the pairing token.
+    let (status, console_answer) = call(
+        &app,
+        "POST",
+        "/control/kb/query",
+        Some(token),
+        Some(json!({
+            "model": MODEL,
+            "collection_id": collection_id,
+            "query": "年假有几天",
+            "top_k": 2
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{console_answer}");
+    assert_eq!(console_answer["answer"], "Hello from mock!");
+    assert_eq!(
+        console_answer["citations"].as_array().unwrap().len(),
+        retrieved
+    );
+    // …and it is still guarded by the pairing token.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/control/kb/query",
+        None,
+        Some(json!({
+            "model": MODEL,
+            "collection_id": collection_id,
+            "query": "年假有几天"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
     // Unknown collection and empty query are structured errors.
     let (status, _) = call(
         &app,

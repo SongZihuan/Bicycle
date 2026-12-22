@@ -3980,3 +3980,70 @@ tbody tr:last-child td {
   padding: 2px 4px;
   font-size: 11px;
 }
+
+.kb-ask {
+  display: flex;
+  gap: 8px;
+}
+
+.kb-ask select {
+  max-width: 220px;
+}
+
+.kb-ask input {
+  flex: 1;
+  min-width: 0;
+}
+
+.kb-answer {
+  padding: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.kb-answer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.kb-answer-body {
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.kb-citations {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+}
+
+.kb-citation {
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+
+.kb-citation-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 0;
+  color: inherit;
+  text-align: left;
+  background: transparent;
+  border: none;
+}
+
+.kb-citation-head .badge {
+  max-width: 80%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kb-citation-head .muted {
+  margin-left: auto;
+}

@@ -9,9 +9,17 @@ import {
   fetchKbChunks,
   fetchKbCollections,
   fetchKbDocuments,
+  queryKb,
   searchKb,
 } from "../api";
-import type { KbChunk, KbChunkHit, KbCollection, KbDocument } from "../types";
+import type {
+  KbChunk,
+  KbChunkHit,
+  KbCollection,
+  KbDocument,
+  KbQueryResponse,
+} from "../types";
+import { Markdown } from "./chat/Markdown";
 import { Icon } from "./Icon";
 import { useToast } from "./Toast";
 
@@ -40,6 +48,13 @@ export function Knowledge({ models }: { models: string[] }) {
   /** Query behind the current hits; `null` before the first search. */
   const [searched, setSearched] = useState<string | null>(null);
   const [topK, setTopK] = useState(4);
+  /** Citation-backed Q&A over the selected collection. */
+  const [askModel, setAskModel] = useState(models[0] ?? "");
+  const [question, setQuestion] = useState("");
+  const [answer, setAnswer] = useState<KbQueryResponse | null>(null);
+  const [asking, setAsking] = useState(false);
+  const [askMs, setAskMs] = useState<number | null>(null);
+  const [openCitation, setOpenCitation] = useState<number | null>(null);
   /** Document whose stored chunks are expanded, and those chunks. */
   const [openDoc, setOpenDoc] = useState<string | null>(null);
   const [chunks, setChunks] = useState<KbChunk[]>([]);
@@ -89,11 +104,19 @@ export function Knowledge({ models }: { models: string[] }) {
     else setDocuments([]);
     setHits([]);
     setSearched(null);
+    setAnswer(null);
+    setQuestion("");
+    setAskMs(null);
+    setOpenCitation(null);
   }, [selectedId, loadDocuments]);
 
   useEffect(() => {
     if (!embeddingModel && models.length > 0) setEmbeddingModel(models[0]);
   }, [models, embeddingModel]);
+
+  useEffect(() => {
+    if (!askModel && models.length > 0) setAskModel(models[0]);
+  }, [models, askModel]);
 
   // Reopen the collection from the last visit, once the list is loaded.
   useEffect(() => {
@@ -209,6 +232,23 @@ export function Knowledge({ models }: { models: string[] }) {
       setHits(result.hits);
       setSearched(query.trim());
     });
+
+  async function ask() {
+    if (!selected || !question.trim() || !askModel) return;
+    setAsking(true);
+    setError(null);
+    setOpenCitation(null);
+    const started = performance.now();
+    try {
+      setAnswer(await queryKb(selected.id, askModel, question.trim(), topK));
+      setAskMs(performance.now() - started);
+    } catch (err) {
+      setError(errorText(err));
+      setAnswer(null);
+    } finally {
+      setAsking(false);
+    }
+  }
 
   async function readFile(file: File | undefined) {
     if (!file) return;
@@ -373,6 +413,111 @@ export function Knowledge({ models }: { models: string[] }) {
                 <span className="badge">{selected.document_count} 文档</span>
                 <span className="badge">{selected.chunk_count} 块</span>
               </div>
+            </div>
+
+            <div className="kb-section">
+              <div className="kb-section-head">
+                <strong>问答</strong>
+                <span className="muted tiny">只依据该集合的检索结果回答，并给出引用</span>
+              </div>
+              <div className="kb-ask">
+                <select
+                  value={askModel}
+                  onChange={(event) => setAskModel(event.target.value)}
+                  title="回答使用的聊天模型"
+                >
+                  {models.length === 0 && <option value="">没有可用模型</option>}
+                  {models.map((model) => (
+                    <option key={model} value={model}>
+                      {model}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  placeholder="针对这个集合提问，如：年假有几天？"
+                  value={question}
+                  onChange={(event) => setQuestion(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void ask();
+                  }}
+                />
+                <button
+                  className="small"
+                  onClick={() => void ask()}
+                  disabled={asking || !question.trim() || !askModel}
+                >
+                  <Icon name="send" size={13} />
+                  {asking ? "回答中…" : "提问"}
+                </button>
+              </div>
+              {answer && (
+                <div className="kb-answer">
+                  <div className="kb-answer-head">
+                    <span className="badge">{answer.model}</span>
+                    {answer.usage && (
+                      <span className="muted tiny">
+                        {answer.usage.prompt_tokens} + {answer.usage.completion_tokens} tokens
+                      </span>
+                    )}
+                    {askMs != null && (
+                      <span className="muted tiny">{(askMs / 1000).toFixed(2)} s</span>
+                    )}
+                    <button
+                      className="icon-btn"
+                      title="复制回答"
+                      style={{ marginLeft: "auto" }}
+                      onClick={() => void copyChunk(answer.answer)}
+                    >
+                      <Icon name="copy" size={12} />
+                    </button>
+                  </div>
+                  <div className="kb-answer-body">
+                    {answer.answer.trim() ? (
+                      <Markdown text={answer.answer} />
+                    ) : (
+                      <p className="muted">没有检索到相关内容。</p>
+                    )}
+                  </div>
+                  {answer.citations.length > 0 && (
+                    <div className="kb-citations">
+                      {answer.citations.map((citation) => (
+                        <div
+                          key={`${citation.index}-${citation.chunk_id}`}
+                          className="kb-citation"
+                        >
+                          <button
+                            className="kb-citation-head"
+                            onClick={() =>
+                              setOpenCitation(
+                                openCitation === citation.index ? null : citation.index,
+                              )
+                            }
+                          >
+                            <span className="badge">
+                              [{citation.index}] {citation.document_name} · 片段{" "}
+                              {citation.chunk_index}
+                            </span>
+                            <span className="muted tiny">
+                              score {citation.score.toFixed(3)}
+                            </span>
+                            <Icon
+                              name={
+                                openCitation === citation.index
+                                  ? "chevronDown"
+                                  : "chevronRight"
+                              }
+                              size={12}
+                            />
+                          </button>
+                          {openCitation === citation.index && (
+                            <div className="kb-hit-text">{citation.text}</div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="kb-section">

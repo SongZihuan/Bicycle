@@ -349,3 +349,21 @@ export interface KbChunk {
   text: string;
   dims: number;
 }
+
+/** One retrieved source backing a knowledge-base answer. */
+export interface KbCitation {
+  index: number;
+  chunk_id: number;
+  document_id: string;
+  document_name: string;
+  chunk_index: number;
+  score: number;
+  text: string;
+}
+
+export interface KbQueryResponse {
+  answer: string;
+  citations: KbCitation[];
+  usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null;
+  model: string;
+}

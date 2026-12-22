@@ -289,6 +289,19 @@ pub async fn search(
 // /v1: answer with citations
 // ============================================================================
 
+/// `POST /control/kb/query`: the console's pairing-token variant of
+/// `/v1/kb/query`, so the desktop UI can ask questions without an API key.
+pub async fn console_query(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<KbQueryRequest>,
+) -> Response {
+    if let Err(response) = authorize(&state, &headers) {
+        return response;
+    }
+    query(State(state), Json(req)).await
+}
+
 /// `POST /v1/kb/query`: retrieve from a collection, answer with citations.
 pub async fn query(State(state): State<AppState>, Json(mut req): Json<KbQueryRequest>) -> Response {
     // `"model": "auto"` runs the routing policy before model validation.

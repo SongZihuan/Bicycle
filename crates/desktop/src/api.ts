@@ -13,6 +13,7 @@ import type {
   KbChunkHit,
   KbCollection,
   KbDocument,
+  KbQueryResponse,
   LogPage,
   Overview,
   PairingInfo,
@@ -495,3 +496,19 @@ export const fetchKbChunks = (documentId: string, limit = 200, offset = 0) =>
   controlFetch<KbChunk[]>(
     `/control/kb/documents/${encodeURIComponent(documentId)}/chunks?limit=${limit}&offset=${offset}`,
   );
+
+export const queryKb = (
+  collectionId: string,
+  model: string,
+  query: string,
+  topK = 4,
+) =>
+  controlFetch<KbQueryResponse>("/control/kb/query", {
+    method: "POST",
+    body: JSON.stringify({
+      model,
+      collection_id: collectionId,
+      query,
+      top_k: topK,
+    }),
+  });
