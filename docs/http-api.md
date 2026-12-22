@@ -32,8 +32,8 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/v1/models` | 当前可用的模型列表（在线设备已部署）；`?all=true` 返回全仓库，`?downloaded=true` 只保留 PC 已有权重 |
-| GET | `/v1/models/{model_id}` | 单个模型；不存在返回 `model_not_found` |
+| GET | `/v1/models` | 当前已加载的模型列表（在线设备内存中已加载的模型，设备上线/切换/卸载自动同步）；`?all=true` 返回全仓库，`?downloaded=true` 只保留 PC 已有权重 |
+| GET | `/v1/models/{model_id}` | 单个模型（默认仅返回在线设备已加载的模型，`?all=true` 可查全仓库）；不存在或未加载返回 `model_not_found` |
 | POST | `/v1/chat/completions` | 对话补全，支持 SSE 流式 |
 | POST | `/v1/responses` | [Responses API](https://platform.openai.com/docs/api-reference/responses) 文本子集，支持 SSE 流式（见 2.2） |
 | POST | `/v1/completions` | legacy 文本补全，支持 SSE 流式（见 2.2） |

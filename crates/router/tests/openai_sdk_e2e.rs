@@ -169,11 +169,10 @@ async fn async_openai_sdk_end_to_end() -> Result<(), OpenAIError> {
     let fixture = fixture("sdk").await;
     let client = &fixture.client;
 
-    // GET /v1/models
+    // GET /v1/models: the model is installed on the worker but not loaded yet.
     let models = client.models().list().await?;
     assert_eq!(models.object, "list");
-    assert_eq!(models.data.len(), 1);
-    assert_eq!(models.data[0].id, MODEL);
+    assert!(models.data.is_empty());
 
     // POST /v1/chat/completions (non-streaming, with OpenAPI default no-ops)
     let response = client
@@ -211,6 +210,11 @@ async fn async_openai_sdk_end_to_end() -> Result<(), OpenAIError> {
     let usage = response.usage.as_ref().unwrap();
     assert_eq!(usage.completion_tokens, 4);
     assert_eq!(usage.total_tokens, usage.prompt_tokens + 4);
+
+    // The chat request loaded the model, so now it is registered in /v1/models.
+    let models = client.models().list().await?;
+    assert_eq!(models.data.len(), 1);
+    assert_eq!(models.data[0].id, MODEL);
 
     // POST /v1/chat/completions (SSE stream with include_usage)
     let mut stream = client

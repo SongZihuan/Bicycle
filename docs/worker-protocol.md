@@ -489,7 +489,7 @@ crates/worker-core/src/
 
 ```
  axum HTTP (:8443)
-   ├── /v1/models            → ModelRepository
+   ├── /v1/models            → ConnectionManager(active_model) + ModelRepository
    ├── /v1/chat/completions  → SessionStore + Scheduler + ConnectionManager
    ├── /models/{id}/{file}   → ModelRepository（Range + device token）
    └── /control/*                → SSE 事件
@@ -532,7 +532,7 @@ struct PendingRequest {
 
 | 端点 | 行为 |
 |---|---|
-| `GET /v1/models` | 仓库模型 + 可选 worker 状态 |
+| `GET /v1/models` | 在线设备已加载的模型（来自 `DeviceStatus.active_model`）；`?all=true` 返回全仓库 |
 | `POST /v1/chat/completions` | 会话 → 调度 → Generate → SSE 或聚合 JSON |
 | `POST /v1/completions`（可选） | 同上，单 prompt |
 

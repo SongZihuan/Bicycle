@@ -1,5 +1,7 @@
 //! `GET /v1/models` and `GET /v1/models/{model_id}`.
 
+use std::collections::BTreeSet;
+
 use axum::{
     Json,
     extract::{Path, State},
@@ -13,17 +15,32 @@ use crate::{api::errors::openai_error, state::AppState};
 
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct ModelListQuery {
-    /// Return the whole repository instead of only usable models.
+    /// Return the whole repository instead of only loaded models.
     all: Option<bool>,
     /// Keep only models whose weights are present in the PC repository.
     downloaded: Option<bool>,
 }
 
-/// OpenAI-style model list backed by the repository.
+/// Models currently loaded in memory on connected workers.
 ///
-/// By default only models that can actually answer a request are listed:
-/// those installed on a connected worker (an inactive model is loaded on
-/// demand). `?all=true` restores the full repository list and
+/// Workers push `DeviceStatus` on connect and on every model switch, so this
+/// set follows the devices' live loaded state without a separate registry.
+async fn loaded_model_ids(state: &AppState) -> BTreeSet<String> {
+    state
+        .workers
+        .list()
+        .await
+        .into_iter()
+        .map(|status| status.active_model)
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+/// OpenAI-style model list of models loaded on connected workers.
+///
+/// By default only models currently loaded on a connected worker are listed:
+/// models merely installed on disk stay out until loaded, and disappear once
+/// unloaded or disconnected. `?all=true` restores the full repository list and
 /// `?downloaded=true` narrows any list to models whose file is on the PC.
 pub async fn list_models(
     State(state): State<AppState>,
@@ -32,14 +49,7 @@ pub async fn list_models(
     let available = if query.all == Some(true) {
         None
     } else {
-        let mut ids = std::collections::HashSet::new();
-        for status in state.workers.list().await {
-            ids.extend(status.installed_models);
-            if !status.active_model.is_empty() {
-                ids.insert(status.active_model);
-            }
-        }
-        Some(ids)
+        Some(loaded_model_ids(&state).await)
     };
 
     let models = state
@@ -54,13 +64,26 @@ pub async fn list_models(
 }
 
 /// `GET /v1/models/{model_id}`: one model, OpenAI shape.
-pub async fn get_model(State(state): State<AppState>, Path(model_id): Path<String>) -> Response {
-    match state.repo.get(&model_id) {
+///
+/// Like the list endpoint, a model is visible by default only while loaded on
+/// a connected worker; pass `?all=true` to look up any repository entry.
+pub async fn get_model(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+    Query(query): Query<ModelListQuery>,
+) -> Response {
+    let visible = query.all == Some(true) || loaded_model_ids(&state).await.contains(&model_id);
+    let message = if visible {
+        format!("The model `{model_id}` does not exist.")
+    } else {
+        format!("The model `{model_id}` is not loaded on any connected worker.")
+    };
+    match state.repo.get(&model_id).filter(|_| visible) {
         Some(model) => Json(Model::new(model.id, "bicycle", 0)).into_response(),
         None => openai_error(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            format!("The model `{model_id}` does not exist."),
+            message,
             Some("model"),
             Some("model_not_found"),
         ),

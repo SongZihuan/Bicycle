@@ -234,6 +234,70 @@ async fn v1_models_lists_only_usable_models_by_default() {
 }
 
 #[tokio::test]
+async fn v1_models_register_only_loaded_worker_models() {
+    use bicycle_protocol::v1::DeviceStatus;
+    use bicycle_router::control::worker_link::WorkerHandle;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = temp_dir("models-loaded-only");
+    write_model(&dir.join("repo"), "installed-not-loaded");
+    let state = state(&dir).await;
+    let workers = state.workers.clone();
+    let app = build_router(state);
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    workers
+        .register(
+            "phone-1".into(),
+            WorkerHandle {
+                tx,
+                status: DeviceStatus {
+                    device_id: "phone-1".into(),
+                    active_model: "mock-model".into(),
+                    installed_models: vec!["mock-model".into(), "installed-not-loaded".into()],
+                    ..DeviceStatus::default()
+                },
+                supports_embeddings: false,
+                default_sampling: None,
+                last_seen: std::time::Instant::now(),
+                pending: std::collections::HashMap::new(),
+                connection_id: 0,
+                cancel: CancellationToken::new(),
+            },
+        )
+        .await;
+
+    // Only the loaded model is registered; the installed-but-unloaded one is not.
+    let (status, body) = call(&app, "GET", "/v1/models", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"][0]["id"], "mock-model");
+
+    let (status, _) = call(&app, "GET", "/v1/models/mock-model", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(&app, "GET", "/v1/models/installed-not-loaded", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "model_not_found");
+
+    // Switching the loaded model on the device updates the list.
+    workers
+        .set_active_model("phone-1", Some("installed-not-loaded"))
+        .await;
+    let (_, body) = call(&app, "GET", "/v1/models", None, None).await;
+    assert_eq!(body["data"][0]["id"], "installed-not-loaded");
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+
+    // Unloading removes it from the list, while ?all=true still shows the repo.
+    workers.set_active_model("phone-1", None).await;
+    let (_, body) = call(&app, "GET", "/v1/models", None, None).await;
+    assert!(body["data"].as_array().unwrap().is_empty());
+    let (_, body) = call(&app, "GET", "/v1/models?all=true", None, None).await;
+    assert_eq!(body["data"].as_array().unwrap().len(), 2);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn v1_validates_parameters_and_model() {
     let dir = temp_dir("validate");
     let app = build_router(state(&dir).await);
