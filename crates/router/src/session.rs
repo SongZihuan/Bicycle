@@ -236,7 +236,11 @@ impl SessionStore {
     }
 
     /// Create a session with a fresh id.
-    pub async fn create(&self, model_id: &str, title: &str) -> Result<SessionSummary, SessionError> {
+    pub async fn create(
+        &self,
+        model_id: &str,
+        title: &str,
+    ) -> Result<SessionSummary, SessionError> {
         let id = new_session_id();
         self.ensure(&id, model_id, title).await?;
         self.get(&id).await?.ok_or(SessionError::Missing(id))
@@ -329,10 +333,8 @@ impl SessionStore {
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await?;
-        let mut messages: Vec<StoredMessage> = rows
-            .iter()
-            .map(row_to_message)
-            .collect::<Result<_, _>>()?;
+        let mut messages: Vec<StoredMessage> =
+            rows.iter().map(row_to_message).collect::<Result<_, _>>()?;
         messages.reverse();
         Ok(messages)
     }
@@ -430,15 +432,14 @@ impl SessionStore {
         metadata: &serde_json::Value,
     ) -> Result<bool, SessionError> {
         let text = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".into());
-        let changed = sqlx::query(
-            "UPDATE sessions SET metadata = ?2, updated_at = ?3 WHERE id = ?1",
-        )
-        .bind(id)
-        .bind(text)
-        .bind(self.next_ms())
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
+        let changed =
+            sqlx::query("UPDATE sessions SET metadata = ?2, updated_at = ?3 WHERE id = ?1")
+                .bind(id)
+                .bind(text)
+                .bind(self.next_ms())
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
         Ok(changed > 0)
     }
 
@@ -720,9 +721,11 @@ async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     for (table, columns) in [("sessions", SESSION_COLUMNS), ("messages", MESSAGE_COLUMNS)] {
         for (name, definition) in columns {
             if !has_column(pool, table, name).await? {
-                sqlx::raw_sql(&format!("ALTER TABLE {table} ADD COLUMN {name} {definition}"))
-                    .execute(pool)
-                    .await?;
+                sqlx::raw_sql(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {name} {definition}"
+                ))
+                .execute(pool)
+                .await?;
             }
         }
     }
@@ -838,7 +841,10 @@ mod tests {
     async fn ensure_keeps_title_and_refreshes_model() {
         let store = SessionStore::open_in_memory().await.unwrap();
         let session = store.create("model-a", "Keep me").await.unwrap();
-        store.ensure(&session.id, "model-b", "ignored").await.unwrap();
+        store
+            .ensure(&session.id, "model-b", "ignored")
+            .await
+            .unwrap();
         let reloaded = store.get(&session.id).await.unwrap().unwrap();
         assert_eq!(reloaded.title, "Keep me");
         assert_eq!(reloaded.model_id, "model-b");

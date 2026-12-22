@@ -3,19 +3,22 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bicycle_protocol::{
     config::{KvType, LoadConfig},
     session::DedupeWindow,
+    state::DiskState,
     v1::{
-        Backend, Capabilities, DeviceStatus, Heartbeat, Hello, RepoModels, RouterMessage,
-        RuntimeState, WorkerMessage, router_client::RouterClient, router_message, worker_message,
+        Backend, Capabilities, DeviceStatus, ErrorCode, Heartbeat, Hello, RepoModels,
+        RouterMessage, RuntimeState, WorkerMessage, router_client::RouterClient, router_message,
+        worker_message,
     },
     version::PROTOCOL_VERSION,
 };
@@ -49,6 +52,54 @@ pub const RECONNECT_MAX: Duration = Duration::from_secs(30);
 /// Retried request ids remembered (protocol §7.3: 256 ids / 10 minutes).
 pub const DEDUPE_CAPACITY: usize = 256;
 pub const DEDUPE_TTL: Duration = Duration::from_secs(600);
+/// Minimum gap between telemetry-only `DeviceStatus` frames. Lifecycle
+/// changes (model ready/failed) and explicit requests bypass it.
+pub const STATUS_MIN_INTERVAL: Duration = Duration::from_secs(3);
+/// Battery level below which the router stops scheduling new work.
+pub const LOW_BATTERY_PERCENT: u32 = 20;
+/// Temperature above which the router stops scheduling new work.
+pub const HOT_TEMP_C: f32 = 45.0;
+/// Temperature worth reporting even though it is still under the limit.
+pub const WARM_TEMP_C: f32 = 40.0;
+/// Buffered runner status notifications.
+const STATUS_EVENT_CAPACITY: usize = 8;
+
+/// Live device facts carried in `DeviceStatus`.
+///
+/// The platform updates them while the session runs (Android calls
+/// [`DeviceStatusHandle::update_facts`] from its service ticker), so the
+/// router sees current battery and thermal pressure instead of start-up
+/// values.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DeviceFacts {
+    pub battery_percent: u32,
+    pub temp_c: f32,
+    pub ram_free_bytes: u64,
+    pub disk_free_bytes: u64,
+}
+
+impl DeviceFacts {
+    /// Whether the change is worth a frame: big enough to matter, or a
+    /// threshold used by the router's scheduler was crossed.
+    fn differs_significantly(&self, next: &Self) -> bool {
+        self.battery_percent.abs_diff(next.battery_percent) >= 2
+            || (self.temp_c - next.temp_c).abs() >= 1.0
+            || self.ram_free_bytes.abs_diff(next.ram_free_bytes) >= 128 << 20
+            || self.disk_free_bytes.abs_diff(next.disk_free_bytes) >= 128 << 20
+            || (self.battery_percent < LOW_BATTERY_PERCENT)
+                != (next.battery_percent < LOW_BATTERY_PERCENT)
+            || (self.temp_c > HOT_TEMP_C) != (next.temp_c > HOT_TEMP_C)
+    }
+
+    /// Threshold crossings change scheduling eligibility, so they are pushed
+    /// immediately instead of waiting out the telemetry throttle.
+    fn crosses_health_threshold(&self, next: &Self) -> bool {
+        (self.battery_percent >= LOW_BATTERY_PERCENT)
+            != (next.battery_percent >= LOW_BATTERY_PERCENT)
+            || (self.temp_c > HOT_TEMP_C) != (next.temp_c > HOT_TEMP_C)
+            || (self.temp_c > WARM_TEMP_C) != (next.temp_c > WARM_TEMP_C)
+    }
+}
 
 /// Snapshot of the worker's link to the router, for the UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -168,9 +219,11 @@ pub struct SessionConfig {
     pub client_name: String,
     /// Device identity reported in `Hello.caps`.
     pub device: DeviceProfile,
-    /// Free RAM at start-up, bytes (0 = unknown).
+    /// Free RAM at start-up, bytes (0 = unknown). Refreshed at runtime through
+    /// [`DeviceStatusHandle`].
     pub ram_free_bytes: u64,
-    /// Free disk in the model directory, bytes (0 = unknown).
+    /// Free disk in the model directory, bytes (0 = unknown). Refreshed at
+    /// runtime through [`DeviceStatusHandle`].
     pub disk_free_bytes: u64,
     /// Compute backend the engine will use.
     pub backend: Backend,
@@ -194,7 +247,10 @@ pub struct SessionConfig {
     /// Reconnect with exponential backoff when the session drops
     /// (phones should; one-shot desktop tests usually do not).
     pub reconnect: bool,
+    /// Battery level at start-up; refreshed at runtime through
+    /// [`DeviceStatusHandle`].
     pub battery_percent: u32,
+    /// Device temperature at start-up, Celsius; refreshed at runtime.
     pub temp_c: f32,
     /// Optional local listener for model-sync progress (the Android app drives
     /// its download notification from it). The router still gets the frames.
@@ -250,6 +306,304 @@ pub enum SessionError {
     Disconnected,
 }
 
+/// Why a model deletion was refused or failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DeleteModelError {
+    #[error("invalid model id")]
+    InvalidId,
+    #[error("unload the model before deleting it")]
+    Active,
+    #[error("the model is still syncing")]
+    Syncing,
+    #[error("this worker has no model store; delete is not available")]
+    NoStore,
+    #[error("delete model files: {0}")]
+    Io(String),
+}
+
+impl DeleteModelError {
+    /// Wire error code for the router-issued `DeleteModelRequest` path.
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::InvalidId | Self::NoStore => ErrorCode::Protocol,
+            Self::Active => ErrorCode::ModelSwitching,
+            Self::Syncing => ErrorCode::SyncFailed,
+            Self::Io(_) => ErrorCode::Internal,
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        matches!(self, Self::Syncing | Self::Io(_))
+    }
+}
+
+/// Builds `DeviceStatus` from shared live state and pushes it when it has
+/// news: lifecycle transitions, significant telemetry changes or explicit
+/// requests. Unchanged snapshots are never sent twice.
+#[derive(Clone)]
+struct StatusReporter {
+    device_id: String,
+    backend: Backend,
+    facts: Arc<Mutex<DeviceFacts>>,
+    installed: Arc<Mutex<Vec<String>>>,
+    runner: RunnerHandle,
+    commands: mpsc::Sender<WorkerMessage>,
+    /// Whether a router is connected; status queued while offline is stale
+    /// and the reconnect snapshot covers it instead.
+    link: LinkStatus,
+    /// Last snapshot actually queued, to drop duplicates.
+    last_sent: Arc<Mutex<Option<DeviceStatus>>>,
+    /// When the last frame was queued, for the telemetry throttle.
+    last_push: Arc<Mutex<Option<Instant>>>,
+    /// A significant change was throttled and still owes the router a frame.
+    pending: Arc<AtomicBool>,
+}
+
+impl StatusReporter {
+    fn device_status(&self) -> DeviceStatus {
+        let facts = *self.facts.lock().expect("device facts poisoned");
+        let runner = self.runner.status();
+        let runtime_state = match runner.lifecycle {
+            crate::lifecycle::Lifecycle::Unloaded => RuntimeState::Unloaded,
+            crate::lifecycle::Lifecycle::Loading => RuntimeState::Loading,
+            crate::lifecycle::Lifecycle::Ready => RuntimeState::Ready,
+            crate::lifecycle::Lifecycle::Unloading => RuntimeState::Unloading,
+            crate::lifecycle::Lifecycle::Failed => RuntimeState::Failed,
+        };
+        DeviceStatus {
+            device_id: self.device_id.clone(),
+            active_model: runner.active_model.unwrap_or_default(),
+            installed_models: self
+                .installed
+                .lock()
+                .expect("installed models poisoned")
+                .clone(),
+            battery_percent: facts.battery_percent,
+            temp_c: facts.temp_c,
+            disk_free_bytes: facts.disk_free_bytes,
+            ram_free_bytes: facts.ram_free_bytes,
+            queue_depth: self.runner.queue_depth(),
+            tokens_per_sec: runner.tokens_per_sec,
+            backend: self.backend as i32,
+            runtime_state: runtime_state as i32,
+            ..DeviceStatus::default()
+        }
+    }
+
+    fn facts(&self) -> DeviceFacts {
+        *self.facts.lock().expect("device facts poisoned")
+    }
+
+    /// Queue a status frame when it carries news. `force` skips the throttle
+    /// (lifecycle transitions, explicit requests); the unchanged-snapshot
+    /// check always applies.
+    fn publish(&self, force: bool) {
+        if !self.link.is_online() {
+            return;
+        }
+        let status = self.device_status();
+        if self
+            .last_sent
+            .lock()
+            .expect("status dedupe poisoned")
+            .as_ref()
+            == Some(&status)
+        {
+            self.pending.store(false, Ordering::Relaxed);
+            return;
+        }
+        if !force
+            && self
+                .last_push
+                .lock()
+                .expect("status throttle poisoned")
+                .is_some_and(|at| at.elapsed() < STATUS_MIN_INTERVAL)
+        {
+            self.pending.store(true, Ordering::Relaxed);
+            return;
+        }
+        let frame = WorkerMessage::session(worker_message::Body::Status(status.clone()));
+        if self.commands.try_send(frame).is_err() {
+            return;
+        }
+        *self.last_sent.lock().expect("status dedupe poisoned") = Some(status);
+        *self.last_push.lock().expect("status throttle poisoned") = Some(Instant::now());
+        self.pending.store(false, Ordering::Relaxed);
+    }
+
+    /// Adopt fresh platform facts and push when they matter.
+    fn update_facts(&self, next: DeviceFacts) {
+        let (significant, urgent) = {
+            let mut facts = self.facts.lock().expect("device facts poisoned");
+            let previous = *facts;
+            *facts = next;
+            (
+                previous.differs_significantly(&next),
+                previous.crosses_health_threshold(&next),
+            )
+        };
+        if significant {
+            self.pending.store(true, Ordering::Relaxed);
+        }
+        // A throttled change retries on the next tick, even when the tick
+        // itself carries nothing new.
+        if urgent {
+            self.publish(true);
+        } else if self.pending.load(Ordering::Relaxed) {
+            self.publish(false);
+        }
+    }
+
+    /// Forget what the router already knows: after a reconnect it has no
+    /// state from the previous connection.
+    fn reset(&self) {
+        *self.last_sent.lock().expect("status dedupe poisoned") = None;
+        *self.last_push.lock().expect("status throttle poisoned") = None;
+        self.pending.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Platform-facing handle for live device facts.
+///
+/// Android calls [`Self::update_facts`] from its service ticker; frames go to
+/// the router only when the values changed enough to matter.
+#[derive(Clone)]
+pub struct DeviceStatusHandle(StatusReporter);
+
+impl DeviceStatusHandle {
+    pub fn update_facts(&self, facts: DeviceFacts) {
+        self.0.update_facts(facts);
+    }
+
+    /// Force a snapshot even without a significant change (e.g. after the
+    /// app decides the router should see current numbers).
+    pub fn publish(&self) {
+        self.0.publish(true);
+    }
+}
+
+/// Local model management for the platform UI, independent of the router
+/// link (deleting works while reconnecting or offline).
+#[derive(Clone)]
+pub struct ModelAdmin {
+    store: Option<Arc<Mutex<ModelStore>>>,
+    installed: Arc<Mutex<Vec<String>>>,
+    syncing: Arc<Mutex<Option<String>>>,
+    runner: RunnerHandle,
+    status: StatusReporter,
+}
+
+impl ModelAdmin {
+    /// Delete one model's files and store record, refusing while it is loaded
+    /// or a sync of it is in flight.
+    ///
+    /// Does not notify the router; call [`Self::publish_status`] afterwards so
+    /// a connected router learns the new installed list.
+    pub async fn delete_model(&self, model_id: &str) -> Result<(), DeleteModelError> {
+        let store = self.store.as_ref().ok_or(DeleteModelError::NoStore)?;
+        if !bicycle_protocol::manifest::is_valid_id(model_id) {
+            return Err(DeleteModelError::InvalidId);
+        }
+        // The store record may still say Present between spawning a sync and
+        // its first write: the in-memory marker is the authoritative one.
+        if self.runner.status().active_model.as_deref() == Some(model_id) {
+            return Err(DeleteModelError::Active);
+        }
+        let syncing = self.syncing.lock().expect("syncing model poisoned").clone();
+        if syncing.as_deref() == Some(model_id)
+            || store
+                .lock()
+                .expect("model store poisoned")
+                .get(model_id)
+                .is_some_and(|record| record.state == DiskState::Syncing)
+        {
+            return Err(DeleteModelError::Syncing);
+        }
+        let root = store
+            .lock()
+            .expect("model store poisoned")
+            .root()
+            .to_path_buf();
+        remove_model_dir(&root, model_id).await?;
+        {
+            let mut store = store.lock().expect("model store poisoned");
+            store.remove(model_id);
+            if let Err(err) = store.save() {
+                tracing::warn!(%err, "failed to save model store after delete");
+            }
+        }
+        self.installed
+            .lock()
+            .expect("installed models poisoned")
+            .retain(|id| id != model_id);
+        Ok(())
+    }
+
+    /// Queue a refreshed `DeviceStatus` frame for the router. Frames queued
+    /// while offline are delivered after the next successful handshake.
+    pub fn publish_status(&self) {
+        self.status.publish(true);
+    }
+}
+
+/// Platform-side handle that can pause the in-flight model sync.
+///
+/// Cancelling keeps the `.part` file (and its hash checkpoint) on disk, so a
+/// later `ModelWanted` / `SyncRequest` for the same model resumes the download
+/// instead of starting over.
+#[derive(Clone)]
+pub struct SyncController {
+    cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    syncing: Arc<Mutex<Option<String>>>,
+}
+
+impl SyncController {
+    /// Cancels the running sync; returns the model id that was being synced.
+    pub fn cancel_active(&self) -> Option<String> {
+        let model = self.syncing.lock().expect("syncing model poisoned").clone();
+        if model.is_some() {
+            for token in self.cancels.lock().expect("sync cancels poisoned").values() {
+                token.cancel();
+            }
+        }
+        model
+    }
+}
+
+/// Delete a model directly from a model directory when no worker session is
+/// running (so there is no active model or in-flight sync to guard against).
+///
+/// Opens `state.json` itself, removes the model's directory and record, and
+/// saves the store. A stale `Syncing` record left by a killed process is
+/// allowed to be removed here.
+pub async fn delete_model_from_disk(
+    model_dir: PathBuf,
+    model_id: &str,
+) -> Result<(), DeleteModelError> {
+    if !bicycle_protocol::manifest::is_valid_id(model_id) {
+        return Err(DeleteModelError::InvalidId);
+    }
+    if model_dir.as_os_str().is_empty() {
+        return Err(DeleteModelError::NoStore);
+    }
+    let mut store = ModelStore::open(model_dir.clone(), 0)
+        .map_err(|err| DeleteModelError::Io(err.to_string()))?;
+    remove_model_dir(&model_dir, model_id).await?;
+    store.remove(model_id);
+    if let Err(err) = store.save() {
+        tracing::warn!(%err, "failed to save model store after offline delete");
+    }
+    Ok(())
+}
+
+async fn remove_model_dir(root: &Path, model_id: &str) -> Result<(), DeleteModelError> {
+    match tokio::fs::remove_dir_all(root.join(model_id)).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(DeleteModelError::Io(err.to_string())),
+    }
+}
+
 /// One worker session over a single `Connect` stream.
 pub struct Session {
     config: SessionConfig,
@@ -272,6 +626,12 @@ pub struct Session {
     /// Frames queued by the platform UI (repository listing, `ModelWanted`).
     commands_tx: mpsc::Sender<WorkerMessage>,
     commands_rx: mpsc::Receiver<WorkerMessage>,
+    /// Runner snapshots that changed and still need a `DeviceStatus` frame.
+    status_events: mpsc::Receiver<bool>,
+    /// Live status snapshot builder shared with [`ModelAdmin`].
+    status: StatusReporter,
+    /// Local model management handle for the platform UI.
+    model_admin: ModelAdmin,
 }
 
 impl Session {
@@ -301,19 +661,54 @@ impl Session {
             }
             Arc::new(Mutex::new(models))
         };
+        let syncing = Arc::new(Mutex::new(None));
+        let runner = RunnerHandle::spawn(engine, RUNNER_QUEUE);
         let (commands_tx, commands_rx) = mpsc::channel(FRAME_CAPACITY);
+        // The runner wakes the session whenever its snapshot changes; the
+        // dispatch loop turns that into one status frame.
+        let (status_tx, status_events) = mpsc::channel(STATUS_EVENT_CAPACITY);
+        runner.set_status_notifier(status_tx);
+        let facts = DeviceFacts {
+            battery_percent: config.battery_percent,
+            temp_c: config.temp_c,
+            ram_free_bytes: config.ram_free_bytes,
+            disk_free_bytes: config.disk_free_bytes,
+        };
+        let link = LinkStatus::default();
+        let status = StatusReporter {
+            device_id: config.device_id.clone(),
+            backend: config.backend,
+            facts: Arc::new(Mutex::new(facts)),
+            installed: installed.clone(),
+            runner: runner.clone(),
+            commands: commands_tx.clone(),
+            link: link.clone(),
+            last_sent: Arc::new(Mutex::new(None)),
+            last_push: Arc::new(Mutex::new(None)),
+            pending: Arc::new(AtomicBool::new(false)),
+        };
+        let model_admin = ModelAdmin {
+            store: store.clone(),
+            installed: installed.clone(),
+            syncing: syncing.clone(),
+            runner: runner.clone(),
+            status: status.clone(),
+        };
         Self {
             config,
-            runner: RunnerHandle::spawn(engine, RUNNER_QUEUE),
+            runner,
             store,
             installed,
             dedupe: DedupeWindow::new(DEDUPE_CAPACITY, DEDUPE_TTL),
             sync_cancels: Arc::new(Mutex::new(HashMap::new())),
-            syncing: Arc::new(Mutex::new(None)),
-            link: LinkStatus::default(),
+            syncing,
+            link,
             repo_models: RepoModelsState::default(),
             commands_tx,
             commands_rx,
+            status_events,
+            status,
+            model_admin,
         }
     }
 
@@ -325,6 +720,25 @@ impl Session {
     /// Latest repository listing, shared with the caller (e.g. the Android UI).
     pub fn repo_models_state(&self) -> RepoModelsState {
         self.repo_models.clone()
+    }
+
+    /// Handle for pausing the in-flight model sync from the platform UI.
+    pub fn sync_controller(&self) -> SyncController {
+        SyncController {
+            cancels: self.sync_cancels.clone(),
+            syncing: self.syncing.clone(),
+        }
+    }
+
+    /// Local model management handle for the platform UI.
+    pub fn model_admin(&self) -> ModelAdmin {
+        self.model_admin.clone()
+    }
+
+    /// Handle for the platform to feed live device facts (battery,
+    /// temperature, free memory and disk) to the status reporter.
+    pub fn device_status_handle(&self) -> DeviceStatusHandle {
+        DeviceStatusHandle(self.status.clone())
     }
 
     /// Queue a session-level frame for the router (e.g. `RepoListRequest`,
@@ -408,12 +822,10 @@ impl Session {
             Duration::from_secs(heartbeat_secs.max(1) as u64),
         ));
 
-        // Initial status snapshot.
-        let _ = out_tx
-            .send(WorkerMessage::session(worker_message::Body::Status(
-                self.device_status(),
-            )))
-            .await;
+        // The router has no state from the previous connection: reset the
+        // dedupe/throttle and queue one fresh snapshot.
+        self.status.reset();
+        self.status.publish(true);
 
         let result = self.dispatch_loop(&mut inbound, &out_tx).await;
         self.link.disconnected();
@@ -530,6 +942,8 @@ impl Session {
         // Once every UI-side sender is gone the command arm is disabled;
         // otherwise a closed channel would make the select spin.
         let mut commands_open = true;
+        let status = self.status.clone();
+        let mut status_open = true;
         loop {
             let message = tokio::select! {
                 incoming = inbound.message() => match incoming? {
@@ -547,6 +961,16 @@ impl Session {
                     }
                     None => {
                         commands_open = false;
+                        continue;
+                    }
+                },
+                event = self.status_events.recv(), if status_open => match event {
+                    Some(urgent) => {
+                        status.publish(urgent);
+                        continue;
+                    }
+                    None => {
+                        status_open = false;
                         continue;
                     }
                 },
@@ -624,7 +1048,12 @@ impl Session {
                     let model_id = load.model_id;
                     if let Err(err) = self
                         .runner
-                        .load_with_options(request_id.clone(), model_id.clone(), options, out_tx.clone())
+                        .load_with_options(
+                            request_id.clone(),
+                            model_id.clone(),
+                            options,
+                            out_tx.clone(),
+                        )
                         .await
                     {
                         send_dispatch_error(out_tx, &request_id, &err).await;
@@ -685,6 +1114,7 @@ impl Session {
                             let out_tx = out_tx.clone();
                             let progress_sink = self.config.sync_progress.clone();
                             let base_status = self.device_status();
+                            let reporter = status.clone();
                             let id = request_id.clone();
                             tokio::spawn(async move {
                                 run_sync(
@@ -700,6 +1130,10 @@ impl Session {
                                 .await;
                                 cancels.lock().expect("sync cancels poisoned").remove(&id);
                                 *syncing.lock().expect("syncing model poisoned") = None;
+                                // The sync changed installed models or disk
+                                // usage: send the live snapshot, not the one
+                                // captured before the download.
+                                reporter.publish(true);
                             });
                         }
                     }
@@ -714,109 +1148,22 @@ impl Session {
                         .await;
                     }
                 },
-                Some(router_message::Body::DeleteModel(request)) => match &self.store {
-                    Some(store) => {
-                        let model_id = request.model_id;
-                        // The store record may still say Present between
-                        // spawning a sync and its first write: the in-memory
-                        // marker is the authoritative one.
-                        let syncing = self
-                            .syncing
-                            .lock()
-                            .expect("syncing model poisoned")
-                            .clone();
-                        if !bicycle_protocol::manifest::is_valid_id(&model_id) {
+                Some(router_message::Body::DeleteModel(request)) => {
+                    match self.model_admin.delete_model(&request.model_id).await {
+                        Ok(()) => status.publish(true),
+                        Err(err) => {
                             send_error(
                                 out_tx,
                                 &request_id,
-                                bicycle_protocol::v1::ErrorCode::Protocol,
-                                "invalid model id",
-                                false,
+                                err.code(),
+                                &err.to_string(),
+                                err.retryable(),
                             )
                             .await;
-                        } else if self.runner.status().active_model.as_deref()
-                            == Some(model_id.as_str())
-                        {
-                            send_error(
-                                out_tx,
-                                &request_id,
-                                bicycle_protocol::v1::ErrorCode::ModelSwitching,
-                                "unload the model before deleting it",
-                                false,
-                            )
-                            .await;
-                        } else if syncing.as_deref() == Some(model_id.as_str())
-                            || store
-                                .lock()
-                                .expect("model store poisoned")
-                                .get(&model_id)
-                                .is_some_and(|record| {
-                                    record.state
-                                        == bicycle_protocol::state::DiskState::Syncing
-                                })
-                        {
-                            send_error(
-                                out_tx,
-                                &request_id,
-                                bicycle_protocol::v1::ErrorCode::SyncFailed,
-                                "the model is still syncing",
-                                true,
-                            )
-                            .await;
-                        } else {
-                            let root = store
-                                .lock()
-                                .expect("model store poisoned")
-                                .root()
-                                .to_path_buf();
-                            let removed = tokio::fs::remove_dir_all(root.join(&model_id)).await;
-                            if let Err(err) = removed
-                                && err.kind() != std::io::ErrorKind::NotFound
-                            {
-                                send_error(
-                                    out_tx,
-                                    &request_id,
-                                    bicycle_protocol::v1::ErrorCode::Internal,
-                                    &format!("delete model files: {err}"),
-                                    true,
-                                )
-                                .await;
-                            } else {
-                                {
-                                    let mut store = store.lock().expect("model store poisoned");
-                                    store.remove(&model_id);
-                                    let _ = store.save();
-                                }
-                                self.installed
-                                    .lock()
-                                    .expect("installed models poisoned")
-                                    .retain(|id| id != &model_id);
-                                let _ = out_tx
-                                    .send(WorkerMessage::session(worker_message::Body::Status(
-                                        self.device_status(),
-                                    )))
-                                    .await;
-                            }
                         }
                     }
-                    None => {
-                        send_error(
-                            out_tx,
-                            &request_id,
-                            bicycle_protocol::v1::ErrorCode::Protocol,
-                            "this worker has no model store; delete is not available",
-                            false,
-                        )
-                        .await;
-                    }
-                },
-                Some(router_message::Body::GetStatus(_)) => {
-                    let _ = out_tx
-                        .send(WorkerMessage::session(worker_message::Body::Status(
-                            self.device_status(),
-                        )))
-                        .await;
                 }
+                Some(router_message::Body::GetStatus(_)) => status.publish(true),
                 Some(router_message::Body::RepoModels(models)) => {
                     self.repo_models.set(models);
                 }
@@ -892,14 +1239,15 @@ impl Session {
     /// current model list and device identity without extra requests.
     fn capabilities(&self) -> Capabilities {
         let device = &self.config.device;
+        let facts = self.status.facts();
         Capabilities {
             installed_models: self
                 .installed
                 .lock()
                 .expect("installed models poisoned")
                 .clone(),
-            ram_free_bytes: self.config.ram_free_bytes,
-            disk_free_bytes: self.config.disk_free_bytes,
+            ram_free_bytes: facts.ram_free_bytes,
+            disk_free_bytes: facts.disk_free_bytes,
             backend: self.config.backend as i32,
             max_context: self.config.max_context,
             llama_cpp_build: self.config.llama_cpp_build.clone(),
@@ -915,30 +1263,7 @@ impl Session {
     }
 
     fn device_status(&self) -> DeviceStatus {
-        let runner = self.runner.status();
-        let runtime_state = match runner.lifecycle {
-            crate::lifecycle::Lifecycle::Unloaded => RuntimeState::Unloaded,
-            crate::lifecycle::Lifecycle::Loading => RuntimeState::Loading,
-            crate::lifecycle::Lifecycle::Ready => RuntimeState::Ready,
-            crate::lifecycle::Lifecycle::Unloading => RuntimeState::Unloading,
-            crate::lifecycle::Lifecycle::Failed => RuntimeState::Failed,
-        };
-        DeviceStatus {
-            device_id: self.config.device_id.clone(),
-            active_model: runner.active_model.unwrap_or_default(),
-            installed_models: self
-                .installed
-                .lock()
-                .expect("installed models poisoned")
-                .clone(),
-            battery_percent: self.config.battery_percent,
-            temp_c: self.config.temp_c,
-            disk_free_bytes: self.config.disk_free_bytes,
-            ram_free_bytes: self.config.ram_free_bytes,
-            backend: self.config.backend as i32,
-            runtime_state: runtime_state as i32,
-            ..DeviceStatus::default()
-        }
+        self.status.device_status()
     }
 }
 
@@ -1014,15 +1339,16 @@ fn is_permanent(err: &SessionError) -> bool {
                 | tonic::Code::InvalidArgument
                 | tonic::Code::Unimplemented
         ),
-        SessionError::Handshake(_)
-        | SessionError::Transport(_)
-        | SessionError::Disconnected => false,
+        SessionError::Handshake(_) | SessionError::Transport(_) | SessionError::Disconnected => {
+            false
+        }
     }
 }
 
 /// Reconnect delay with ±20% jitter, so a fleet of phones does not retry in
 /// lockstep after the router restarts.
-fn jittered(delay: Duration) -> Duration {    use rand::Rng as _;
+fn jittered(delay: Duration) -> Duration {
+    use rand::Rng as _;
     let millis = delay.as_millis() as u64;
     if millis == 0 {
         return delay;
@@ -1081,8 +1407,113 @@ fn load_config(options: Option<bicycle_protocol::v1::LoadOptions>) -> LoadConfig
 mod tests {
     use super::*;
 
+    fn facts(battery_percent: u32, temp_c: f32) -> DeviceFacts {
+        DeviceFacts {
+            battery_percent,
+            temp_c,
+            ..DeviceFacts::default()
+        }
+    }
+
+    fn next_status(rx: &mut mpsc::Receiver<WorkerMessage>) -> Option<DeviceStatus> {
+        match rx.try_recv() {
+            Ok(frame) => match frame.body {
+                Some(worker_message::Body::Status(status)) => Some(status),
+                other => panic!("expected a status frame, got {other:?}"),
+            },
+            Err(_) => None,
+        }
+    }
+
     #[test]
-    fn issued_device_token_is_adopted_and_persisted() {        let dir = std::env::temp_dir().join(format!("bicycle-token-{}", std::process::id()));
+    fn device_facts_only_matter_when_the_change_is_significant() {
+        let base = DeviceFacts {
+            battery_percent: 80,
+            temp_c: 35.0,
+            ram_free_bytes: 1 << 30,
+            disk_free_bytes: 2 << 30,
+        };
+        // Small wobbles are ignored.
+        assert!(!base.differs_significantly(&DeviceFacts {
+            battery_percent: 79,
+            ..base
+        }));
+        assert!(!base.differs_significantly(&DeviceFacts {
+            temp_c: 35.5,
+            ..base
+        }));
+        // Big enough changes are reported.
+        assert!(base.differs_significantly(&DeviceFacts {
+            battery_percent: 78,
+            ..base
+        }));
+        assert!(base.differs_significantly(&DeviceFacts {
+            temp_c: 37.0,
+            ..base
+        }));
+        assert!(base.differs_significantly(&DeviceFacts {
+            ram_free_bytes: 1 << 31,
+            ..base
+        }));
+        // Threshold crossings are significant and urgent.
+        let low = DeviceFacts {
+            battery_percent: 19,
+            ..base
+        };
+        assert!(base.differs_significantly(&low));
+        assert!(base.crosses_health_threshold(&low));
+        let hot = DeviceFacts {
+            temp_c: 46.0,
+            ..base
+        };
+        assert!(base.differs_significantly(&hot));
+        assert!(base.crosses_health_threshold(&hot));
+        // Crossing back is urgent too: the router may schedule again.
+        assert!(hot.crosses_health_threshold(&base));
+        // Staying on the same side of a limit is not.
+        assert!(!base.crosses_health_threshold(&DeviceFacts {
+            temp_c: 36.0,
+            ..base
+        }));
+    }
+
+    #[tokio::test]
+    async fn status_frames_follow_changes_not_a_clock() {
+        let mut config = SessionConfig::new("http://127.0.0.1:1", "phone-1", "", "Pixel");
+        config.battery_percent = 80;
+        config.temp_c = 35.0;
+        let mut session = Session::new(config, Box::new(crate::engine::MockEngine::default()));
+        session.link.connected();
+        let status = session.device_status_handle();
+
+        // Same values as the start config: nothing to say.
+        status.update_facts(facts(80, 35.0));
+        assert!(next_status(&mut session.commands_rx).is_none());
+
+        // A one-percent wobble is below the reporting threshold.
+        status.update_facts(facts(79, 35.0));
+        assert!(next_status(&mut session.commands_rx).is_none());
+
+        // Crossing into low battery is significant and urgent: pushed now.
+        status.update_facts(facts(19, 35.0));
+        let pushed = next_status(&mut session.commands_rx).expect("threshold crossing pushed");
+        assert_eq!(pushed.battery_percent, 19);
+
+        // A small change right after is throttled...
+        status.update_facts(facts(15, 35.0));
+        assert!(next_status(&mut session.commands_rx).is_none());
+        // ...but an explicit publish sends the latest snapshot...
+        status.publish();
+        let pushed = next_status(&mut session.commands_rx).expect("explicit publish");
+        assert_eq!(pushed.battery_percent, 15);
+        // ...and an identical snapshot is never sent twice.
+        status.publish();
+        assert!(next_status(&mut session.commands_rx).is_none());
+    }
+
+    #[test]
+    fn issued_device_token_is_adopted_and_persisted() {
+        let dir = std::env::temp_dir().join(format!("bicycle-token-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut config = SessionConfig::new("http://127.0.0.1:1", "phone-1", "", "Pixel");
         config.device_token_file = Some(dir.join("nested/device_token"));
@@ -1115,11 +1546,24 @@ mod tests {
         assert!(!is_permanent(&SessionError::Disconnected));
     }
 
+    #[test]
+    fn sync_controller_cancels_the_active_download() {
+        let cancels = Arc::new(Mutex::new(HashMap::new()));
+        let syncing = Arc::new(Mutex::new(Some("m1".to_owned())));
+        let token = CancellationToken::new();
+        cancels
+            .lock()
+            .unwrap()
+            .insert("req-1".into(), token.clone());
+        let controller = SyncController { cancels, syncing };
+
+        assert_eq!(controller.cancel_active().as_deref(), Some("m1"));
+        assert!(token.is_cancelled());
+    }
+
     fn store_with_model(name: &str, active: Option<&str>) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "bicycle-default-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("bicycle-default-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = ModelStore::open(dir.clone(), 1 << 30).unwrap();
         store.begin_sync("m1", 10, 1).unwrap();
@@ -1213,7 +1657,10 @@ mod tests {
         let snapshot = link.snapshot();
         assert!(!snapshot.online);
         assert_eq!(snapshot.failed_attempts, 1);
-        assert!(!snapshot.last_error.is_empty(), "the reason is kept for the UI");
+        assert!(
+            !snapshot.last_error.is_empty(),
+            "the reason is kept for the UI"
+        );
     }
 
     #[test]
@@ -1267,5 +1714,118 @@ mod tests {
         assert_eq!(caps.max_context, 8192);
         assert_eq!(caps.llama_cpp_build, "b6000");
         assert_eq!(caps.installed_models, vec!["qwen".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn local_delete_removes_files_record_and_installed_entry() {
+        let dir = store_with_model("local-delete", None);
+        std::fs::create_dir_all(dir.join("m1")).unwrap();
+        std::fs::write(dir.join("m1").join("model.gguf"), b"weights").unwrap();
+        let mut config = SessionConfig::new("http://127.0.0.1:1", "phone-1", "", "Pixel");
+        config.model_dir = dir.clone();
+        let mut session = Session::new(config, Box::new(crate::engine::MockEngine::default()));
+        let admin = session.model_admin();
+        assert_eq!(
+            session.device_status().installed_models,
+            vec!["m1".to_string()]
+        );
+
+        admin.delete_model("m1").await.unwrap();
+        assert!(!dir.join("m1").exists());
+        let reopened = ModelStore::open(dir.clone(), 1 << 30).unwrap();
+        assert!(reopened.get("m1").is_none());
+        assert!(session.device_status().installed_models.is_empty());
+
+        // The UI mirrors the new installed list to the router when online.
+        session.link.connected();
+        admin.publish_status();
+        let frame = session.commands_rx.try_recv().unwrap();
+        assert!(matches!(
+            frame.body,
+            Some(worker_message::Body::Status(status)) if status.installed_models.is_empty()
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn local_delete_refuses_invalid_active_and_syncing_models() {
+        let dir = store_with_model("local-delete-refuse", None);
+        std::fs::create_dir_all(dir.join("m1")).unwrap();
+        let mut config = SessionConfig::new("http://127.0.0.1:1", "phone-1", "", "Pixel");
+        config.model_dir = dir.clone();
+        let session = Session::new(config, Box::new(crate::engine::MockEngine::default()));
+        let admin = session.model_admin();
+
+        assert_eq!(
+            admin.delete_model("../escape").await,
+            Err(DeleteModelError::InvalidId)
+        );
+        assert_eq!(DeleteModelError::InvalidId.code(), ErrorCode::Protocol);
+        assert!(!DeleteModelError::InvalidId.retryable());
+        assert!(dir.join("m1").exists());
+
+        *admin.syncing.lock().unwrap() = Some("m1".into());
+        assert_eq!(
+            admin.delete_model("m1").await,
+            Err(DeleteModelError::Syncing)
+        );
+        assert_eq!(DeleteModelError::Syncing.code(), ErrorCode::SyncFailed);
+        assert!(DeleteModelError::Syncing.retryable());
+        *admin.syncing.lock().unwrap() = None;
+
+        // Load m1 so the runner reports it as active: deletion must refuse.
+        let (events, _rx) = mpsc::channel(8);
+        session
+            .runner
+            .load("r1".into(), "m1".into(), 512, events)
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if session.runner.status().active_model.as_deref() == Some("m1") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(session.runner.status().active_model.as_deref(), Some("m1"));
+        assert_eq!(
+            admin.delete_model("m1").await,
+            Err(DeleteModelError::Active)
+        );
+        assert_eq!(DeleteModelError::Active.code(), ErrorCode::ModelSwitching);
+        assert!(!DeleteModelError::Active.retryable());
+        assert!(dir.join("m1").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn offline_delete_clears_files_and_record() {
+        let dir = store_with_model("offline-delete", Some("m1"));
+        std::fs::create_dir_all(dir.join("m1")).unwrap();
+        std::fs::write(dir.join("m1").join("model.gguf"), b"weights").unwrap();
+        // A stale Syncing record left by a killed process is removable offline.
+        let mut store = ModelStore::open(dir.clone(), 1 << 30).unwrap();
+        store.begin_sync("m2", 10, 2).unwrap();
+        store.save().unwrap();
+        std::fs::create_dir_all(dir.join("m2")).unwrap();
+        std::fs::write(dir.join("m2").join("w.gguf.part"), b"part").unwrap();
+
+        delete_model_from_disk(dir.clone(), "m1").await.unwrap();
+        delete_model_from_disk(dir.clone(), "m2").await.unwrap();
+        assert!(!dir.join("m1").exists());
+        assert!(!dir.join("m2").exists());
+        let reopened = ModelStore::open(dir.clone(), 1 << 30).unwrap();
+        assert!(reopened.get("m1").is_none());
+        assert!(reopened.get("m2").is_none());
+        assert_eq!(reopened.active_model(), None);
+
+        assert_eq!(
+            delete_model_from_disk(dir.clone(), "../escape").await,
+            Err(DeleteModelError::InvalidId)
+        );
+        assert_eq!(
+            delete_model_from_disk(PathBuf::new(), "m1").await,
+            Err(DeleteModelError::NoStore)
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

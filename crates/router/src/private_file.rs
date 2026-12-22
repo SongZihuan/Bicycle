@@ -25,10 +25,7 @@ pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 fn write_with_mode(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::{
-            io::Write as _,
-            os::unix::fs::OpenOptionsExt,
-        };
+        use std::{io::Write as _, os::unix::fs::OpenOptionsExt};
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)

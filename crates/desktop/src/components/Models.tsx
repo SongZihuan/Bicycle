@@ -1,15 +1,24 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   cancelDownload,
   clearDownloads,
   deleteModel,
   fetchDownloads,
+  probeModelSources,
   startDownload,
 } from "../api";
 import { Icon } from "./Icon";
+import { Modal } from "./Modal";
 import { ModelLogo } from "./ModelLogo";
-import type { DownloadList, DownloadSnapshot, DownloadState, ModelView } from "../types";
+import type {
+  DownloadList,
+  DownloadSnapshot,
+  DownloadState,
+  ModelSource,
+  ModelView,
+  SourceProbe,
+} from "../types";
 
 const GB = 1024 ** 3;
 const POLL_MS = 1000;
@@ -23,6 +32,29 @@ const STATE_LABEL: Record<DownloadState, string> = {
   failed: "下载失败",
   cancelled: "已取消",
 };
+
+const SOURCE_KIND_LABEL: Record<ModelSource["kind"], string> = {
+  hf: "HF",
+  lan: "局域网",
+  local: "本地",
+};
+
+/** Friendly name for known mirrors; otherwise the URL's host. */
+function sourceLabel(url: string): string {
+  try {
+    const host = new URL(url).hostname;
+    const known: Record<string, string> = {
+      "huggingface.co": "Hugging Face",
+      "hf-mirror.com": "HF Mirror",
+      "modelscope.cn": "ModelScope",
+      "www.modelscope.cn": "ModelScope",
+    };
+    return known[host] ?? host;
+  } catch {
+    // Local paths are not URLs.
+    return url;
+  }
+}
 
 type Filter = "all" | "downloaded" | "pending" | "active";
 
@@ -53,6 +85,167 @@ function percent(job: DownloadSnapshot): number {
   return Math.min(100, Math.round((job.received_bytes / job.total_bytes) * 100));
 }
 
+/**
+ * Download-source picker: probes every mirror from the PC's network and
+ * starts the download from the chosen address (others stay as fallback).
+ */
+function DownloadPicker({
+  model,
+  onClose,
+  onStarted,
+}: {
+  model: ModelView;
+  onClose: () => void;
+  onStarted: () => void;
+}) {
+  const sources = useMemo(
+    () => [...model.sources].sort((a, b) => a.priority - b.priority),
+    [model.sources],
+  );
+  const [probes, setProbes] = useState<Record<string, SourceProbe>>({});
+  const [probing, setProbing] = useState(false);
+  const [selected, setSelected] = useState(sources[0]?.url ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // A source the user picked by hand is not replaced by the auto-suggestion.
+  const touched = useRef(false);
+
+  const probe = useCallback(async () => {
+    setProbing(true);
+    setError(null);
+    try {
+      const report = await probeModelSources(model.id);
+      const byUrl: Record<string, SourceProbe> = {};
+      for (const result of report.results) byUrl[result.url] = result;
+      setProbes(byUrl);
+      // Keep a hand-picked working source; otherwise suggest the
+      // highest-priority one that answered.
+      setSelected((current) => {
+        if (touched.current && byUrl[current]?.reachable) return current;
+        const best = sources.find((source) => byUrl[source.url]?.reachable);
+        return best?.url ?? current;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProbing(false);
+    }
+  }, [model.id, sources]);
+
+  useEffect(() => {
+    void probe();
+    // Probe once when the dialog opens.
+  }, [probe]);
+
+  const selectedProbe = probes[selected];
+  const reachable = sources.filter((source) => probes[source.url]?.reachable).length;
+
+  const start = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await startDownload(model.id, selected || undefined);
+      onStarted();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={`下载 ${model.display_name}`} onClose={onClose}>
+      <p className="modal-note muted">
+        选择一个在当前网络可正常访问的下载源。检测会对每个地址发送 1 字节的 Range
+        请求，不会下载模型。
+      </p>
+
+      <div className="source-summary">
+        <span className="muted tiny">
+          {probing
+            ? "正在检测各下载源…"
+            : Object.keys(probes).length > 0
+              ? `${reachable} / ${sources.length} 个源可用`
+              : "尚未检测"}
+        </span>
+        <button className="ghost small" onClick={() => void probe()} disabled={probing || busy}>
+          <Icon name="refresh" size={13} />
+          {probing ? "检测中…" : "重新检测"}
+        </button>
+      </div>
+
+      <div className="source-list">
+        {sources.map((source) => {
+          const result = probes[source.url];
+          return (
+            <label
+              key={source.url}
+              className={`source-item ${selected === source.url ? "on" : ""}`}
+            >
+              <input
+                type="radio"
+                name="download-source"
+                checked={selected === source.url}
+                onChange={() => {
+                  touched.current = true;
+                  setSelected(source.url);
+                }}
+              />
+              <div className="source-main">
+                <div className="source-head">
+                  <span className="source-name">{sourceLabel(source.url)}</span>
+                  <span className="chip">{SOURCE_KIND_LABEL[source.kind]}</span>
+                  <span className="chip">优先级 {source.priority}</span>
+                  {result ? (
+                    result.reachable ? (
+                      <span className="badge ok">{result.latency_ms} ms</span>
+                    ) : (
+                      <span className="badge danger">不可用</span>
+                    )
+                  ) : probing ? (
+                    <span className="badge">检测中…</span>
+                  ) : null}
+                </div>
+                <div className="source-url mono">{source.url}</div>
+                {result?.error && <div className="inline-error">{result.error}</div>}
+                {result?.reachable && result.status != null && (
+                  <div className="source-meta muted tiny">
+                    HTTP {result.status} · 响应 {result.latency_ms} ms
+                  </div>
+                )}
+              </div>
+            </label>
+          );
+        })}
+      </div>
+
+      {selectedProbe && !selectedProbe.reachable && (
+        <p className="modal-note source-warning">
+          所选地址当前不可用；下载会先尝试它，失败后自动回退到其他源。
+        </p>
+      )}
+
+      {error && (
+        <div className="banner error">
+          <Icon name="alert" size={15} />
+          <span>{error}</span>
+        </div>
+      )}
+
+      <div className="modal-actions">
+        <button className="ghost" onClick={onClose} disabled={busy}>
+          取消
+        </button>
+        <button onClick={() => void start()} disabled={busy || !selected}>
+          <Icon name="download" size={13} />
+          {busy ? "创建任务…" : "开始下载"}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 export function Models({
   models,
   onChanged,
@@ -66,6 +259,8 @@ export function Models({
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
+  // Model whose download-source picker is open.
+  const [picker, setPicker] = useState<ModelView | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -264,6 +459,11 @@ export function Models({
                           {model.family && <span className="chip">{model.family}</span>}
                           {model.quant && <span className="chip">{model.quant}</span>}
                           {model.params_b != null && <span className="chip">{model.params_b}B</span>}
+                          {model.sources.length > 0 && (
+                            <span className="chip" title="可在下载时选择来源地址">
+                              {model.sources.length} 个下载源
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -309,6 +509,11 @@ export function Models({
                             ? "等待开始…"
                             : `${formatBytes(job.received_bytes)} / ${formatBytes(job.total_bytes)}`}
                         </div>
+                        {job.source && (
+                          <div className="job-source mono" title={job.source}>
+                            {sourceLabel(job.source)}
+                          </div>
+                        )}
                       </div>
                     ) : downloaded ? (
                       <span className="badge ok">已下载</span>
@@ -342,6 +547,7 @@ export function Models({
                       <button
                         className="ghost small danger-ghost"
                         disabled={busy === model.id}
+                        title="仅删除本机已下载的模型文件，保留仓库清单"
                         onClick={() => void act(model.id, () => deleteModel(model.id), true)}
                       >
                         <Icon name="trash" size={13} />
@@ -351,7 +557,7 @@ export function Models({
                       <button
                         className="small"
                         disabled={busy === model.id}
-                        onClick={() => void act(model.id, () => startDownload(model.id))}
+                        onClick={() => setPicker(model)}
                       >
                         <Icon name={failed ? "refresh" : "download"} size={13} />
                         {failed ? "重试" : "下载"}
@@ -373,6 +579,14 @@ export function Models({
           </tbody>
         </table>
       </div>
+
+      {picker && (
+        <DownloadPicker
+          model={picker}
+          onClose={() => setPicker(null)}
+          onStarted={() => void refresh()}
+        />
+      )}
     </div>
   );
 }

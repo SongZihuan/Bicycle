@@ -122,7 +122,13 @@ mod tests {
 
     #[test]
     fn serde_is_snake_case() {
-        assert_eq!(serde_json::to_string(&SwitchPhase::Warmup).unwrap(), "\"warmup\"");
-        assert_eq!(serde_json::to_string(&Backend::CoreMl).unwrap(), "\"core_ml\"");
+        assert_eq!(
+            serde_json::to_string(&SwitchPhase::Warmup).unwrap(),
+            "\"warmup\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Backend::CoreMl).unwrap(),
+            "\"core_ml\""
+        );
     }
 }

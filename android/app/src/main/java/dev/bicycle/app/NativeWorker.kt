@@ -40,6 +40,20 @@ class NativeWorker {
         @JvmStatic
         external fun status(handle: Long): String
 
+        /**
+         * Feeds live device facts (battery, temperature, free memory and
+         * disk) to the running session. The router only hears about them
+         * when they changed enough to matter.
+         */
+        @JvmStatic
+        external fun updateFacts(
+            handle: Long,
+            batteryPercent: Int,
+            tempC: Float,
+            ramFreeBytes: Long,
+            diskFreeBytes: Long,
+        )
+
         /** Asks the router for its model repository listing. */
         @JvmStatic
         external fun listRepoModels(handle: Long)
@@ -47,6 +61,29 @@ class NativeWorker {
         /** Asks the router to download/sync [modelId] onto this phone. */
         @JvmStatic
         external fun wantModel(handle: Long, modelId: String)
+
+        /**
+         * Pauses the in-flight model sync. Returns the model id that was
+         * syncing (empty when none). The partial download is kept on disk,
+         * so [wantModel] for the same model resumes it.
+         */
+        @JvmStatic
+        external fun cancelSync(handle: Long): String
+
+        /**
+         * Deletes a local model (files + store record) through the running
+         * session. Returns JSON `{"ok":true}` or `{"ok":false,"code","message"}`.
+         * Blocking disk IO: call off the main thread.
+         */
+        @JvmStatic
+        external fun deleteModel(handle: Long, modelId: String): String
+
+        /**
+         * Deletes a local model directly from `models/state.json` when the
+         * worker service is stopped. Same JSON result as [deleteModel].
+         */
+        @JvmStatic
+        external fun deleteModelAt(modelDir: String, modelId: String): String
 
         /** Worker crate and protocol version. */
         @JvmStatic

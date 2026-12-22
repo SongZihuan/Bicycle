@@ -16,6 +16,7 @@ use axum::{
     },
 };
 use bicycle_protocol::{
+    manifest::ModelSource,
     v1::{
         self, BusyPolicy as WireBusyPolicy, LoadOptions, LoadRequest, ModelInfo, RuntimeState,
         SwitchPhase, SwitchRequest, SyncPhase, SyncRequest, UnloadRequest, router_message,
@@ -33,7 +34,7 @@ use tokio_stream::{
 
 use crate::{
     chat::mark_worker_model,
-    downloader::{DownloadError, DownloadSnapshot},
+    downloader::{DownloadError, DownloadSnapshot, SourceProbe},
     http::AppState,
     pairing::{PairingRequest, constant_time_eq},
     worker_link::{LinkError, RequestKind},
@@ -105,6 +106,8 @@ pub struct ModelView {
     pub logo: Option<String>,
     /// The GGUF file is present in the repository.
     pub downloaded: bool,
+    /// Download addresses from the manifest, in priority order.
+    pub sources: Vec<ModelSource>,
 }
 
 /// `GET /control/overview`: router identity, every paired/connected worker and the
@@ -191,6 +194,7 @@ pub async fn overview(
             n_ctx_default: m.n_ctx_default,
             logo: m.logo.clone(),
             downloaded: state.repo.is_downloaded(&m),
+            sources: m.sources.clone(),
         })
         .collect();
 
@@ -708,6 +712,8 @@ pub struct SyncView {
     pub total_bytes: u64,
     pub error: String,
     pub evicted_models: Vec<String>,
+    /// URL the phone downloads from (router file server or mirror).
+    pub url: String,
 }
 
 fn sync_phase_name(value: i32) -> &'static str {
@@ -762,6 +768,7 @@ pub async fn sync_worker(
                         total_bytes: progress.total_bytes,
                         error: progress.error,
                         evicted_models: progress.evicted_models,
+                        url: progress.url,
                     },
                     matches!(
                         SyncPhase::try_from(progress.phase),
@@ -776,6 +783,7 @@ pub async fn sync_worker(
                         total_bytes: 0,
                         error: err.message,
                         evicted_models: Vec::new(),
+                        url: String::new(),
                     },
                     true,
                 ),
@@ -798,6 +806,7 @@ pub async fn sync_worker(
                 total_bytes: 0,
                 error: "worker disconnected".to_owned(),
                 evicted_models: Vec::new(),
+                url: String::new(),
             };
             let event =
                 Event::default().data(serde_json::to_string(&view).expect("sync view serializes"));
@@ -836,6 +845,13 @@ fn build_sync_request(
         state.config.port,
         manifest.id,
         manifest.file
+    );
+    tracing::info!(
+        model = %manifest.id,
+        device = %device_id,
+        download_url = %download_url,
+        mirrors = %crate::repo::mirror_urls(&manifest).len(),
+        "syncing model to worker"
     );
     Ok(SyncRequest {
         model: Some(ModelInfo {
@@ -965,21 +981,55 @@ pub async fn clear_downloads(
 }
 
 /// `POST /control/downloads/{model_id}`: queue a repository model for download.
+///
+/// The optional body `{ "source": "<url>" }` makes that address the first one
+/// tried; the rest of the manifest stays as fallback.
 pub async fn start_download(
     State(state): State<AppState>,
     Path(model_id): Path<String>,
     headers: HeaderMap,
+    body: Option<Json<StartDownloadBody>>,
 ) -> Result<Json<DownloadSnapshot>, Response> {
     authorize(&state, &headers)?;
     let manifest = state
         .repo
         .get(&model_id)
         .ok_or_else(|| model_not_found(&model_id))?;
+    let source = body.and_then(|Json(body)| body.source);
     state
         .downloads
-        .start(manifest)
+        .start_with_source(manifest, source.as_deref())
         .map(Json)
         .map_err(download_error)
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StartDownloadBody {
+    /// Address to try first; must be listed in the model's sources.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// `POST /control/models/{model_id}/sources/probe`: check every download
+/// source of a repository model from this machine's network.
+pub async fn probe_model_sources(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<SourceProbeView>, Response> {
+    authorize(&state, &headers)?;
+    let manifest = state
+        .repo
+        .get(&model_id)
+        .ok_or_else(|| model_not_found(&model_id))?;
+    let results = state.downloads.probe_sources(&manifest).await;
+    Ok(Json(SourceProbeView { model_id, results }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceProbeView {
+    pub model_id: String,
+    pub results: Vec<SourceProbe>,
 }
 
 /// `POST /control/downloads/{model_id}/cancel`: stop an active download.
@@ -1084,7 +1134,10 @@ pub async fn logs(
     let Some(path) = newest_log_file(&config.dir, &config.file_prefix) else {
         return Ok(Json(empty));
     };
-    let limit = query.limit.unwrap_or(LOG_LINES_DEFAULT).clamp(1, LOG_LINES_MAX);
+    let limit = query
+        .limit
+        .unwrap_or(LOG_LINES_DEFAULT)
+        .clamp(1, LOG_LINES_MAX);
     let (lines, truncated) = read_log_tail(&path, limit, query.level.as_deref())
         .map_err(|err| internal(format!("read {}: {err}", path.display())))?;
     Ok(Json(LogPage {
@@ -1254,7 +1307,9 @@ pub async fn decide_pairing_request(
 ) -> Result<Json<serde_json::Value>, Response> {
     authorize(&state, &headers)?;
     if !state.pairing.approvals().decide(&id, body.approve) {
-        return Err(conflict(&format!("pairing request {id:?} is no longer pending")));
+        return Err(conflict(&format!(
+            "pairing request {id:?} is no longer pending"
+        )));
     }
     Ok(Json(serde_json::json!({
         "id": id,
@@ -1322,21 +1377,59 @@ fn auto_host() -> Option<String> {
     routed.map(|ip| ip.to_string())
 }
 
+/// Lowercase name fragments of adapters that belong to virtual networks
+/// (VMs, containers, VPN tunnels). A phone on the LAN cannot reach them.
+const VIRTUAL_INTERFACE_HINTS: &[&str] = &[
+    "vethernet",
+    "hyper-v",
+    "wsl",
+    "vmware",
+    "virtualbox",
+    "vbox",
+    "docker",
+    "tailscale",
+    "zerotier",
+    "wireguard",
+    "tun",
+    "tap",
+    "wg",
+];
+
+/// True for adapter names that look like a virtual network interface.
+fn is_virtual_interface(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    VIRTUAL_INTERFACE_HINTS
+        .iter()
+        .any(|hint| name.contains(hint))
+}
+
 /// First non-loopback, non-link-local private IPv4 from the interface list.
+///
+/// Virtual adapters are skipped while a physical one is available: their
+/// addresses (e.g. WSL's `172.26.80.1`) would win the numeric sort over the
+/// real Wi-Fi address (`192.168.1.105`) even though no phone can reach them.
 fn private_interface_ip() -> Option<std::net::Ipv4Addr> {
     let interfaces = if_addrs::get_if_addrs().ok()?;
-    let mut candidates: Vec<std::net::Ipv4Addr> = interfaces
+    let candidates: Vec<(&str, std::net::Ipv4Addr)> = interfaces
         .iter()
         .filter(|iface| !iface.is_loopback())
         .filter_map(|iface| match &iface.addr {
-            if_addrs::IfAddr::V4(v4) => Some(v4.ip),
+            if_addrs::IfAddr::V4(v4) => Some((iface.name.as_str(), v4.ip)),
             if_addrs::IfAddr::V6(_) => None,
         })
-        .filter(|ip| ip.is_private() && !ip.is_link_local())
+        .filter(|(_, ip)| ip.is_private() && !ip.is_link_local())
         .collect();
-    candidates.sort();
-    candidates.dedup();
-    candidates.first().copied()
+    let mut ips: Vec<_> = candidates
+        .iter()
+        .filter(|(name, _)| !is_virtual_interface(name))
+        .map(|(_, ip)| *ip)
+        .collect();
+    if ips.is_empty() {
+        ips = candidates.iter().map(|(_, ip)| *ip).collect();
+    }
+    ips.sort();
+    ips.dedup();
+    ips.first().copied()
 }
 
 /// Render text as an SVG QR code: one rect per horizontal run of modules.
@@ -1462,11 +1555,12 @@ fn download_error(err: DownloadError) -> Response {
         | DownloadError::Busy(_)
         | DownloadError::InUse(_) => StatusCode::CONFLICT,
         DownloadError::Quota { .. } => StatusCode::INSUFFICIENT_STORAGE,
-        DownloadError::InvalidManifest { .. } => StatusCode::BAD_REQUEST,
-        DownloadError::Io(_)
-        | DownloadError::Json(_)
-        | DownloadError::Http(_)
-        | DownloadError::Catalog(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        DownloadError::InvalidManifest { .. } | DownloadError::UnknownSource(_) => {
+            StatusCode::BAD_REQUEST
+        }
+        DownloadError::Io(_) | DownloadError::Json(_) | DownloadError::Http(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     };
     (
         status,
@@ -1587,7 +1681,9 @@ mod tests {
         // Minimum level: warn keeps warn and error.
         let (warn, _) = read_log_tail(&file, 10, Some("warn")).unwrap();
         assert_eq!(
-            warn.iter().map(|line| line.level.as_str()).collect::<Vec<_>>(),
+            warn.iter()
+                .map(|line| line.level.as_str())
+                .collect::<Vec<_>>(),
             ["WARN", "ERROR"]
         );
 

@@ -39,7 +39,14 @@ pub struct LoadConfig {
 
 impl Default for LoadConfig {
     fn default() -> Self {
-        Self { n_ctx: 8192, n_threads: 0, n_gpu_layers: 0, kv_type: KvType::default(), use_mmap: true, use_mlock: false }
+        Self {
+            n_ctx: 8192,
+            n_threads: 0,
+            n_gpu_layers: 0,
+            kv_type: KvType::default(),
+            use_mmap: true,
+            use_mlock: false,
+        }
     }
 }
 
@@ -71,26 +78,48 @@ pub struct SamplingParams {
 
 impl Default for SamplingParams {
     fn default() -> Self {
-        Self { temperature: 0.7, top_p: 0.95, top_k: 40, repeat_penalty: 1.1, max_tokens: 4096, seed: None }
+        Self {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 40,
+            repeat_penalty: 1.1,
+            max_tokens: 4096,
+            seed: None,
+        }
     }
 }
 
 impl SamplingParams {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         if !(0.0..=2.0).contains(&self.temperature) {
-            return Err(ProtocolError::new(ErrorCode::Internal, "temperature must be in [0, 2]"));
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                "temperature must be in [0, 2]",
+            ));
         }
         if !(0.0..=1.0).contains(&self.top_p) || self.top_p == 0.0 {
-            return Err(ProtocolError::new(ErrorCode::Internal, "top_p must be in (0, 1]"));
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                "top_p must be in (0, 1]",
+            ));
         }
         if self.top_k == 0 {
-            return Err(ProtocolError::new(ErrorCode::Internal, "top_k must be greater than zero"));
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                "top_k must be greater than zero",
+            ));
         }
         if self.repeat_penalty <= 0.0 {
-            return Err(ProtocolError::new(ErrorCode::Internal, "repeat_penalty must be positive"));
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                "repeat_penalty must be positive",
+            ));
         }
         if self.max_tokens == 0 {
-            return Err(ProtocolError::new(ErrorCode::Internal, "max_tokens must be greater than zero"));
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                "max_tokens must be greater than zero",
+            ));
         }
         Ok(())
     }
@@ -118,11 +147,20 @@ mod tests {
 
     #[test]
     fn rejects_invalid_sampling() {
-        let bad = SamplingParams { temperature: 3.0, ..Default::default() };
+        let bad = SamplingParams {
+            temperature: 3.0,
+            ..Default::default()
+        };
         assert!(bad.validate().is_err());
-        let bad = SamplingParams { top_k: 0, ..Default::default() };
+        let bad = SamplingParams {
+            top_k: 0,
+            ..Default::default()
+        };
         assert!(bad.validate().is_err());
-        let bad = SamplingParams { max_tokens: 0, ..Default::default() };
+        let bad = SamplingParams {
+            max_tokens: 0,
+            ..Default::default()
+        };
         assert!(bad.validate().is_err());
     }
 }

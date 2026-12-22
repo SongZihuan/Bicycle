@@ -22,8 +22,8 @@ enum class ThemeMode(val key: String) {
 }
 
 /**
- * UI-only preferences (currently the theme) kept apart from pairing and
- * engine tuning so clearing a pairing never touches them.
+ * UI-only preferences (theme and optional custom repository JSON URL) kept
+ * apart from pairing and engine tuning so clearing a pairing never touches them.
  */
 class UiPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
@@ -32,7 +32,16 @@ class UiPrefs(context: Context) {
         get() = ThemeMode.fromKey(prefs.getString(KEY_THEME, null))
         set(value) = prefs.edit().putString(KEY_THEME, value.key).apply()
 
+    /**
+     * Optional override URL for repository JSON (`GET /models` or `catalog.json`).
+     * Empty means auto-derive from the paired router's HTTP port.
+     */
+    var repoJsonUrl: String
+        get() = prefs.getString(KEY_REPO_JSON_URL, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_REPO_JSON_URL, value.trim()).apply()
+
     private companion object {
         const val KEY_THEME = "theme_mode"
+        const val KEY_REPO_JSON_URL = "repo_json_url"
     }
 }

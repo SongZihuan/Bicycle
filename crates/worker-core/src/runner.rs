@@ -43,12 +43,14 @@ pub const TERMINAL_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Snapshot of the runner, used to fill `DeviceStatus`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RunnerStatus {
     pub active_model: Option<String>,
     pub lifecycle: Lifecycle,
     /// Last switch phase reported while a switch is running.
     pub switch_phase: Option<SwitchPhase>,
+    /// Decode speed of the last finished generation, tokens/second.
+    pub tokens_per_sec: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -126,13 +128,102 @@ impl SwitchCompletion {
     }
 }
 
-/// Handle used by the session to drive the runner.
-#[derive(Debug, Clone)]
-pub struct RunnerHandle {
+/// Publishes runner snapshots and wakes the session when they change.
+///
+/// The session turns each wake-up into one `DeviceStatus` frame, so the
+/// router learns about load/unload/switch transitions (and fresh decode
+/// speed) without polling.
+#[derive(Clone)]
+struct StatusSink {
+    status: Arc<Mutex<RunnerStatus>>,
+    events: Arc<Mutex<Option<mpsc::Sender<bool>>>>,
+}
+
+impl StatusSink {
+    /// Replace the snapshot and notify when it actually changed.
+    /// `urgent` frames bypass the session's telemetry throttle.
+    fn publish(
+        &self,
+        lifecycle: Lifecycle,
+        switch_phase: Option<SwitchPhase>,
+        engine: &dyn Engine,
+        urgent: bool,
+    ) {
+        let mut status = self.status.lock().expect("status poisoned");
+        let next = RunnerStatus {
+            active_model: engine.active_model().map(str::to_owned),
+            lifecycle,
+            switch_phase,
+            tokens_per_sec: status.tokens_per_sec,
+        };
+        if *status == next {
+            return;
+        }
+        *status = next;
+        drop(status);
+        self.notify(urgent);
+    }
+
+    /// Record the model the engine actually holds (generation may unload it).
+    fn record_active_model(&self, engine: &dyn Engine) {
+        let model = engine.active_model().map(str::to_owned);
+        let mut status = self.status.lock().expect("status poisoned");
+        if status.active_model == model {
+            return;
+        }
+        status.active_model = model;
+        drop(status);
+        self.notify(false);
+    }
+
+    /// Record the decode speed of a finished generation.
+    fn record_tokens_per_sec(&self, tokens_per_sec: f32) {
+        let mut status = self.status.lock().expect("status poisoned");
+        if (status.tokens_per_sec - tokens_per_sec).abs() < 0.5 {
+            return;
+        }
+        status.tokens_per_sec = tokens_per_sec;
+        drop(status);
+        self.notify(false);
+    }
+
+    fn notify(&self, urgent: bool) {
+        if let Some(events) = self.events.lock().expect("status events poisoned").as_ref() {
+            // A full queue already has a wake-up pending: the session always
+            // pushes the latest snapshot, so dropping this one is safe.
+            let _ = events.try_send(urgent);
+        }
+    }
+}
+
+/// State shared by every [`RunnerHandle`] clone.
+///
+/// Handles are cloned freely (status snapshots, sync tasks, the Android
+/// service ticker), so cancellation on drop belongs here: it runs exactly
+/// once, when the *last* handle goes away, instead of on every clone drop.
+#[derive(Debug)]
+struct RunnerShared {
     tx: mpsc::Sender<RunnerCommand>,
     aborts: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     status: Arc<Mutex<RunnerStatus>>,
     switching: Arc<AtomicUsize>,
+    status_events: Arc<Mutex<Option<mpsc::Sender<bool>>>>,
+}
+
+impl Drop for RunnerShared {
+    fn drop(&mut self) {
+        // The session is going away: cancel in-flight work so the runner
+        // thread exits promptly instead of finishing a long generation.
+        for abort in self.aborts.lock().expect("aborts poisoned").values() {
+            abort.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Handle used by the session to drive the runner.
+#[derive(Debug, Clone)]
+pub struct RunnerHandle {
+    shared: Arc<RunnerShared>,
     supports_embed: bool,
 }
 
@@ -143,25 +234,47 @@ impl RunnerHandle {
         let aborts = Arc::new(Mutex::new(HashMap::new()));
         let status = Arc::new(Mutex::new(RunnerStatus::default()));
         let switching = Arc::new(AtomicUsize::new(0));
+        let status_events = Arc::new(Mutex::new(None));
         let supports_embed = engine.supports_embed();
 
         let thread_aborts = aborts.clone();
-        let thread_status = status.clone();
         let thread_switching = switching.clone();
+        let sink = StatusSink {
+            status: status.clone(),
+            events: status_events.clone(),
+        };
         std::thread::Builder::new()
             .name("bicycle-runner".into())
             .spawn(move || {
-                runner_loop(engine, rx, thread_aborts, thread_status, thread_switching);
+                runner_loop(engine, rx, thread_aborts, sink, thread_switching);
             })
             .expect("spawn runner thread");
 
         Self {
-            tx,
-            aborts,
-            status,
-            switching,
+            shared: Arc::new(RunnerShared {
+                tx,
+                aborts,
+                status,
+                switching,
+                status_events,
+            }),
             supports_embed,
         }
+    }
+
+    /// Wake the session whenever the runner snapshot changes. `true` marks
+    /// lifecycle transitions, which skip the telemetry throttle.
+    pub fn set_status_notifier(&self, events: mpsc::Sender<bool>) {
+        *self
+            .shared
+            .status_events
+            .lock()
+            .expect("status events poisoned") = Some(events);
+    }
+
+    /// Commands queued behind the one the runner is executing.
+    pub fn queue_depth(&self) -> u32 {
+        (self.shared.tx.max_capacity() - self.shared.tx.capacity()) as u32
     }
 
     /// Whether the engine behind this runner can serve embedding requests.
@@ -170,19 +283,20 @@ impl RunnerHandle {
     }
 
     pub fn status(&self) -> RunnerStatus {
-        self.status.lock().expect("status poisoned").clone()
+        self.shared.status.lock().expect("status poisoned").clone()
     }
 
     /// Whether a switch is queued or running. New generations are rejected
     /// while this is true.
     pub fn is_switching(&self) -> bool {
-        self.switching.load(Ordering::SeqCst) > 0
+        self.shared.switching.load(Ordering::SeqCst) > 0
     }
 
     /// Flip the abort flag of a running request (idempotent, unknown ids are
     /// a no-op).
     pub fn stop(&self, target_request_id: &str) {
         if let Some(flag) = self
+            .shared
             .aborts
             .lock()
             .expect("aborts poisoned")
@@ -219,7 +333,8 @@ impl RunnerHandle {
         options: LoadConfig,
         events: mpsc::Sender<WorkerMessage>,
     ) -> Result<(), DispatchError> {
-        self.tx
+        self.shared
+            .tx
             .try_send(RunnerCommand::Load {
                 request_id,
                 model_id,
@@ -234,7 +349,8 @@ impl RunnerHandle {
         request_id: String,
         events: mpsc::Sender<WorkerMessage>,
     ) -> Result<(), DispatchError> {
-        self.tx
+        self.shared
+            .tx
             .try_send(RunnerCommand::Unload { request_id, events })
             .map_err(map_send_error)
     }
@@ -249,11 +365,12 @@ impl RunnerHandle {
         // `Cancel` switches and the drain watchdog can cancel it even if the
         // runner has not picked it up yet.
         let abort = Arc::new(AtomicBool::new(false));
-        self.aborts
+        self.shared
+            .aborts
             .lock()
             .expect("aborts poisoned")
             .insert(request_id.clone(), abort.clone());
-        match self.tx.try_send(RunnerCommand::Generate {
+        match self.shared.tx.try_send(RunnerCommand::Generate {
             request_id: request_id.clone(),
             request,
             events,
@@ -261,7 +378,8 @@ impl RunnerHandle {
         }) {
             Ok(()) => Ok(()),
             Err(err) => {
-                self.aborts
+                self.shared
+                    .aborts
                     .lock()
                     .expect("aborts poisoned")
                     .remove(&request_id);
@@ -279,7 +397,7 @@ impl RunnerHandle {
         request: EmbedRequest,
         events: mpsc::Sender<WorkerMessage>,
     ) -> Result<(), DispatchError> {
-        match self.tx.try_send(RunnerCommand::Embed {
+        match self.shared.tx.try_send(RunnerCommand::Embed {
             request_id,
             request,
             events,
@@ -313,15 +431,15 @@ impl RunnerHandle {
 
         // Mark the runner as switching before enqueueing so the session
         // rejects new generations from this point on.
-        self.switching.fetch_add(1, Ordering::SeqCst);
+        self.shared.switching.fetch_add(1, Ordering::SeqCst);
         let command = RunnerCommand::Switch {
             request_id,
             request,
             events,
             completion: completion.clone(),
         };
-        if let Err(err) = self.tx.try_send(command) {
-            self.switching.fetch_sub(1, Ordering::SeqCst);
+        if let Err(err) = self.shared.tx.try_send(command) {
+            self.shared.switching.fetch_sub(1, Ordering::SeqCst);
             completion.finish();
             return Err(map_send_error(err));
         }
@@ -331,7 +449,7 @@ impl RunnerHandle {
             BusyPolicy::Cancel => self.abort_all(),
             // Wait for running work, but give up after the deadline.
             BusyPolicy::Drain => {
-                spawn_drain_watchdog(self.aborts.clone(), completion, drain_timeout);
+                spawn_drain_watchdog(self.shared.aborts.clone(), completion, drain_timeout);
             }
             // Wait for running work indefinitely.
             _ => {}
@@ -341,17 +459,9 @@ impl RunnerHandle {
 
     /// Flip the abort flag of every running generation.
     fn abort_all(&self) {
-        for abort in self.aborts.lock().expect("aborts poisoned").values() {
+        for abort in self.shared.aborts.lock().expect("aborts poisoned").values() {
             abort.store(true, Ordering::SeqCst);
         }
-    }
-}
-
-impl Drop for RunnerHandle {
-    fn drop(&mut self) {
-        // The session is going away: cancel in-flight work so the runner
-        // thread exits promptly instead of finishing a long generation.
-        self.abort_all();
     }
 }
 
@@ -389,7 +499,7 @@ fn runner_loop(
     mut engine: Box<dyn Engine>,
     mut rx: mpsc::Receiver<RunnerCommand>,
     aborts: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
-    status: Arc<Mutex<RunnerStatus>>,
+    sink: StatusSink,
     switching: Arc<AtomicUsize>,
 ) {
     let mut lifecycle = Lifecycle::Unloaded;
@@ -433,7 +543,7 @@ fn runner_loop(
                     continue;
                 };
                 lifecycle = next;
-                publish(&status, lifecycle, None, &*engine);
+                sink.publish(lifecycle, None, &*engine, true);
                 let _ = events.blocking_send(state(&model_id, RuntimeState::Loading, ""));
 
                 match engine.load(&model_id, &options) {
@@ -441,13 +551,13 @@ fn runner_loop(
                         active_load = options;
                         lifecycle = transition(lifecycle, LifecycleEvent::LoadSucceeded)
                             .unwrap_or(lifecycle);
-                        publish(&status, lifecycle, None, &*engine);
+                        sink.publish(lifecycle, None, &*engine, true);
                         let _ = events.blocking_send(state(&model_id, RuntimeState::Ready, ""));
                     }
                     Err(err) => {
                         lifecycle =
                             transition(lifecycle, LifecycleEvent::Failed).unwrap_or(lifecycle);
-                        publish(&status, lifecycle, None, &*engine);
+                        sink.publish(lifecycle, None, &*engine, true);
                         let _ = events.blocking_send(state(
                             &model_id,
                             RuntimeState::Failed,
@@ -464,7 +574,7 @@ fn runner_loop(
                     && let Ok(next) = transition(lifecycle, LifecycleEvent::UnloadRequested)
                 {
                     lifecycle = next;
-                    publish(&status, lifecycle, None, &*engine);
+                    sink.publish(lifecycle, None, &*engine, true);
                     let _ = events.blocking_send(WorkerMessage::event(
                         &request_id,
                         seq.next(),
@@ -481,7 +591,7 @@ fn runner_loop(
                 active_load = LoadConfig::default();
                 lifecycle = transition(lifecycle, LifecycleEvent::UnloadSucceeded)
                     .unwrap_or(Lifecycle::Unloaded);
-                publish(&status, lifecycle, None, &*engine);
+                sink.publish(lifecycle, None, &*engine, true);
                 let _ = events.blocking_send(WorkerMessage::event(
                     &request_id,
                     seq.next(),
@@ -519,7 +629,7 @@ fn runner_loop(
                     &events,
                     &abort,
                     &aborts,
-                    &status,
+                    &sink,
                 );
             }
 
@@ -557,29 +667,15 @@ fn runner_loop(
                     request,
                     &events,
                     &aborts,
-                    &status,
+                    &sink,
                     &completion,
                 );
-                publish(&status, lifecycle, None, &*engine);
+                sink.publish(lifecycle, None, &*engine, true);
                 completion.finish();
                 switching.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
-}
-
-/// Publish the runner snapshot read by `DeviceStatus`.
-fn publish(
-    status: &Mutex<RunnerStatus>,
-    lifecycle: Lifecycle,
-    switch_phase: Option<SwitchPhase>,
-    engine: &dyn Engine,
-) {
-    *status.lock().expect("status poisoned") = RunnerStatus {
-        active_model: engine.active_model().map(str::to_owned),
-        lifecycle,
-        switch_phase,
-    };
 }
 
 /// Embed a batch of inputs and reply with a single `EmbedResponse` frame
@@ -639,7 +735,7 @@ fn generate(
     events: &mpsc::Sender<WorkerMessage>,
     abort: &AtomicBool,
     aborts: &Mutex<HashMap<String, Arc<AtomicBool>>>,
-    status: &Mutex<RunnerStatus>,
+    sink: &StatusSink,
 ) {
     // Shares one sequence counter between the start and token callbacks.
     let seq = std::cell::Cell::new(0u64);
@@ -720,10 +816,16 @@ fn generate(
     );
 
     aborts.lock().expect("aborts poisoned").remove(request_id);
-    status.lock().expect("status poisoned").active_model = engine.active_model().map(str::to_owned);
+    sink.record_active_model(engine);
 
     match result {
         Ok(stats) => {
+            let tokens_per_sec = if stats.decode_ms > 0.0 {
+                stats.completion_tokens as f32 * 1000.0 / stats.decode_ms as f32
+            } else {
+                0.0
+            };
+            sink.record_tokens_per_sec(tokens_per_sec);
             let frame = WorkerMessage::event(
                 request_id,
                 next(),
@@ -779,7 +881,7 @@ fn switch_model(
     request: SwitchRequest,
     events: &mpsc::Sender<WorkerMessage>,
     aborts: &Mutex<HashMap<String, Arc<AtomicBool>>>,
-    status: &Mutex<RunnerStatus>,
+    sink: &StatusSink,
     completion: &SwitchCompletion,
 ) {
     let mut seq = Seq::default();
@@ -831,7 +933,7 @@ fn switch_model(
         SwitchPhase::Draining,
         "",
     );
-    publish(status, *lifecycle, Some(machine.phase()), engine);
+    sink.publish(*lifecycle, Some(machine.phase()), engine, true);
     // Draining is over: the watchdog must not cancel the switch itself.
     completion.finish();
 
@@ -861,13 +963,13 @@ fn switch_model(
         if let Ok(next) = transition(*lifecycle, LifecycleEvent::UnloadRequested) {
             *lifecycle = next;
         }
-        publish(status, *lifecycle, Some(machine.phase()), engine);
+        sink.publish(*lifecycle, Some(machine.phase()), engine, true);
         engine.unload();
         *active_load = LoadConfig::default();
         unloaded = true;
         *lifecycle =
             transition(*lifecycle, LifecycleEvent::UnloadSucceeded).unwrap_or(Lifecycle::Unloaded);
-        publish(status, *lifecycle, Some(machine.phase()), engine);
+        sink.publish(*lifecycle, Some(machine.phase()), engine, true);
     }
 
     if abort.load(Ordering::SeqCst) {
@@ -906,7 +1008,7 @@ fn switch_model(
     if let Ok(next) = transition(*lifecycle, LifecycleEvent::LoadRequested) {
         *lifecycle = next;
     }
-    publish(status, *lifecycle, Some(machine.phase()), engine);
+    sink.publish(*lifecycle, Some(machine.phase()), engine, true);
 
     if let Err(err) = engine.load(&target, &switch_load) {
         *lifecycle = transition(*lifecycle, LifecycleEvent::Failed).unwrap_or(Lifecycle::Failed);
@@ -924,7 +1026,7 @@ fn switch_model(
     }
     *active_load = switch_load;
     *lifecycle = transition(*lifecycle, LifecycleEvent::LoadSucceeded).unwrap_or(Lifecycle::Ready);
-    publish(status, *lifecycle, Some(machine.phase()), engine);
+    sink.publish(*lifecycle, Some(machine.phase()), engine, true);
 
     if abort.load(Ordering::SeqCst) {
         engine.unload();
@@ -992,7 +1094,7 @@ fn switch_model(
         SwitchPhase::Ready,
         "",
     );
-    publish(status, *lifecycle, None, engine);
+    sink.publish(*lifecycle, None, engine, true);
     aborts.lock().expect("aborts poisoned").remove(request_id);
 }
 
@@ -1125,6 +1227,28 @@ mod tests {
     use super::*;
     use crate::engine::MockEngine;
 
+    #[tokio::test]
+    async fn status_changes_wake_the_session() {
+        let handle = RunnerHandle::spawn(Box::new(MockEngine::default()), 4);
+        let (events, mut rx) = mpsc::channel(8);
+        handle.set_status_notifier(events);
+        let (frames, _frame_rx) = mpsc::channel(8);
+
+        handle
+            .load("load-1".into(), "m".into(), 4096, frames)
+            .await
+            .unwrap();
+
+        // Loading and then Ready are signalled; lifecycle frames are urgent
+        // so the session pushes them without waiting for the throttle.
+        let urgent = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("a status notification arrives")
+            .expect("the event channel stays open");
+        assert!(urgent);
+        wait_until(&handle, |status| status.lifecycle == Lifecycle::Ready).await;
+    }
+
     fn request() -> GenerateRequest {
         GenerateRequest {
             model_id: "m".into(),
@@ -1247,6 +1371,61 @@ mod tests {
             }
         }
         assert!(saw_full, "expected the bounded queue to fill");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_temporary_clone_does_not_cancel_work() {
+        let engine = MockEngine::new(std::iter::repeat_n("x", 6)).slow(Duration::from_millis(10));
+        let handle = RunnerHandle::spawn(Box::new(engine), 8);
+        let (gen_tx, mut gen_rx) = mpsc::channel(64);
+        handle
+            .load("load-a".into(), "m".into(), 4096, gen_tx.clone())
+            .await
+            .unwrap();
+        wait_model_ready(&mut gen_rx, "m").await;
+
+        handle
+            .generate("gen-1".into(), request(), gen_tx)
+            .await
+            .unwrap();
+        wait_gen_started(&mut gen_rx).await;
+
+        // The Android service ticker clones a status snapshot every second and
+        // drops it again: that must never touch in-flight work.
+        let snapshot = handle.clone();
+        drop(snapshot);
+
+        assert!(matches!(
+            gen_terminal(&mut gen_rx).await,
+            gen_event::Event::Finished(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_handle_cancels_running_work() {
+        let engine = MockEngine::new(std::iter::repeat_n("x", 50)).slow(Duration::from_millis(10));
+        let handle = RunnerHandle::spawn(Box::new(engine), 8);
+        let (gen_tx, mut gen_rx) = mpsc::channel(64);
+        handle
+            .load("load-a".into(), "m".into(), 4096, gen_tx.clone())
+            .await
+            .unwrap();
+        wait_model_ready(&mut gen_rx, "m").await;
+
+        handle
+            .generate("gen-1".into(), request(), gen_tx)
+            .await
+            .unwrap();
+        wait_gen_started(&mut gen_rx).await;
+
+        // The very last handle going away means the session ended: the
+        // runner must not keep decoding for nobody.
+        drop(handle);
+
+        assert!(matches!(
+            gen_terminal(&mut gen_rx).await,
+            gen_event::Event::Error(_)
+        ));
     }
 
     // ------------------------------------------------------------------

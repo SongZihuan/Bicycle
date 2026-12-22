@@ -21,7 +21,11 @@ pub struct IndexEntry {
 
 impl RepoIndex {
     pub fn new(generated_at: impl Into<String>, models: Vec<IndexEntry>) -> Self {
-        Self { schema_version: crate::version::MANIFEST_SCHEMA_VERSION, generated_at: generated_at.into(), models }
+        Self {
+            schema_version: crate::version::MANIFEST_SCHEMA_VERSION,
+            generated_at: generated_at.into(),
+            models,
+        }
     }
 
     pub fn find(&self, id: &str) -> Option<&IndexEntry> {
@@ -37,7 +41,10 @@ mod tests {
     fn find_entry() {
         let index = RepoIndex::new(
             "2026-12-18T10:00:00Z",
-            vec![IndexEntry { id: "a".into(), manifest_path: "models/a/manifest.json".into() }],
+            vec![IndexEntry {
+                id: "a".into(),
+                manifest_path: "models/a/manifest.json".into(),
+            }],
         );
         assert_eq!(index.schema_version, 1);
         assert!(index.find("a").is_some());

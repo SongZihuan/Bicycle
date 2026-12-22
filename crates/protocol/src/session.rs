@@ -41,24 +41,38 @@ impl Seq {
 impl WorkerMessage {
     /// Session-level frame: no request id, no sequence.
     pub fn session(body: worker_message::Body) -> Self {
-        Self { request_id: String::new(), seq: 0, body: Some(body) }
+        Self {
+            request_id: String::new(),
+            seq: 0,
+            body: Some(body),
+        }
     }
 
     /// Streamed event belonging to one logical request.
     pub fn event(request_id: impl Into<String>, seq: u64, body: worker_message::Body) -> Self {
-        Self { request_id: request_id.into(), seq, body: Some(body) }
+        Self {
+            request_id: request_id.into(),
+            seq,
+            body: Some(body),
+        }
     }
 }
 
 impl RouterMessage {
     /// Request frame addressed to one worker.
     pub fn request(request_id: impl Into<String>, body: router_message::Body) -> Self {
-        Self { request_id: request_id.into(), body: Some(body) }
+        Self {
+            request_id: request_id.into(),
+            body: Some(body),
+        }
     }
 
     /// Session-level frame: no request id, no sequence.
     pub fn session(body: router_message::Body) -> Self {
-        Self { request_id: String::new(), body: Some(body) }
+        Self {
+            request_id: String::new(),
+            body: Some(body),
+        }
     }
 }
 
@@ -75,7 +89,11 @@ pub struct DedupeWindow {
 
 impl DedupeWindow {
     pub fn new(capacity: usize, ttl: Duration) -> Self {
-        Self { capacity, ttl, entries: VecDeque::new() }
+        Self {
+            capacity,
+            ttl,
+            entries: VecDeque::new(),
+        }
     }
 
     /// Record `id` and report whether it was already seen within the window.
@@ -156,7 +174,10 @@ mod tests {
         let bytes = hello.encode_to_vec();
         assert_eq!(WorkerMessage::decode(&*bytes).unwrap(), hello);
 
-        let ping = RouterMessage::request("req-1", router_message::Body::Ping(Ping { sent_unix_ms: 42 }));
+        let ping = RouterMessage::request(
+            "req-1",
+            router_message::Body::Ping(Ping { sent_unix_ms: 42 }),
+        );
         let bytes = ping.encode_to_vec();
         assert_eq!(RouterMessage::decode(&*bytes).unwrap(), ping);
 
@@ -188,7 +209,8 @@ mod tests {
     #[test]
     fn unknown_fields_are_ignored() {
         // A field added by a newer peer (number 999) must not break decoding.
-        let ping = RouterMessage::request("r", router_message::Body::Ping(Ping { sent_unix_ms: 1 }));
+        let ping =
+            RouterMessage::request("r", router_message::Body::Ping(Ping { sent_unix_ms: 1 }));
         let mut bytes = ping.encode_to_vec();
         // Append an unknown varint field: tag = (999 << 3) | 0.
         bytes.extend_from_slice(&[0xB8, 0x3E, 0x07]);

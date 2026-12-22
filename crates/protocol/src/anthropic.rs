@@ -460,7 +460,10 @@ mod tests {
         assert_eq!(v["usage"]["output_tokens"], 5);
 
         let stop = StreamEvent::MessageStop;
-        assert_eq!(serde_json::to_value(&stop).unwrap(), json!({ "type": "message_stop" }));
+        assert_eq!(
+            serde_json::to_value(&stop).unwrap(),
+            json!({ "type": "message_stop" })
+        );
     }
 
     #[test]

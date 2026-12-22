@@ -105,12 +105,16 @@ pub async fn list_conversations(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    let page = match state.sessions.list_page_ordered(
-        page_limit(query.limit),
-        query.after.as_deref(),
-        query.q.as_deref(),
-        ascending(query.order.as_deref()),
-    ).await {
+    let page = match state
+        .sessions
+        .list_page_ordered(
+            page_limit(query.limit),
+            query.after.as_deref(),
+            query.q.as_deref(),
+            ascending(query.order.as_deref()),
+        )
+        .await
+    {
         Ok(page) => page,
         Err(err) => return internal(err),
     };
@@ -225,12 +229,16 @@ pub async fn list_items(
         Ok(cursor) => cursor.flatten(),
         Err(response) => return response,
     };
-    let page = match state.sessions.messages_page_ordered(
-        &id,
-        cursor,
-        page_limit(query.limit),
-        ascending(query.order.as_deref()),
-    ).await {
+    let page = match state
+        .sessions
+        .messages_page_ordered(
+            &id,
+            cursor,
+            page_limit(query.limit),
+            ascending(query.order.as_deref()),
+        )
+        .await
+    {
         Ok(page) => page,
         Err(err) => return internal(err),
     };

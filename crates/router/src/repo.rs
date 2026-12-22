@@ -182,30 +182,6 @@ impl ModelRepository {
         Ok(count)
     }
 
-    /// Remove one model from `<root>/catalog.json` so a deleted model is not
-    /// re-seeded on the next start. A missing catalog is a no-op.
-    pub fn remove_from_catalog(&self, id: &str) -> Result<(), RepoError> {
-        let path = self.root.join(CATALOG_FILE);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Ok(());
-        };
-        let mut catalog: serde_json::Value = serde_json::from_str(&text)?;
-        let entries = match &mut catalog {
-            serde_json::Value::Array(models) => Some(models),
-            serde_json::Value::Object(map) => match map.get_mut("models") {
-                Some(serde_json::Value::Array(models)) => Some(models),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(models) = entries {
-            let target = id;
-            models.retain(|model| model.get("id").and_then(|value| value.as_str()) != Some(target));
-        }
-        std::fs::write(&path, serde_json::to_string_pretty(&catalog)?)?;
-        Ok(())
-    }
-
     /// Whether the model's GGUF file is present with the expected size.
     pub fn is_downloaded(&self, manifest: &ModelManifest) -> bool {
         let path = self
@@ -557,9 +533,9 @@ mod tests {
             Err(RepoError::InvalidManifest { .. })
         ));
 
-        // Deleting a model also drops it from the catalog so it is not
-        // re-seeded on the next start.
-        repo.remove_from_catalog(&first_id).unwrap();
+        // The catalog file is repository data: dropping a model from the
+        // in-memory view never rewrites it, so it is re-seeded on next start.
+        repo.remove(&first_id);
         let on_disk: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(root.join(CATALOG_FILE)).unwrap())
                 .unwrap();
@@ -568,7 +544,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|model| model["id"] != first_id.as_str())
+                .any(|model| model["id"] == first_id.as_str())
         );
 
         std::fs::remove_dir_all(root).unwrap();

@@ -29,10 +29,10 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     chat::{self, ChatError, TurnRecorder},
+    control_api::{ControlError, authorize},
     http::AppState,
     scheduler::RouteError,
     session::{MessagePage, MessageStatus, SessionPage, SessionSummary},
-    control_api::{ControlError, authorize},
     worker_link::LinkError,
 };
 
@@ -157,7 +157,12 @@ pub async fn update_session(
         if model_id.trim().is_empty() {
             return Err(bad_request("model_id must not be empty"));
         }
-        if !state.sessions.set_model(&id, &model_id).await.map_err(internal)? {
+        if !state
+            .sessions
+            .set_model(&id, &model_id)
+            .await
+            .map_err(internal)?
+        {
             return Err(not_found(&id));
         }
         // The old placement (and its KV) no longer belongs to this session.
@@ -324,13 +329,15 @@ pub async fn send_message(
     let dispatched = match chat::dispatch_chat(&state, &id, &request).await {
         Ok(dispatched) => dispatched,
         Err(err) => {
-            recorder.finish(
-                "",
-                MessageStatus::Error,
-                "error",
-                None,
-                Some(&err.to_string()),
-            ).await;
+            recorder
+                .finish(
+                    "",
+                    MessageStatus::Error,
+                    "error",
+                    None,
+                    Some(&err.to_string()),
+                )
+                .await;
             return Err(chat_error(err));
         }
     };
@@ -352,13 +359,15 @@ pub async fn send_message(
         loop {
             let frame = match tokio::time::timeout(timeout, generation.next()).await {
                 Err(_) => {
-                    let assistant_id = recorder.finish(
-                        &emitted,
-                        MessageStatus::Error,
-                        "timeout",
-                        None,
-                        Some("worker_timeout"),
-                    ).await;
+                    let assistant_id = recorder
+                        .finish(
+                            &emitted,
+                            MessageStatus::Error,
+                            "timeout",
+                            None,
+                            Some("worker_timeout"),
+                        )
+                        .await;
                     let _ = send_event(
                         &tx,
                         &SessionEvent::Error {
@@ -371,13 +380,15 @@ pub async fn send_message(
                     break;
                 }
                 Ok(None) => {
-                    let assistant_id = recorder.finish(
-                        &emitted,
-                        MessageStatus::Error,
-                        "error",
-                        None,
-                        Some("worker_disconnected"),
-                    ).await;
+                    let assistant_id = recorder
+                        .finish(
+                            &emitted,
+                            MessageStatus::Error,
+                            "error",
+                            None,
+                            Some("worker_disconnected"),
+                        )
+                        .await;
                     let _ = send_event(
                         &tx,
                         &SessionEvent::Error {
@@ -412,26 +423,18 @@ pub async fn send_message(
                         emitted.push_str(&token.text);
                         if !send_event(&tx, &SessionEvent::Token { text: token.text }).await {
                             // The client went away; keep what it saw.
-                            recorder.finish(
-                                &emitted,
-                                MessageStatus::Partial,
-                                "cancelled",
-                                None,
-                                None,
-                            ).await;
+                            recorder
+                                .finish(&emitted, MessageStatus::Partial, "cancelled", None, None)
+                                .await;
                             break;
                         }
                     }
                     Some(gen_event::Event::Finished(stats)) => {
                         let usage = Usage::new(stats.prompt_tokens, stats.completion_tokens);
                         let finish = finish_name(stats.finish_reason);
-                        let assistant_id = recorder.finish(
-                            &emitted,
-                            MessageStatus::Complete,
-                            finish,
-                            Some(usage),
-                            None,
-                        ).await;
+                        let assistant_id = recorder
+                            .finish(&emitted, MessageStatus::Complete, finish, Some(usage), None)
+                            .await;
                         let _ = send_event(
                             &tx,
                             &SessionEvent::Finished {
@@ -445,13 +448,15 @@ pub async fn send_message(
                         break;
                     }
                     Some(gen_event::Event::Error(err)) => {
-                        let assistant_id = recorder.finish(
-                            &emitted,
-                            MessageStatus::Error,
-                            "error",
-                            None,
-                            Some(&err.message),
-                        ).await;
+                        let assistant_id = recorder
+                            .finish(
+                                &emitted,
+                                MessageStatus::Error,
+                                "error",
+                                None,
+                                Some(&err.message),
+                            )
+                            .await;
                         let _ = send_event(
                             &tx,
                             &SessionEvent::Error {
@@ -466,13 +471,15 @@ pub async fn send_message(
                     None => {}
                 },
                 Some(worker_message::Body::Error(err)) => {
-                    let assistant_id = recorder.finish(
-                        &emitted,
-                        MessageStatus::Error,
-                        "error",
-                        None,
-                        Some(&err.message),
-                    ).await;
+                    let assistant_id = recorder
+                        .finish(
+                            &emitted,
+                            MessageStatus::Error,
+                            "error",
+                            None,
+                            Some(&err.message),
+                        )
+                        .await;
                     let _ = send_event(
                         &tx,
                         &SessionEvent::Error {

@@ -557,7 +557,10 @@ mod tests {
         let guard = s.begin_switch("a").unwrap();
         let second = s.begin_switch("a").unwrap();
         drop(guard);
-        assert!(s.worker("a").unwrap().is_switching(), "one reservation is still held");
+        assert!(
+            s.worker("a").unwrap().is_switching(),
+            "one reservation is still held"
+        );
         drop(second);
         assert!(!s.worker("a").unwrap().is_switching());
     }

@@ -12,7 +12,7 @@ use bicycle_worker_core::engine::{
     Engine, EngineError, EngineToken, GenStart, GenStats, GenerateInput,
 };
 use jni::{
-    JavaVM, JNIEnv,
+    JNIEnv, JavaVM,
     objects::{GlobalRef, JObject, JString, JValue, JValueOwned},
 };
 
@@ -143,10 +143,6 @@ impl Engine for RemoteEngine {
         .j()
         .map_err(jni_err)?;
 
-        // The bridge does not report prompt facts yet; announce the start so
-        // the runner still emits GenStarted before the first token.
-        on_start(GenStart::default());
-
         let result = loop {
             if abort.load(Ordering::Relaxed) {
                 let _ = call(
@@ -177,6 +173,12 @@ impl Engine for RemoteEngine {
                 .map_err(|err| EngineError::Other(format!("llm event: {err}")))?;
 
             match event["type"].as_str().unwrap_or_default() {
+                "started" => {
+                    on_start(GenStart {
+                        prompt_tokens: event["prompt_tokens"].as_u64().unwrap_or(0) as u32,
+                        reused_tokens: event["reused_tokens"].as_u64().unwrap_or(0) as u32,
+                    });
+                }
                 "token" => {
                     let text = event["text"].as_str().unwrap_or_default().to_owned();
                     let token_id = event["token_id"].as_u64().unwrap_or(0) as u32;
@@ -194,8 +196,7 @@ impl Engine for RemoteEngine {
                 "done" => {
                     break Ok(GenStats {
                         prompt_tokens: event["prompt_tokens"].as_u64().unwrap_or(0) as u32,
-                        completion_tokens: event["completion_tokens"].as_u64().unwrap_or(0)
-                            as u32,
+                        completion_tokens: event["completion_tokens"].as_u64().unwrap_or(0) as u32,
                         ttft_ms: event["ttft_ms"].as_f64().unwrap_or(0.0),
                         decode_ms: event["decode_ms"].as_f64().unwrap_or(0.0),
                         finish_reason: FinishReason::try_from(
@@ -206,17 +207,17 @@ impl Engine for RemoteEngine {
                 }
                 "error" => {
                     let code = event["code"].as_str().unwrap_or("internal");
-                    let message =
-                        event["message"].as_str().unwrap_or("llm engine error").to_owned();
+                    let message = event["message"]
+                        .as_str()
+                        .unwrap_or("llm engine error")
+                        .to_owned();
                     break Err(match code {
                         "cancelled" => EngineError::Cancelled,
                         "context_overflow" => EngineError::ContextOverflow {
                             prompt_tokens: event["prompt_tokens"].as_u64().unwrap_or(0) as u32,
                             n_ctx: event["n_ctx"].as_u64().unwrap_or(0) as u32,
                         },
-                        "model_not_present" => {
-                            EngineError::ModelMissing(input.model_id.to_owned())
-                        }
+                        "model_not_present" => EngineError::ModelMissing(input.model_id.to_owned()),
                         "invalid_grammar" => EngineError::InvalidGrammar,
                         _ => EngineError::Other(message),
                     });

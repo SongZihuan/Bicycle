@@ -4,7 +4,6 @@ import java.util.Properties
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
@@ -31,7 +30,7 @@ val ndkVersionUsed = "28.2.13676358"
 val sdkDir: File = File(
     System.getenv("ANDROID_HOME")
         ?: System.getenv("ANDROID_SDK_ROOT")
-        ?: android.sdkDirectory.absolutePath
+        ?: androidComponents.sdkComponents.sdkDirectory.get().asFile.absolutePath
 )
 val ndkDir: File = sdkDir.resolve("ndk/$ndkVersionUsed")
 val hostTag: String = when {
@@ -114,14 +113,13 @@ if (keystorePropertiesFile.exists()) {
 // Version info shown in the packaged APK name:
 // Bicycle-Worker-v0.1.0-<git hash>-arm64-v8a-release.apk
 val appVersionName = "0.1.0"
+// providers.exec keeps the git lookup off the configuration-time process API
+// (deprecated in Gradle 9, an error in Gradle 11).
 val gitHash: String = runCatching {
-    ProcessBuilder("git", "rev-parse", "--short=7", "HEAD")
-        .directory(repoRoot)
-        .redirectErrorStream(true)
-        .start()
-        .inputStream.bufferedReader()
-        .readText()
-        .trim()
+    providers.exec {
+        commandLine("git", "rev-parse", "--short=7", "HEAD")
+        workingDir = repoRoot
+    }.standardOutput.asText.get().trim()
 }.getOrDefault("")
     .ifEmpty { "nogit" }
 
@@ -168,7 +166,7 @@ android {
 
     // AGP 9 rejects Provider instances in the source set API; the Rust
     // library dir is a plain path (preBuild depends on syncRust-* tasks).
-    sourceSets["main"].jniLibs.srcDir(rustJniLibs.get().asFile)
+    sourceSets["main"].jniLibs.directories.add(rustJniLibs.get().asFile.absolutePath)
 
     buildFeatures {
         aidl = true
@@ -219,4 +217,7 @@ dependencies {
     // Pure-Java QR decoding; the camera preview uses the platform Camera2 API.
     implementation(libs.zxing.core)
     testImplementation(libs.junit)
+    // The real org.json implementation for JVM unit tests: the mockable
+    // android.jar only stubs it ("Method ... not mocked").
+    testImplementation(libs.org.json)
 }

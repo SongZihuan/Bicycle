@@ -18,11 +18,53 @@ data class SyncStatus(
     val totalBytes: Long,
     val phase: String,
     val error: String = "",
+    /** URL the download comes from (router file server or a mirror). */
+    val url: String = "",
 ) {
     val percent: Int
         get() = if (totalBytes <= 0) 0
         else ((receivedBytes * 100) / totalBytes).toInt().coerceIn(0, 100)
 }
+
+/**
+ * One manifest source of a repository model: where the PC can fetch the
+ * weights from (`lan` / `hf` / `local`), in priority order.
+ */
+data class ModelSourceInfo(
+    val kind: String,
+    val url: String,
+    val priority: Int,
+) {
+    /** Short Chinese label for the source kind. */
+    val label: String
+        get() = when (kind) {
+            "lan" -> "局域网"
+            "hf" -> "HuggingFace"
+            "local" -> "本地"
+            else -> kind
+        }
+}
+
+/** One model of the PC repository, as pushed by the router. */
+data class RepoModelInfo(
+    val id: String,
+    val displayName: String,
+    val quant: String,
+    val sizeBytes: Long,
+    val nCtxMax: Int,
+    val nCtxDefault: Int,
+    val downloaded: Boolean,
+    val installed: Boolean,
+    val downloadState: String,
+    val downloadError: String,
+    val sources: List<ModelSourceInfo> = emptyList(),
+)
+
+/** Router repository listing plus the error it carried (empty on success). */
+data class RepoSnapshot(
+    val models: List<RepoModelInfo> = emptyList(),
+    val error: String = "",
+)
 
 /**
  * One snapshot of everything the UI knows about the worker.
@@ -45,13 +87,26 @@ data class WorkerStatus(
     val activeModel: String = "",
     val sync: SyncStatus? = null,
     val syncFailed: Boolean = false,
+    /** PC model repository, after the page asked the router for it. */
+    val repo: RepoSnapshot? = null,
     val nativeAvailable: Boolean = false,
     val version: String = "",
     val endpoint: String = "",
     val routerName: String = "",
     val paired: Boolean = false,
     val batteryPercent: Int = 0,
+    val batteryCharging: Boolean = false,
     val temperatureC: Float = 0f,
+    val ramFreeBytes: Long = 0L,
+    val ramTotalBytes: Long = 0L,
+    val cpuCores: Int = 0,
+    /** Live generation telemetry reported by [LlmBridge]. */
+    val generating: Boolean = false,
+    val generatingTokens: Int = 0,
+    val lastTokPerSec: Double = 0.0,
+    val lastTtftMs: Int = 0,
+    val totalRequests: Int = 0,
+    val totalTokensGenerated: Long = 0L,
     val updatedAt: Long = 0L,
 )
 
@@ -109,7 +164,52 @@ object WorkerState {
                 routerName = store.routerName,
                 paired = store.paired,
                 batteryPercent = DeviceInfo.batteryPercent(context),
+                batteryCharging = DeviceInfo.isCharging(context),
                 temperatureC = DeviceInfo.batteryTemperature(context),
+                ramFreeBytes = DeviceInfo.availableMemoryBytes(context),
+                ramTotalBytes = DeviceInfo.totalMemoryBytes(context),
+                cpuCores = DeviceInfo.cpuCores(),
+            )
+        }
+    }
+
+    /** Marks the start of a streaming inference task. */
+    fun publishGenerationStart() {
+        publish {
+            it.copy(
+                generating = true,
+                generatingTokens = 0,
+            )
+        }
+    }
+
+    /** Updates the in-flight streamed token counter. */
+    fun publishGenerationProgress(tokens: Int) {
+        publish {
+            if (!it.generating) it else it.copy(generatingTokens = tokens)
+        }
+    }
+
+    /** Records completion stats for a finished inference request. */
+    fun publishGenerationDone(completionTokens: Int, ttftMs: Int, tokPerSec: Double) {
+        publish {
+            it.copy(
+                generating = false,
+                generatingTokens = 0,
+                lastTokPerSec = if (tokPerSec > 0.0) tokPerSec else it.lastTokPerSec,
+                lastTtftMs = if (ttftMs > 0) ttftMs else it.lastTtftMs,
+                totalRequests = it.totalRequests + 1,
+                totalTokensGenerated = it.totalTokensGenerated + completionTokens.coerceAtLeast(0),
+            )
+        }
+    }
+
+    /** Clears active generation flag on cancellation or error. */
+    fun publishGenerationEnd() {
+        publish {
+            it.copy(
+                generating = false,
+                generatingTokens = 0,
             )
         }
     }
@@ -121,6 +221,7 @@ object WorkerState {
         activeModel: String,
         sync: SyncStatus?,
         syncFailed: Boolean,
+        repo: RepoSnapshot? = null,
         linkError: String = "",
         failedAttempts: Int = 0,
         retryInMs: Long = 0,
@@ -137,6 +238,7 @@ object WorkerState {
                 activeModel = activeModel,
                 sync = sync,
                 syncFailed = syncFailed,
+                repo = repo,
             )
         }
     }
@@ -154,6 +256,9 @@ object WorkerState {
                 activeModel = "",
                 sync = null,
                 syncFailed = false,
+                repo = null,
+                generating = false,
+                generatingTokens = 0,
             )
         }
     }

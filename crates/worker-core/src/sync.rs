@@ -113,6 +113,7 @@ pub async fn run_sync(
                 SyncPhase::Done,
                 "",
                 evicted,
+                &request.download_url,
             )
             .await;
 
@@ -141,6 +142,7 @@ pub async fn run_sync(
                 SyncPhase::Failed,
                 "cancelled",
                 Vec::new(),
+                &request.download_url,
             )
             .await;
         }
@@ -161,6 +163,7 @@ pub async fn run_sync(
                 SyncPhase::Failed,
                 &message,
                 Vec::new(),
+                &request.download_url,
             )
             .await;
         }
@@ -270,6 +273,7 @@ async fn sync_model(
         SyncPhase::Verifying,
         "",
         Vec::new(),
+        &request.download_url,
     )
     .await;
 
@@ -467,6 +471,7 @@ async fn fetch_from(
                 SyncPhase::Downloading,
                 "",
                 Vec::new(),
+                url,
             )
             .await;
             last_emit = Instant::now();
@@ -484,6 +489,7 @@ async fn fetch_from(
         SyncPhase::Downloading,
         "",
         Vec::new(),
+        url,
     )
     .await;
     Ok((hasher, received))
@@ -501,6 +507,7 @@ async fn progress(
     phase: SyncPhase,
     error: &str,
     evicted: Vec<String>,
+    url: &str,
 ) {
     *seq += 1;
     let progress = SyncProgress {
@@ -510,6 +517,7 @@ async fn progress(
         phase: phase as i32,
         error: error.to_owned(),
         evicted_models: evicted,
+        url: url.to_owned(),
     };
     // Local listeners (the Android notification) see the same updates the
     // router does.
@@ -605,9 +613,7 @@ fn failed(message: impl Into<String>) -> SyncFailure {
 /// Rejects anything with a path separator (or a drive prefix), so a manifest
 /// cannot make the worker write outside the model directory.
 fn is_plain_model_file(file: &str) -> bool {
-    file.ends_with(".gguf")
-        && file.len() > ".gguf".len()
-        && !file.contains(['/', '\\', ':', '\0'])
+    file.ends_with(".gguf") && file.len() > ".gguf".len() && !file.contains(['/', '\\', ':', '\0'])
 }
 
 fn io_failure(err: std::io::Error) -> SyncFailure {
@@ -624,9 +630,9 @@ pub enum SyncFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bicycle_protocol::v1::ModelInfo;
     use sha2::{Digest as _, Sha256};
     use std::net::SocketAddr;
-    use bicycle_protocol::v1::ModelInfo;
 
     #[test]
     fn hex_digest_is_lowercase_hex() {
@@ -651,14 +657,18 @@ mod tests {
         std::fs::write(&part, b"hello").unwrap();
         let (hasher, offset) = resume_hash(&part, &checkpoint).await.unwrap();
         assert_eq!(offset, 5);
-        assert_eq!(hex_digest(&hasher.finalize()), hex_digest(&Sha256::digest(b"hello")));
+        assert_eq!(
+            hex_digest(&hasher.finalize()),
+            hex_digest(&Sha256::digest(b"hello"))
+        );
 
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn resume_hash_truncates_to_the_checkpoint() {
-        let dir = std::env::temp_dir().join(format!("bicycle-sync-truncate-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("bicycle-sync-truncate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let part = dir.join("x.part");
@@ -678,7 +688,10 @@ mod tests {
         assert_eq!(offset, 400);
         assert_eq!(std::fs::metadata(&part).unwrap().len(), 400);
         hasher.update(&data[400..]);
-        assert_eq!(hex_digest(&hasher.finalize()), hex_digest(&Sha256::digest(&data)));
+        assert_eq!(
+            hex_digest(&hasher.finalize()),
+            hex_digest(&Sha256::digest(&data))
+        );
 
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -725,7 +738,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let root = dir.join("models");
-        let store = Arc::new(StdMutex::new(ModelStore::open(root.clone(), 1 << 30).unwrap()));
+        let store = Arc::new(StdMutex::new(
+            ModelStore::open(root.clone(), 1 << 30).unwrap(),
+        ));
         let installed = Arc::new(StdMutex::new(Vec::new()));
         let (out_tx, _out_rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
@@ -756,7 +771,10 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, SyncFailure::Failed(_)));
-        assert!(!escaped.exists(), "nothing may be written outside the model root");
+        assert!(
+            !escaped.exists(),
+            "nothing may be written outside the model root"
+        );
 
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -830,8 +848,7 @@ mod tests {
 
                     let mut buf = vec![0u8; 8192];
                     let mut filled = 0;
-                    while filled < buf.len()
-                        && !buf[..filled].windows(4).any(|w| w == b"\r\n\r\n")
+                    while filled < buf.len() && !buf[..filled].windows(4).any(|w| w == b"\r\n\r\n")
                     {
                         let n = match stream.read(&mut buf[filled..]).await {
                             Ok(n) => n,
@@ -860,7 +877,10 @@ mod tests {
                     seen.lock()
                         .expect("ranges poisoned")
                         .push(start.map(|s| s as u64));
-                    seen_auth.lock().expect("auths poisoned").push(header("authorization"));
+                    seen_auth
+                        .lock()
+                        .expect("auths poisoned")
+                        .push(header("authorization"));
                     let (status, slice, range_header) = match start {
                         Some(start) if start < body.len() => (
                             "206 Partial Content",
@@ -928,20 +948,27 @@ mod tests {
             ModelStore::open(dir.join("models"), 1 << 30).unwrap(),
         ));
         let installed = Arc::new(StdMutex::new(Vec::new()));
-        let mut request = sync_request(
-            "demo",
-            "demo.gguf",
-            &body,
-            format!("http://{addr}/demo/demo.gguf"),
-        );
+        let url = format!("http://{addr}/demo/demo.gguf");
+        let mut request = sync_request("demo", "demo.gguf", &body, url.clone());
         request.download_token = "device-secret".into();
 
-        let progresses =
-            run_and_collect(request, store.clone(), installed.clone(), CancellationToken::new())
-                .await;
+        let progresses = run_and_collect(
+            request,
+            store.clone(),
+            installed.clone(),
+            CancellationToken::new(),
+        )
+        .await;
 
         assert_eq!(phase(progresses.last().unwrap()), SyncPhase::Done);
-        assert_eq!(std::fs::read(dir.join("models/demo/demo.gguf")).unwrap(), body);
+        assert!(
+            progresses.iter().all(|progress| progress.url == url),
+            "every progress frame reports the URL the bytes come from"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("models/demo/demo.gguf")).unwrap(),
+            body
+        );
         assert!(
             store
                 .lock()
@@ -978,11 +1005,13 @@ mod tests {
         request.download_token = "device-secret".into();
         request.mirror_urls = vec![format!("http://{addr}/demo/demo.gguf")];
 
-        let progresses =
-            run_and_collect(request, store, installed, CancellationToken::new()).await;
+        let progresses = run_and_collect(request, store, installed, CancellationToken::new()).await;
 
         assert_eq!(phase(progresses.last().unwrap()), SyncPhase::Done);
-        assert_eq!(std::fs::read(dir.join("models/demo/demo.gguf")).unwrap(), body);
+        assert_eq!(
+            std::fs::read(dir.join("models/demo/demo.gguf")).unwrap(),
+            body
+        );
         assert_eq!(
             *auths.lock().unwrap(),
             vec![None],
@@ -1010,11 +1039,13 @@ mod tests {
             format!("http://{addr}/demo/demo.gguf"),
         );
 
-        let progresses =
-            run_and_collect(request, store, installed, CancellationToken::new()).await;
+        let progresses = run_and_collect(request, store, installed, CancellationToken::new()).await;
 
         assert_eq!(phase(progresses.last().unwrap()), SyncPhase::Done);
-        assert_eq!(std::fs::read(dir.join("models/demo/demo.gguf")).unwrap(), body);
+        assert_eq!(
+            std::fs::read(dir.join("models/demo/demo.gguf")).unwrap(),
+            body
+        );
         assert_eq!(
             *ranges.lock().unwrap(),
             vec![Some(7_000)],
@@ -1045,9 +1076,13 @@ mod tests {
         // The router advertises a different file.
         request.model.as_mut().unwrap().sha256 = guess_sha(b"not the body");
 
-        let progresses =
-            run_and_collect(request, store.clone(), installed.clone(), CancellationToken::new())
-                .await;
+        let progresses = run_and_collect(
+            request,
+            store.clone(),
+            installed.clone(),
+            CancellationToken::new(),
+        )
+        .await;
 
         let last = progresses.last().unwrap();
         assert_eq!(phase(last), SyncPhase::Failed);
@@ -1073,7 +1108,9 @@ mod tests {
         let second: Vec<u8> = vec![2u8; 600];
         let (addr, _, _, stop) = spawn_file_server(first.clone()).await;
         let dir = sync_temp_dir("quota");
-        let store = Arc::new(StdMutex::new(ModelStore::open(dir.join("models"), 1_000).unwrap()));
+        let store = Arc::new(StdMutex::new(
+            ModelStore::open(dir.join("models"), 1_000).unwrap(),
+        ));
         let installed = Arc::new(StdMutex::new(Vec::new()));
 
         let request = sync_request(
@@ -1110,12 +1147,12 @@ mod tests {
         let last = progresses.last().unwrap();
         assert_eq!(phase(last), SyncPhase::Done);
         assert_eq!(last.evicted_models, vec!["first".to_owned()]);
-        assert!(!dir.join("models/first").exists(), "evicted files are deleted");
-        assert!(dir.join("models/second").exists());
-        assert_eq!(
-            store.lock().unwrap().get("first").map(|r| r.state),
-            None
+        assert!(
+            !dir.join("models/first").exists(),
+            "evicted files are deleted"
         );
+        assert!(dir.join("models/second").exists());
+        assert_eq!(store.lock().unwrap().get("first").map(|r| r.state), None);
 
         stop.cancel();
         stop2.cancel();

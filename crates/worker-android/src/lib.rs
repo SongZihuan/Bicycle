@@ -23,14 +23,17 @@ use bicycle_protocol::v1::{
 };
 use bicycle_worker_core::{
     engine::{Engine, MockEngine},
-    session::{DeviceProfile, LinkStatus, RepoModelsState, Session, SessionConfig},
+    session::{
+        DeleteModelError, DeviceFacts, DeviceProfile, DeviceStatusHandle, LinkStatus, ModelAdmin,
+        RepoModelsState, Session, SessionConfig, SyncController, delete_model_from_disk,
+    },
     sync::ProgressSink,
 };
 use bicycle_worker_llama::LlamaEngine;
 use jni::{
     JNIEnv,
     objects::{JClass, JObject, JString},
-    sys::{jint, jlong, jstring},
+    sys::{jfloat, jint, jlong, jstring},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -54,6 +57,13 @@ struct Running {
     commands: mpsc::Sender<WorkerMessage>,
     /// Whether the gRPC session is currently established.
     link: LinkStatus,
+    /// Local model deletion for the app's model page.
+    model_admin: ModelAdmin,
+    /// Live device facts (battery, temperature, memory, disk) reported to the
+    /// router through `DeviceStatus`.
+    status: DeviceStatusHandle,
+    /// Pauses the in-flight model sync (partial file kept for resume).
+    sync_control: SyncController,
 }
 
 static HANDLES: LazyLock<Mutex<HashMap<i64, Running>>> =
@@ -124,6 +134,51 @@ impl tracing::field::Visit for MessageVisitor<'_> {
 /// logcat because the log page has no level for them.
 struct AppLogLayer;
 
+/// Writes one line into logcat (`adb logcat -s BicycleRust`).
+///
+/// An app process's stdout/stderr are discarded by Android, so without this
+/// the Rust `tracing` output never reaches the host.
+fn logcat(level: &tracing::Level, target: &str, message: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::CString;
+
+        #[link(name = "log")]
+        unsafe extern "C" {
+            fn __android_log_write(
+                prio: i32,
+                tag: *const std::ffi::c_char,
+                text: *const std::ffi::c_char,
+            ) -> i32;
+        }
+
+        // android/log.h priorities.
+        let priority = match *level {
+            tracing::Level::ERROR => 6,
+            tracing::Level::WARN => 5,
+            tracing::Level::INFO => 4,
+            tracing::Level::DEBUG => 3,
+            tracing::Level::TRACE => 2,
+        };
+        let Ok(tag) = CString::new("BicycleRust") else {
+            return;
+        };
+        let line = format!("{target}: {message}").replace('\0', " ");
+        let Ok(line) = CString::new(line) else {
+            return;
+        };
+        // SAFETY: both strings are valid NUL-terminated C strings that live
+        // for the duration of the call.
+        unsafe {
+            __android_log_write(priority, tag.as_ptr(), line.as_ptr());
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (level, target, message);
+    }
+}
+
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AppLogLayer {
     fn on_event(
         &self,
@@ -131,16 +186,18 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AppLogLayer {
         _context: tracing_subscriber::layer::Context<'_, S>,
     ) {
         let metadata = event.metadata();
+        let mut message = String::new();
+        event.record(&mut MessageVisitor(&mut message));
+        // The page shows one line per entry.
+        let message = message.replace('\n', " ");
+        logcat(metadata.level(), metadata.target(), &message);
+
         let level = match *metadata.level() {
             tracing::Level::ERROR => "ERROR",
             tracing::Level::WARN => "WARN",
             tracing::Level::INFO => "INFO",
             _ => return,
         };
-        let mut message = String::new();
-        event.record(&mut MessageVisitor(&mut message));
-        // The page shows one line per entry.
-        let message = message.replace('\n', " ");
         let mut buffer = LOG_BUFFER.lock().expect("log buffer poisoned");
         if buffer.len() >= LOG_CAPTURE_CAPACITY {
             buffer.pop_front();
@@ -304,6 +361,15 @@ struct RepoModelStatus {
     installed: bool,
     download_state: String,
     download_error: String,
+    /// Manifest sources the PC can fetch the weights from, by priority.
+    sources: Vec<ModelSourceStatus>,
+}
+
+#[derive(Debug, Serialize)]
+struct ModelSourceStatus {
+    kind: String,
+    url: String,
+    priority: u32,
 }
 
 impl RepoStatus {
@@ -323,6 +389,15 @@ impl RepoStatus {
                     installed: model.installed,
                     download_state: model.download_state.clone(),
                     download_error: model.download_error.clone(),
+                    sources: model
+                        .sources
+                        .iter()
+                        .map(|source| ModelSourceStatus {
+                            kind: source.kind.clone(),
+                            url: source.url.clone(),
+                            priority: source.priority,
+                        })
+                        .collect(),
                 })
                 .collect(),
             error: repo.error.clone(),
@@ -338,6 +413,8 @@ struct SyncStatus {
     total_bytes: u64,
     phase: &'static str,
     error: String,
+    /// URL the download comes from (router file server or mirror).
+    url: String,
 }
 
 impl SyncStatus {
@@ -348,6 +425,7 @@ impl SyncStatus {
             total_bytes: progress.total_bytes,
             phase: phase_name(progress.phase),
             error: progress.error.clone(),
+            url: progress.url.clone(),
         }
     }
 }
@@ -385,7 +463,11 @@ fn start_with_engine(json: &str, engine: Option<Box<dyn Engine>>) -> Result<i64,
     // config still registers something recognizable.
     let client_name = if config.client_name.trim().is_empty() {
         let model = config.device_model.trim();
-        if model.is_empty() { "Android".to_owned() } else { model.to_owned() }
+        if model.is_empty() {
+            "Android".to_owned()
+        } else {
+            model.to_owned()
+        }
     } else {
         config.client_name.clone()
     };
@@ -436,6 +518,9 @@ fn start_with_engine(json: &str, engine: Option<Box<dyn Engine>>) -> Result<i64,
     let link = session.link_status();
     let repo = session.repo_models_state();
     let commands = session.command_sender();
+    let model_admin = session.model_admin();
+    let status = session.device_status_handle();
+    let sync_control = session.sync_controller();
 
     let endpoint = config.endpoint;
     let device_id = config.device_id;
@@ -457,6 +542,9 @@ fn start_with_engine(json: &str, engine: Option<Box<dyn Engine>>) -> Result<i64,
             repo,
             commands,
             link,
+            model_admin,
+            status,
+            sync_control,
         },
     );
     Ok(handle)
@@ -555,7 +643,8 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_parsePairing(
 
 /// `stop(handle: Long)` - cancels the session; unknown handles are a no-op.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_bicycle_app_NativeWorker_stop(    _env: JNIEnv,
+pub extern "system" fn Java_dev_bicycle_app_NativeWorker_stop(
+    _env: JNIEnv,
     _class: JClass,
     handle: jlong,
 ) {
@@ -615,6 +704,35 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_status(
     }
 }
 
+/// `updateFacts(handle: Long, batteryPercent: Int, tempC: Float,
+/// ramFreeBytes: Long, diskFreeBytes: Long)` - feeds live device facts to the
+/// status reporter. The router only receives a frame when the values changed
+/// enough to matter; unknown handles are a no-op.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_bicycle_app_NativeWorker_updateFacts(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    battery_percent: jint,
+    temp_c: jfloat,
+    ram_free_bytes: jlong,
+    disk_free_bytes: jlong,
+) {
+    let status = HANDLES
+        .lock()
+        .expect("handles poisoned")
+        .get(&handle)
+        .map(|running| running.status.clone());
+    if let Some(status) = status {
+        status.update_facts(DeviceFacts {
+            battery_percent: battery_percent.clamp(0, 100) as u32,
+            temp_c,
+            ram_free_bytes: ram_free_bytes.max(0) as u64,
+            disk_free_bytes: disk_free_bytes.max(0) as u64,
+        });
+    }
+}
+
 /// `listRepoModels(handle: Long)` - ask the router for its model repository.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_bicycle_app_NativeWorker_listRepoModels(
@@ -647,10 +765,157 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_wantModel(
     }
     let handles = HANDLES.lock().expect("handles poisoned");
     if let Some(running) = handles.get(&handle) {
-        let _ = running.commands.try_send(WorkerMessage::session(
-            worker_message::Body::ModelWanted(ModelWanted { model_id }),
-        ));
+        let _ =
+            running
+                .commands
+                .try_send(WorkerMessage::session(worker_message::Body::ModelWanted(
+                    ModelWanted { model_id },
+                )));
     }
+}
+
+/// `cancelSync(handle: Long): String` - pause the in-flight model sync.
+///
+/// Returns the model id that was syncing (empty when nothing was). The
+/// `.part` download is kept, so requesting the model again resumes it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_bicycle_app_NativeWorker_cancelSync(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    let model = HANDLES
+        .lock()
+        .expect("handles poisoned")
+        .get(&handle)
+        .and_then(|running| running.sync_control.cancel_active())
+        .unwrap_or_default();
+    new_jstring(&mut env, model)
+}
+
+/// JSON outcome of a local model delete, parsed by Kotlin.
+#[derive(Debug, Serialize)]
+struct DeleteStatus {
+    ok: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    code: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    message: String,
+}
+
+fn delete_error_code(err: &DeleteModelError) -> &'static str {
+    match err {
+        DeleteModelError::InvalidId => "invalid_id",
+        DeleteModelError::Active => "model_active",
+        DeleteModelError::Syncing => "model_syncing",
+        DeleteModelError::NoStore => "no_store",
+        DeleteModelError::Io(_) => "io_error",
+    }
+}
+
+fn delete_result_json(result: Result<(), DeleteModelError>) -> String {
+    match result {
+        Ok(()) => r#"{"ok":true}"#.to_owned(),
+        Err(err) => serde_json::to_string(&DeleteStatus {
+            ok: false,
+            code: delete_error_code(&err).to_owned(),
+            message: err.to_string(),
+        })
+        .unwrap_or_else(|_| {
+            r#"{"ok":false,"code":"io_error","message":"delete failed"}"#.to_owned()
+        }),
+    }
+}
+
+fn not_running_json() -> String {
+    r#"{"ok":false,"code":"not_running","message":"worker session is not running"}"#.to_owned()
+}
+
+/// Delete a model through a running session (active/sync checks apply).
+fn delete_model_for_handle(handle: i64, model_id: &str) -> String {
+    let admin = HANDLES
+        .lock()
+        .expect("handles poisoned")
+        .get(&handle)
+        .map(|running| running.model_admin.clone());
+    let Some(admin) = admin else {
+        return not_running_json();
+    };
+    let result = runtime().block_on(async {
+        let deleted = admin.delete_model(model_id).await;
+        if deleted.is_ok() {
+            admin.publish_status();
+        }
+        deleted
+    });
+    delete_result_json(result)
+}
+
+/// Delete a model directly on disk when no session is running.
+fn delete_model_from_dir(model_dir: &str, model_id: &str) -> String {
+    let result = runtime().block_on(delete_model_from_disk(PathBuf::from(model_dir), model_id));
+    delete_result_json(result)
+}
+
+fn new_jstring(env: &mut JNIEnv, text: String) -> jstring {
+    match env.new_string(text) {
+        Ok(value) => value.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// `deleteModel(handle: Long, modelId: String): String` - deletes a local
+/// model through the running session. Returns `{"ok":true}` or
+/// `{"ok":false,"code","message"}`. Blocking disk IO: call off the main thread.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_bicycle_app_NativeWorker_deleteModel(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    model_id: JString,
+) -> jstring {
+    let model_id: String = match env.get_string(&model_id) {
+        Ok(value) => value.into(),
+        Err(_) => {
+            return new_jstring(
+                &mut env,
+                delete_result_json(Err(DeleteModelError::InvalidId)),
+            );
+        }
+    };
+    let json = delete_model_for_handle(handle, &model_id);
+    new_jstring(&mut env, json)
+}
+
+/// `deleteModelAt(modelDir: String, modelId: String): String` - deletes a
+/// model's files and store record while the worker service is stopped.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_bicycle_app_NativeWorker_deleteModelAt(
+    mut env: JNIEnv,
+    _class: JClass,
+    model_dir: JString,
+    model_id: JString,
+) -> jstring {
+    let model_dir: String = match env.get_string(&model_dir) {
+        Ok(value) => value.into(),
+        Err(_) => {
+            return new_jstring(
+                &mut env,
+                delete_result_json(Err(DeleteModelError::InvalidId)),
+            );
+        }
+    };
+    let model_id: String = match env.get_string(&model_id) {
+        Ok(value) => value.into(),
+        Err(_) => {
+            return new_jstring(
+                &mut env,
+                delete_result_json(Err(DeleteModelError::InvalidId)),
+            );
+        }
+    };
+    let json = delete_model_from_dir(&model_dir, &model_id);
+    new_jstring(&mut env, json)
 }
 
 /// `protocolVersion(): Int` - wire protocol version this build speaks, so
@@ -682,6 +947,8 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_version(
 
 #[cfg(test)]
 mod tests {
+    use bicycle_worker_core::store::ModelStore;
+
     use super::*;
 
     #[test]
@@ -729,5 +996,90 @@ mod tests {
     fn status_of_unknown_handle_is_stopped() {
         let handles = HANDLES.lock().unwrap();
         assert!(handles.get(&9999).is_none());
+    }
+
+    #[test]
+    fn repo_status_json_carries_sources() {
+        use bicycle_protocol::v1::{ModelSource, RepoModel};
+
+        let repo = RepoModels {
+            models: vec![RepoModel {
+                id: "m1".into(),
+                display_name: "Model 1".into(),
+                quant: "Q4_K_M".into(),
+                size_bytes: 10,
+                n_ctx_max: 4096,
+                n_ctx_default: 2048,
+                downloaded: true,
+                installed: false,
+                download_state: "done".into(),
+                download_error: String::new(),
+                sources: vec![ModelSource {
+                    kind: "hf".into(),
+                    url: "https://example.com/m1.gguf".into(),
+                    priority: 1,
+                }],
+            }],
+            error: String::new(),
+        };
+        let json = serde_json::to_value(RepoStatus::from_models(&repo)).unwrap();
+        assert_eq!(json["models"][0]["id"], "m1");
+        assert_eq!(json["models"][0]["downloaded"], true);
+        assert_eq!(json["models"][0]["sources"][0]["kind"], "hf");
+        assert_eq!(json["models"][0]["sources"][0]["priority"], 1);
+    }
+
+    fn temp_store(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bicycle-jni-delete-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = ModelStore::open(dir.clone(), 1 << 30).unwrap();
+        store.begin_sync("m1", 3, 1).unwrap();
+        store.finish_sync("m1", 1).unwrap();
+        store.set_active(Some("m1")).unwrap();
+        store.save().unwrap();
+        std::fs::create_dir_all(dir.join("m1")).unwrap();
+        std::fs::write(dir.join("m1").join("model.gguf"), b"abc").unwrap();
+        dir
+    }
+
+    #[test]
+    fn offline_delete_removes_files_and_state() {
+        let dir = temp_store("offline");
+        let json = delete_model_from_dir(dir.to_str().unwrap(), "m1");
+        assert!(json.contains("\"ok\":true"), "{json}");
+        assert!(!dir.join("m1").exists());
+        let reopened = ModelStore::open(dir.clone(), 1 << 30).unwrap();
+        assert!(reopened.get("m1").is_none());
+        assert_eq!(reopened.active_model(), None);
+
+        let bad = delete_model_from_dir(dir.to_str().unwrap(), "../escape");
+        assert!(bad.contains("\"invalid_id\""), "{bad}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delete_through_a_running_handle_reports_status() {
+        let dir = temp_store("handle");
+        let config = serde_json::json!({
+            "endpoint": "http://127.0.0.1:1",
+            "device_id": "phone-1",
+            "model_dir": dir.to_str().unwrap(),
+            "quota_bytes": 1 << 30,
+            "mock": true,
+        });
+        let handle = start(&config.to_string()).unwrap();
+        let json = delete_model_for_handle(handle, "m1");
+        assert!(json.contains("\"ok\":true"), "{json}");
+        assert!(!dir.join("m1").exists());
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&delete_model_for_handle(999_999, "m1"))
+                .unwrap()["code"]
+                == "not_running"
+        );
+        if let Some(running) = HANDLES.lock().unwrap().remove(&handle) {
+            running.task.abort();
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -7,7 +7,12 @@ use bicycle_router::{
 };
 
 /// `0.1.0 (fa47b58)`: crate version plus the commit this binary was built from.
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BICYCLE_GIT_HASH"), ")");
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("BICYCLE_GIT_HASH"),
+    ")"
+);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

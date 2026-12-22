@@ -209,8 +209,12 @@ async fn embeddings_end_to_end() {
     let app = &fixture.app;
 
     // Unknown model is a 404 in the OpenAI error shape.
-    let (status, body) = post_to(app, "/v1/embeddings", json!({ "model": "nope", "input": "hi" }))
-        .await;
+    let (status, body) = post_to(
+        app,
+        "/v1/embeddings",
+        json!({ "model": "nope", "input": "hi" }),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     let error: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(error["error"]["code"], "model_not_found");
@@ -265,8 +269,8 @@ async fn embeddings_end_to_end() {
     assert_eq!(response["data"].as_array().unwrap().len(), 3);
     for (index, text) in ["hi", "hello", "hi"].iter().enumerate() {
         assert_eq!(response["data"][index]["index"], index);
-        let vector: Vec<f32> = serde_json::from_value(response["data"][index]["embedding"].clone())
-            .unwrap();
+        let vector: Vec<f32> =
+            serde_json::from_value(response["data"][index]["embedding"].clone()).unwrap();
         assert_eq!(vector, expected_embedding(text));
     }
     // 1 + 2 + 1 prompt tokens.
@@ -281,8 +285,8 @@ async fn embeddings_end_to_end() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let response: Value = serde_json::from_str(&body).unwrap();
-    let vector: Vec<f32> = serde_json::from_value(response["data"][0]["embedding"].clone())
-        .unwrap();
+    let vector: Vec<f32> =
+        serde_json::from_value(response["data"][0]["embedding"].clone()).unwrap();
     assert_eq!(vector.len(), 3);
     assert_eq!(vector, expected_embedding("hello")[..3]);
 

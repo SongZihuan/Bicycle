@@ -2,7 +2,14 @@ package dev.bicycle.app.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,11 +27,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,18 +44,21 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
-import dev.bicycle.app.ui.theme.LocalDarkTheme
+import dev.bicycle.app.ui.theme.BicycleThemeTokens
+import dev.bicycle.app.ui.theme.MonoFontFamily
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -77,58 +90,174 @@ fun formatRelativeTime(unixSeconds: Long): String {
 
 enum class Tone { Neutral, Brand, Ok, Warn, Error }
 
+@Composable
+fun tonePalette(tone: Tone): Triple<Color, Color, Color> {
+    val tokens = BicycleThemeTokens.colors
+    val scheme = MaterialTheme.colorScheme
+    return when (tone) {
+        Tone.Neutral -> Triple(
+            scheme.surfaceVariant,
+            scheme.onSurfaceVariant,
+            tokens.cardBorder,
+        )
+        Tone.Brand -> Triple(
+            tokens.brandContainer,
+            tokens.onBrandContainer,
+            tokens.brandBorder,
+        )
+        Tone.Ok -> Triple(
+            tokens.okContainer,
+            tokens.onOkContainer,
+            tokens.okBorder,
+        )
+        Tone.Warn -> Triple(
+            tokens.warnContainer,
+            tokens.onWarnContainer,
+            tokens.warnBorder,
+        )
+        Tone.Error -> Triple(
+            scheme.errorContainer,
+            scheme.onErrorContainer,
+            scheme.error.copy(alpha = 0.35f),
+        )
+    }
+}
+
 /**
- * Small rounded label for states ("已连接", "同步中", "当前").
- * Ok/Warn use semantic colors because the Material scheme only has error.
+ * Small rounded badge for states ("已连接", "同步中", "当前", "Q4_K_M").
  */
 @Composable
-fun StatusChip(text: String, tone: Tone, modifier: Modifier = Modifier) {
-    val dark = LocalDarkTheme.current
-    val (containerTarget, contentTarget) = when (tone) {
-        Tone.Neutral -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
-        Tone.Brand -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
-        Tone.Ok ->
-            if (dark) Color(0xFF173A1F) to Color(0xFF9BE7A8)
-            else Color(0xFFD7F5DC) to Color(0xFF0F5320)
-        Tone.Warn ->
-            if (dark) Color(0xFF3E2E00) to Color(0xFFFFD66B)
-            else Color(0xFFFFF0C2) to Color(0xFF6B4E00)
-        Tone.Error -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
-    }
-    // Tone changes (连接中 -> 已连接) fade instead of snapping.
+fun StatusChip(
+    text: String,
+    tone: Tone,
+    modifier: Modifier = Modifier,
+    withDot: Boolean = false,
+    mono: Boolean = false,
+) {
+    val (containerTarget, contentTarget, borderTarget) = tonePalette(tone)
     val container by animateColorAsState(containerTarget, label = "chip-container")
     val content by animateColorAsState(contentTarget, label = "chip-content")
-    Text(
-        text = text,
-        color = content,
-        style = MaterialTheme.typography.labelMedium,
+    val border by animateColorAsState(borderTarget, label = "chip-border")
+    val shape = RoundedCornerShape(50)
+
+    Row(
         modifier = modifier
-            .clip(RoundedCornerShape(50))
+            .clip(shape)
             .background(container)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
-    )
+            .border(1.dp, border, shape)
+            .padding(horizontal = 9.dp, vertical = 3.5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (withDot) {
+            Box(
+                Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(content),
+            )
+        }
+        Text(
+            text = text,
+            color = content,
+            style = if (mono) {
+                MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily)
+            } else {
+                MaterialTheme.typography.labelMedium
+            },
+            maxLines = 1,
+        )
+    }
 }
 
-/** Colored dot used for online/offline hints. */
+/** Colored dot used for online/offline hints, optionally pulsing when active. */
 @Composable
-fun StatusDot(color: Color, modifier: Modifier = Modifier) {
-    Box(modifier.size(10.dp).clip(CircleShape).background(color))
+fun StatusDot(
+    color: Color,
+    modifier: Modifier = Modifier,
+    pulsing: Boolean = false,
+    size: Dp = 8.dp,
+) {
+    if (!pulsing) {
+        Box(modifier.size(size).clip(CircleShape).background(color))
+    } else {
+        val transition = rememberInfiniteTransition(label = "dot-pulse")
+        val ringScale by transition.animateFloat(
+            initialValue = 1f,
+            targetValue = 1.9f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1100),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "dot-ring-scale",
+        )
+        val ringAlpha by transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1100),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "dot-ring-alpha",
+        )
+        Box(modifier.size(size * 2f), contentAlignment = Alignment.Center) {
+            Box(
+                Modifier
+                    .size(size)
+                    .scale(ringScale)
+                    .clip(CircleShape)
+                    .background(color.copy(alpha = ringAlpha)),
+            )
+            Box(
+                Modifier
+                    .size(size)
+                    .clip(CircleShape)
+                    .background(color),
+            )
+        }
+    }
 }
 
-/** Titled card; every page section uses this so spacing stays uniform. */
+/**
+ * Crisp bordered card used across all pages ("instrument panel" aesthetic).
+ */
 @Composable
 fun SectionCard(
     title: String? = null,
     modifier: Modifier = Modifier,
+    subtitle: String? = null,
     icon: ImageVector? = null,
+    iconTone: Tone = Tone.Brand,
+    highlighted: Boolean = false,
+    onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    ElevatedCard(modifier = modifier.fillMaxWidth()) {
+    val tokens = BicycleThemeTokens.colors
+    val shape = RoundedCornerShape(18.dp)
+    val borderColor = if (highlighted) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+    } else {
+        tokens.cardBorder
+    }
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(
+                if (onClick != null) {
+                    Modifier.clip(shape).clickable(onClick = onClick)
+                } else {
+                    Modifier
+                },
+            ),
+        shape = shape,
+        color = tokens.cardSurface,
+        border = BorderStroke(if (highlighted) 1.5.dp else 1.dp, borderColor),
+    ) {
         Column(
-            // Progress, diagnostics and sync details appear in place: animate
-            // the height change so the page does not jump.
-            modifier = Modifier.padding(16.dp).animateContentSize(),
+            modifier = Modifier
+                .padding(16.dp)
+                .animateContentSize(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (title != null) {
@@ -136,12 +265,23 @@ fun SectionCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (icon != null) LeadingIcon(icon, boxSize = 34.dp)
-                    Text(
-                        title,
-                        style = MaterialTheme.typography.titleMedium,
-                        modifier = Modifier.weight(1f).semantics { heading() },
-                    )
+                    if (icon != null) {
+                        LeadingIcon(icon, boxSize = 34.dp, tone = iconTone)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            title,
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        if (subtitle != null) {
+                            Text(
+                                subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                     trailing?.invoke()
                 }
             }
@@ -150,11 +290,34 @@ fun SectionCard(
     }
 }
 
-/** Large page heading shown under the app bar. */
+/** Compact section label used above grouped cards. */
+@Composable
+fun SectionHeader(
+    title: String,
+    modifier: Modifier = Modifier,
+    trailing: (@Composable RowScope.() -> Unit)? = null,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            title,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f).semantics { heading() },
+        )
+        trailing?.invoke(this)
+    }
+}
+
+/** Large page heading when needed inside standalone sections. */
 @Composable
 fun PageTitle(text: String, subtitle: String? = null) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(text, style = MaterialTheme.typography.headlineMedium)
+        Text(text, style = MaterialTheme.typography.headlineSmall)
         if (subtitle != null) {
             Text(
                 subtitle,
@@ -165,29 +328,117 @@ fun PageTitle(text: String, subtitle: String? = null) {
     }
 }
 
-/** Circular tinted icon used at the start of cards and rows. */
+/** Rounded-squircle tinted icon matching the PC console's instrument cards. */
 @Composable
 fun LeadingIcon(
     icon: ImageVector,
     modifier: Modifier = Modifier,
-    boxSize: Dp = 40.dp,
-    tint: Color = MaterialTheme.colorScheme.primary,
-    container: Color = MaterialTheme.colorScheme.primaryContainer,
+    boxSize: Dp = 38.dp,
+    tone: Tone = Tone.Brand,
+    tint: Color = Color.Unspecified,
+    container: Color = Color.Unspecified,
 ) {
+    val (defaultContainer, defaultTint, border) = tonePalette(tone)
+    val resolvedContainer = if (container != Color.Unspecified) container else defaultContainer
+    val resolvedTint = if (tint != Color.Unspecified) tint else defaultTint
+    val shape = RoundedCornerShape(boxSize * 0.30f)
     Box(
-        modifier = modifier.size(boxSize).clip(CircleShape).background(container),
+        modifier = modifier
+            .size(boxSize)
+            .clip(shape)
+            .background(resolvedContainer)
+            .border(1.dp, border.copy(alpha = 0.7f), shape),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
             icon,
             contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(boxSize * 0.55f),
+            tint = resolvedTint,
+            modifier = Modifier.size(boxSize * 0.52f),
         )
     }
 }
 
-/** One value with an icon and a caption, used in rows of two or three. */
+/** Compact metric tile for 2-column Bento grids on dashboard screens. */
+@Composable
+fun BentoMetricTile(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    detail: String,
+    modifier: Modifier = Modifier,
+    tone: Tone = Tone.Brand,
+    monoValue: Boolean = false,
+    progress: Float? = null,
+) {
+    val tokens = BicycleThemeTokens.colors
+    val (_, accentColor, _) = tonePalette(tone)
+    val shape = RoundedCornerShape(16.dp)
+    Surface(
+        modifier = modifier,
+        shape = shape,
+        color = tokens.cardSurface,
+        border = BorderStroke(1.dp, tokens.cardBorder),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                LeadingIcon(icon, boxSize = 30.dp, tone = tone)
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                value,
+                style = if (monoValue) {
+                    MaterialTheme.typography.titleLarge.copy(
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                    )
+                } else {
+                    MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (progress != null) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth(progress.coerceIn(0f, 1f))
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(accentColor),
+                    )
+                }
+            }
+            Text(
+                detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** One value with an icon and a caption, used in inline summary rows. */
 @Composable
 fun Metric(icon: ImageVector, value: String, label: String, modifier: Modifier = Modifier) {
     Column(
@@ -222,9 +473,9 @@ fun SettingsRow(
     title: String,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
+    iconTone: Tone = Tone.Brand,
+    titleColor: Color = Color.Unspecified,
     onClick: (() -> Unit)? = null,
-    // Rows whose trailing slot is a control (switch, button) should not also
-    // show the "navigates somewhere" chevron.
     showChevron: Boolean = onClick != null,
     trailing: (@Composable RowScope.() -> Unit)? = null,
 ) {
@@ -233,18 +484,24 @@ fun SettingsRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(vertical = 6.dp),
+            .padding(vertical = 8.dp, horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        LeadingIcon(icon, boxSize = 38.dp)
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
+        LeadingIcon(icon, boxSize = 36.dp, tone = iconTone)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                color = titleColor,
+            )
             if (subtitle != null) {
                 Text(
                     subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -253,7 +510,8 @@ fun SettingsRow(
             Icon(
                 Icons.Filled.ChevronRight,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = MaterialTheme.colorScheme.outline,
+                modifier = Modifier.size(20.dp),
             )
         }
     }
@@ -266,11 +524,14 @@ fun InfoRow(
     value: String,
     modifier: Modifier = Modifier,
     valueColor: Color = Color.Unspecified,
-    // Optional action after the value (copy button, link…).
+    mono: Boolean = false,
+    onCopy: (() -> Unit)? = null,
     trailing: (@Composable RowScope.() -> Unit)? = null,
 ) {
     Row(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -279,34 +540,75 @@ fun InfoRow(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.width(12.dp))
-        // The value takes the remaining width and wraps instead of pushing
-        // the label off-screen (endpoints and model ids can be long).
         Text(
             text = value,
-            style = MaterialTheme.typography.bodyMedium,
+            style = if (mono) {
+                MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily)
+            } else {
+                MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+            },
             color = valueColor,
             textAlign = TextAlign.End,
             modifier = Modifier.weight(1f),
         )
+        if (onCopy != null) {
+            Spacer(Modifier.width(4.dp))
+            IconButton(
+                onClick = onCopy,
+                modifier = Modifier.size(28.dp),
+            ) {
+                Icon(
+                    Icons.Filled.ContentCopy,
+                    contentDescription = "复制 $label",
+                    modifier = Modifier.size(15.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         trailing?.invoke(this)
     }
 }
 
-/** Centered placeholder for empty lists. */
+/** Centered placeholder card for empty lists or filtered zero-results. */
 @Composable
-fun EmptyState(title: String, detail: String, modifier: Modifier = Modifier) {
-    Column(
-        modifier = modifier.fillMaxWidth().padding(vertical = 32.dp, horizontal = 16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+fun EmptyState(
+    title: String,
+    detail: String,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    action: (@Composable () -> Unit)? = null,
+) {
+    val tokens = BicycleThemeTokens.colors
+    val shape = RoundedCornerShape(18.dp)
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = shape,
+        color = tokens.cardSurfaceSubtle,
+        border = BorderStroke(1.dp, tokens.cardBorder),
     ) {
-        Text(title, style = MaterialTheme.typography.titleSmall)
-        Text(
-            detail,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 32.dp, horizontal = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (icon != null) {
+                LeadingIcon(icon, boxSize = 44.dp, tone = Tone.Neutral)
+                Spacer(Modifier.height(2.dp))
+            }
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(
+                detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            if (action != null) {
+                Spacer(Modifier.height(4.dp))
+                action()
+            }
+        }
     }
 }
 
@@ -317,10 +619,8 @@ fun Gap(height: Int = 8) {
 }
 
 /**
- * Why the worker link keeps failing plus what to check next.
- *
- * Shown while the service is running but the router is unreachable, so the
- * page never sits on an endless "正在连接…" without an explanation.
+ * Structured diagnostic callout shown while the service is running but the
+ * router link cannot be established.
  */
 @Composable
 fun LinkDiagnostics(
@@ -330,38 +630,59 @@ fun LinkDiagnostics(
     modifier: Modifier = Modifier,
 ) {
     if (attempts <= 0 && lastError.isEmpty()) return
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (attempts > 0) {
+    val tokens = BicycleThemeTokens.colors
+    val shape = RoundedCornerShape(12.dp)
+    val hint = linkHint(lastError)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(tokens.warnContainer.copy(alpha = 0.65f))
+            .border(1.dp, tokens.warnBorder, shape)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                Icons.Filled.ErrorOutline,
+                contentDescription = null,
+                tint = tokens.onWarnContainer,
+                modifier = Modifier.size(16.dp),
+            )
             val seconds = ((retryInMs + 999) / 1000).toInt()
             Text(
-                if (seconds > 0) {
-                    "已连续重试 $attempts 次 · 约 $seconds 秒后自动重试"
-                } else {
-                    "已连续重试 $attempts 次 · 正在自动重连"
+                when {
+                    attempts > 0 && seconds > 0 -> "连接重试第 $attempts 次 · ${seconds}s 后再次尝试"
+                    attempts > 0 -> "连接重试第 $attempts 次 · 正在自动重连"
+                    else -> "连接诊断"
                 },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.labelLarge,
+                color = tokens.onWarnContainer,
             )
         }
-        linkHint(lastError)?.let { hint ->
+        if (hint != null) {
             Text(
                 hint,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface,
             )
         }
         if (lastError.isNotEmpty()) {
             Text(
-                "错误详情：$lastError",
-                style = MaterialTheme.typography.bodySmall,
+                lastError,
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 3,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }
         Text(
-            "请确认：手机与 PC 在同一 Wi-Fi；PC 控制台已启动；Windows 防火墙放行 8444 (TCP) 与 37020 (UDP)。",
-            style = MaterialTheme.typography.bodySmall,
+            "排查建议：确认同一局域网 Wi-Fi · PC 控制台已运行 · 防火墙放行 TCP 8444 / UDP 37020",
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
@@ -392,10 +713,6 @@ fun linkHint(error: String): String? {
 /**
  * Runs [onTick] immediately and then every [intervalMs] while the host is
  * RESUMED, and stops while it is paused or in the background.
- *
- * Screens used to poll in a bare `LaunchedEffect`, which kept reading battery,
- * temperature and JNI state while the app was hidden. The latest lambda is
- * always used, so callers do not need to remember it.
  */
 @Composable
 fun PollWhileResumed(intervalMs: Long, onTick: () -> Unit) {
@@ -427,15 +744,21 @@ fun ConfirmDialog(
     destructive: Boolean = false,
 ) {
     val haptics = LocalHapticFeedback.current
+    val tokens = BicycleThemeTokens.colors
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = { Text(text) },
+        containerColor = tokens.cardSurface,
+        title = { Text(title, style = MaterialTheme.typography.titleLarge) },
+        text = {
+            Text(
+                text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
         confirmButton = {
             TextButton(
                 onClick = {
-                    // Destructive confirms get a short haptic so the tap is
-                    // felt even when the dialog closes instantly.
                     if (destructive) {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     }

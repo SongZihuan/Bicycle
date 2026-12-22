@@ -239,7 +239,10 @@ async fn responses_api_end_to_end() {
     assert_eq!(response["output"][0]["type"], "message");
     assert_eq!(response["output"][0]["role"], "assistant");
     assert_eq!(response["output"][0]["content"][0]["type"], "output_text");
-    assert_eq!(response["output"][0]["content"][0]["text"], "Hello from mock!");
+    assert_eq!(
+        response["output"][0]["content"][0]["text"],
+        "Hello from mock!"
+    );
     assert_eq!(response["usage"]["output_tokens"], 4);
 
     // Non-streaming: input as message items, stop sequences truncate.

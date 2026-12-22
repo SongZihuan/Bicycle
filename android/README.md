@@ -70,13 +70,25 @@ an uninstall. Models left in the old dir are moved over after the grant.
 The app can browse the PC model repository and pull models without touching the
 desktop UI:
 
-- `MainActivity` lists every repository entry (size, quant, PC download state,
-  installed state) and offers a download button per model;
-- the listing comes from `RepoListRequest` / `RepoModels` over the existing
-  worker session, and the button sends `ModelWanted`;
-- the router answers `ModelWanted` with a `SyncRequest`; if the GGUF is not on
-  the PC yet it downloads it first and syncs it when the download completes;
+- the 仓库 page reads the router's authenticated `GET /models` JSON API
+  (`{"models": […]}` with manifest fields, download path and mirror sources)
+  and also understands the gRPC `RepoModels` listing pushed over the worker
+  session; responses are cached on disk for offline viewing;
+- the listing shows size, quant, parameters, context, PC download state,
+  installed state, license and source mirrors per model, with a detail sheet
+  exposing the raw per-model JSON and a viewer for the full payload;
+- the download button sends `ModelWanted`; the router answers with a
+  `SyncRequest`; if the GGUF is not on the PC yet it downloads it first and
+  syncs it when the download completes;
+- sync requests go through a persisted queue (`state/SyncTasks`): requesting
+  one starts the foreground service when it is stopped, and only one sync runs
+  at a time. The 同步任务 page shows progress, speed and ETA, and can
+  pause/resume/retry: pausing cancels the Rust sync task (the `.part` file is
+  kept, so resuming continues from the breakpoint);
 - sync progress is shown in the foreground notification and in the app.
+
+There is no embedded model catalog in the APK: the PC router is the single
+source of truth for repository contents.
 
 ## Prerequisites
 

@@ -190,7 +190,7 @@ worker                                    router
 - worker 每 `heartbeat_secs`（默认 10s）发送 `Heartbeat`；
 - router 30s 未收到任何帧 → 判定离线，取消该连接上的所有请求；
 - router 可发 `Ping` 测 RTT（用于调度权重）；
-- worker 在状态变化（模型加载/卸载/温度/队列/安装列表）时推送 `DeviceStatus`，最快 1 条/秒；`GetStatusRequest` 可随时拉取。
+- worker 在状态变化时推送 `DeviceStatus`（模型加载/卸载/切换、安装列表、电量/温度/内存/磁盘越过阈值），普通遥测最快 1 条/3 秒，生命周期与健康阈值变化立即推送；内容未变化不重复发送，重连后重新发送一次全量快照；`GetStatusRequest` 可随时拉取。
 
 ### 5.4 关闭语义
 
@@ -235,11 +235,12 @@ router                                    worker
 规则：
 
 - worker 通过 `download_url`（router 文件服务）下载，`download_token` 即设备 token；
+- `SyncProgress.url` 上报本次下载实际使用的地址（router 或镜像），手机端据此显示同步 URL；
 - 断点：`<root>/<id>/.part` + 已收字节数；重启后按 offset 续传；
 - 校验失败：删除 `.part` 与文件，重下一次，再失败报 `sync_failed`；
 - 配额不足且无可淘汰模型 → `RequestError{out_of_memory}`（或新增 `disk_full`）；
 - 淘汰列表随 `SyncProgress.evicted_models` 上报；
-- 手机可以主动 `RepoListRequest` 获取 router 仓库清单（`RepoModels`：大小、量化、PC 是否已下载、手机是否已安装、PC 下载状态）；
+- 手机可以主动 `RepoListRequest` 获取 router 仓库清单（`RepoModels`：大小、量化、PC 是否已下载、手机是否已安装、PC 下载状态、manifest 来源 `sources`）；
 - 手机可以主动 `ModelWanted{model_id}` 请求同步，router 决定是否下发 `SyncRequest`：
   - PC 已有文件：立即下发；
   - PC 没有文件：先启动 PC 端下载，完成后自动下发（等待上限 1 小时）；
@@ -926,6 +927,13 @@ message ModelWanted {
 // Phone-initiated: ask for the router's model repository listing.
 message RepoListRequest {}
 
+// One download source of a repository model (manifest `sources`).
+message ModelSource {
+  string kind = 1;     // lan | hf | local
+  string url = 2;
+  uint32 priority = 3; // lower is tried first
+}
+
 // One entry of the router's model repository, as shown in the phone app.
 message RepoModel {
   string id = 1;
@@ -938,6 +946,7 @@ message RepoModel {
   bool installed = 8;        // already present on this phone
   string download_state = 9; // PC downloader: queued|downloading|verifying|done|failed|cancelled
   string download_error = 10;
+  repeated ModelSource sources = 11; // sorted by priority
 }
 
 // Router reply to RepoListRequest (and a refresh after ModelWanted).
@@ -961,6 +970,8 @@ message SyncProgress {
   SyncPhase phase = 4;
   string error = 5;
   repeated string evicted_models = 6;
+  // URL the bytes come from (router file server or a mirror).
+  string url = 7;
 }
 
 message DeleteModelRequest {

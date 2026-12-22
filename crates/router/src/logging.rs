@@ -33,7 +33,10 @@ pub fn init(log: &LogConfig) -> anyhow::Result<LogGuard> {
         match prune(&log.dir, &log.file_prefix, log.max_files) {
             Ok(0) => {}
             Ok(removed) => {
-                eprintln!("pruned {removed} old log file(s) from {}", log.dir.display())
+                eprintln!(
+                    "pruned {removed} old log file(s) from {}",
+                    log.dir.display()
+                )
             }
             Err(err) => eprintln!("could not prune old logs: {err}"),
         }
@@ -141,7 +144,10 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, ["notes.txt", "router.2026-12-03", "router.2026-12-04"]);
+        assert_eq!(
+            left,
+            ["notes.txt", "router.2026-12-03", "router.2026-12-04"]
+        );
 
         // Nothing to do when the count fits, and 0 keeps everything.
         assert_eq!(prune(&dir, "router", 2).unwrap(), 0);

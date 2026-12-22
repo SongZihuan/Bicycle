@@ -1,10 +1,13 @@
 package dev.bicycle.app
 
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,7 +40,27 @@ class MainActivity : ComponentActivity() {
             // change it live, and persisted so it survives restarts.
             val prefs = remember { UiPrefs(applicationContext) }
             var themeMode by remember { mutableStateOf(prefs.themeMode) }
-            BicycleTheme(darkTheme = themeMode.isDark(isSystemInDarkTheme())) {
+            val darkTheme = themeMode.isDark(isSystemInDarkTheme())
+
+            // Sync system status & navigation bar icon contrast when the user
+            // overrides light/dark mode instead of following the OS theme.
+            DisposableEffect(darkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                )
+                onDispose {}
+            }
+
+            BicycleTheme(darkTheme = darkTheme) {
                 BicycleApp(
                     themeMode = themeMode,
                     onThemeModeChange = {

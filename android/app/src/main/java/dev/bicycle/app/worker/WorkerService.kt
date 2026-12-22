@@ -32,7 +32,13 @@ import dev.bicycle.app.discovery.RouterDiscovery
 import dev.bicycle.app.discovery.RouterMatcher
 import dev.bicycle.app.pairing.PairingStore
 import dev.bicycle.app.state.AppLog
+import dev.bicycle.app.state.DeleteModelResult
+import dev.bicycle.app.state.ModelSourceInfo
+import dev.bicycle.app.state.RepoModelInfo
+import dev.bicycle.app.state.RepoSnapshot
 import dev.bicycle.app.state.SyncStatus
+import dev.bicycle.app.state.SyncTaskState
+import dev.bicycle.app.state.SyncTasks
 import dev.bicycle.app.state.WorkerState
 import org.json.JSONArray
 import org.json.JSONObject
@@ -61,6 +67,10 @@ class WorkerService : Service() {
         var running: Boolean = false
             private set
 
+        /** Native session handle while the service is running (0 = stopped). */
+        @Volatile
+        private var handle = 0L
+
         fun start(context: Context, fromBoot: Boolean = false) {
             PairingStore(context).wantsRunning = true
             val intent = Intent(context, WorkerService::class.java).setAction(ACTION_START)
@@ -79,10 +89,128 @@ class WorkerService : Service() {
             PairingStore(context).wantsRunning = false
             context.stopService(Intent(context, WorkerService::class.java))
         }
-    }
 
-    @Volatile
-    private var handle = 0L
+        /**
+         * Deletes a synced model (files + `state.json` record) on this phone.
+         *
+         * Uses the running session when present so active/sync checks apply;
+         * when the service is stopped it deletes directly from the model store
+         * on disk (no model is loaded or syncing then). Blocking disk IO: call
+         * from a background thread.
+         */
+        fun deleteLocalModel(context: Context, modelId: String): DeleteModelResult {
+            if (!NativeWorker.available()) {
+                return DeleteModelResult(false, "no_library", "Rust 库未加载（只构建了 Kotlin）")
+            }
+            val current = handle
+            val json = runCatching {
+                if (current != 0L) {
+                    NativeWorker.deleteModel(current, modelId)
+                } else {
+                    NativeWorker.deleteModelAt(AppConfig.modelsDir(context).absolutePath, modelId)
+                }
+            }.getOrElse { err ->
+                return DeleteModelResult(false, "internal", err.message.orEmpty())
+            }
+            return DeleteModelResult.parse(json)
+        }
+
+        /**
+         * Asks the router for its model repository. The reply arrives
+         * asynchronously in the session status (`repo`) and is published to
+         * [WorkerState] by the ticker.
+         */
+        fun requestRepoModels() {
+            val current = handle
+            if (current != 0L && NativeWorker.available()) NativeWorker.listRepoModels(current)
+        }
+
+        /** Asks the router to download (if needed) and sync [modelId] here. */
+        fun wantModel(modelId: String) {
+            val current = handle
+            if (current != 0L && NativeWorker.available()) NativeWorker.wantModel(current, modelId)
+        }
+
+        /**
+         * Queues a model sync and makes sure the foreground service runs it.
+         *
+         * The queue is persisted by [SyncTasks]: when the service is stopped
+         * it is started here, and the task is dispatched as soon as the worker
+         * is online (the session also flushes the queue after a reconnect).
+         */
+        fun requestModelSync(context: Context, modelId: String, displayName: String, sizeBytes: Long) {
+            SyncTasks.ensureLoaded(context)
+            SyncTasks.enqueue(context, modelId, displayName, sizeBytes)
+            if (!running) {
+                if (PairingStore(context).paired) start(context)
+            } else {
+                dispatchNextSync(context)
+            }
+        }
+
+        /**
+         * Pauses a queued or running sync. A running download is cancelled
+         * through the native session; its `.part` file is kept for resume.
+         */
+        fun pauseSync(context: Context, modelId: String) {
+            when (SyncTasks.find(modelId)?.state) {
+                SyncTaskState.Downloading, SyncTaskState.Verifying -> {
+                    val cancelled = cancelActiveSync()
+                    SyncTasks.markPaused(context, modelId)
+                    if (cancelled.isEmpty()) {
+                        AppLog.warn(TAG, "无法暂停同步（原生会话未响应）：$modelId")
+                    }
+                }
+                SyncTaskState.Queued -> SyncTasks.markPaused(context, modelId)
+                else -> Unit
+            }
+        }
+
+        /** Re-queues a paused or failed task and dispatches it when possible. */
+        fun resumeSync(context: Context, modelId: String) {
+            SyncTasks.markQueued(context, modelId)
+            if (!running) {
+                if (PairingStore(context).paired) start(context)
+            } else {
+                dispatchNextSync(context)
+            }
+        }
+
+        /** Pauses (when needed) and forgets one task. */
+        fun removeSyncTask(context: Context, modelId: String) {
+            if (SyncTasks.find(modelId)?.active == true) pauseSync(context, modelId)
+            SyncTasks.remove(context, modelId)
+        }
+
+        /** Drops finished and failed sync records. */
+        fun clearFinishedSyncs(context: Context) = SyncTasks.clearFinished(context)
+
+        /** Cancels the running download; returns its model id. */
+        fun cancelActiveSync(): String {
+            val current = handle
+            if (current == 0L || !NativeWorker.available()) return ""
+            return runCatching { NativeWorker.cancelSync(current) }.getOrDefault("")
+        }
+
+        /**
+         * Sends `ModelWanted` for the next queued task when the worker is
+         * online and no sync is running. Called from the ticker thread.
+         */
+        fun dispatchNextSync(context: Context) {
+            val current = handle
+            if (current == 0L || !NativeWorker.available()) return
+            val status = WorkerState.status.value
+            if (!status.online) return
+            val running = status.sync
+            if (running != null && running.phase in setOf("downloading", "verifying")) return
+            val next = SyncTasks.nextQueued() ?: return
+            SyncTasks.markDispatched(context, next.modelId)
+            runCatching { NativeWorker.wantModel(current, next.modelId) }
+                .onFailure { err ->
+                    SyncTasks.markFailed(context, next.modelId, "无法请求同步：${err.message}")
+                }
+        }
+    }
 
     @Volatile
     private var bridge: LlmBridge? = null
@@ -253,6 +381,9 @@ class WorkerService : Service() {
             bridge = null
         }
         releaseWakeLock()
+        // Keep the queue consistent: an interrupted download is re-queued (or
+        // stays paused) and resumes from its .part file on the next run.
+        SyncTasks.onSessionStopped(this)
         lastOnline = null
         lastSyncPhase = null
         lastModel = null
@@ -416,11 +547,31 @@ class WorkerService : Service() {
         val tick = object : Runnable {
             override fun run() {
                 drainWorkerLogs()
+                pushDeviceFacts()
                 refreshNotification()
                 handler.postDelayed(this, STATUS_INTERVAL_MS)
             }
         }
         handler.postDelayed(tick, STATUS_INTERVAL_MS)
+    }
+
+    /**
+     * Feeds battery, thermal, memory and disk facts to the Rust status
+     * reporter. It throttles the frames itself and pushes immediately when a
+     * value crosses a scheduling threshold, so this runs on the plain tick.
+     */
+    private fun pushDeviceFacts() {
+        val current = handle
+        if (current == 0L || !NativeWorker.available()) return
+        runCatching {
+            NativeWorker.updateFacts(
+                current,
+                DeviceInfo.batteryPercent(this),
+                DeviceInfo.batteryTemperature(this),
+                DeviceInfo.availableMemoryBytes(this),
+                DeviceInfo.freeDiskBytes(this),
+            )
+        }
     }
 
     /**
@@ -473,13 +624,20 @@ class WorkerService : Service() {
             activeModel = model,
             sync = status?.sync,
             syncFailed = status?.sync?.phase == "failed",
+            repo = status?.repo,
             linkError = status?.linkError.orEmpty(),
             failedAttempts = status?.failedAttempts ?: 0,
             retryInMs = status?.retryInMs ?: 0,
         )
+        // Fold the same frame into the sync queue, expire stalled tasks and
+        // start the next queued download once the worker is online.
+        SyncTasks.observe(this, status?.sync)
+        SyncTasks.tick(this)
+        dispatchNextSync(this)
         logTransitions(status, model)
 
         val sync = status?.sync
+        val queued = SyncTasks.queuedCount()
         val text = when {
             handle == 0L -> "已停止"
             status == null || !status.running -> "服务已退出"
@@ -493,7 +651,8 @@ class WorkerService : Service() {
                     "连接路由端中…"
                 }
             !LlmBridge.connected -> "已连接路由端 · 等待 :llm 进程"
-            model.isEmpty() -> "运行中 · 等待模型加载"
+            model.isEmpty() ->
+                if (queued > 0) "运行中 · 同步队列 $queued 个模型" else "运行中 · 等待模型加载"
             else -> "运行中 · $model"
         }
         updateNotification(text, sync?.takeIf { it.phase == "downloading" }?.percent, reconnect = handle != 0L && status?.online != true)
@@ -544,6 +703,8 @@ class WorkerService : Service() {
         val running: Boolean,
         val online: Boolean,
         val sync: SyncStatus?,
+        /** PC model repository, present after a repository request. */
+        val repo: RepoSnapshot? = null,
         /** Why the last connect attempt failed; empty once online. */
         val linkError: String = "",
         /** Consecutive failed connect attempts since the last success. */
@@ -563,17 +724,59 @@ class WorkerService : Service() {
                     totalBytes = it.optLong("total_bytes"),
                     phase = it.optString("phase"),
                     error = it.optString("error"),
+                    url = it.optString("url"),
                 )
             }
             NativeStatus(
                 running = obj.optBoolean("running"),
                 online = obj.optBoolean("online"),
                 sync = sync,
+                repo = parseRepo(obj),
                 linkError = obj.optString("link_error"),
                 failedAttempts = obj.optInt("failed_attempts"),
                 retryInMs = obj.optLong("retry_in_ms"),
             )
         }.getOrNull()
+    }
+
+    /** Parses the `repo` object of the status JSON (absent until requested). */
+    private fun parseRepo(status: JSONObject): RepoSnapshot? {
+        val repo = status.optJSONObject("repo") ?: return null
+        val modelsJson = repo.optJSONArray("models") ?: JSONArray()
+        val models = buildList {
+            for (index in 0 until modelsJson.length()) {
+                val model = modelsJson.optJSONObject(index) ?: continue
+                val sourcesJson = model.optJSONArray("sources") ?: JSONArray()
+                val sources = buildList {
+                    for (sourceIndex in 0 until sourcesJson.length()) {
+                        val source = sourcesJson.optJSONObject(sourceIndex) ?: continue
+                        add(
+                            ModelSourceInfo(
+                                kind = source.optString("kind"),
+                                url = source.optString("url"),
+                                priority = source.optInt("priority"),
+                            ),
+                        )
+                    }
+                }
+                add(
+                    RepoModelInfo(
+                        id = model.optString("id"),
+                        displayName = model.optString("display_name"),
+                        quant = model.optString("quant"),
+                        sizeBytes = model.optLong("size_bytes"),
+                        nCtxMax = model.optInt("n_ctx_max"),
+                        nCtxDefault = model.optInt("n_ctx_default"),
+                        downloaded = model.optBoolean("downloaded"),
+                        installed = model.optBoolean("installed"),
+                        downloadState = model.optString("download_state"),
+                        downloadError = model.optString("download_error"),
+                        sources = sources,
+                    ),
+                )
+            }
+        }
+        return RepoSnapshot(models = models, error = repo.optString("error"))
     }
 
     // ---------------------------------------------------------------------

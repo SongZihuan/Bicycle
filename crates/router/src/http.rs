@@ -202,6 +202,10 @@ fn ui_routes() -> Router<AppState> {
             "/control/models/{model_id}",
             delete(control_api::delete_model),
         )
+        .route(
+            "/control/models/{model_id}/sources/probe",
+            post(control_api::probe_model_sources),
+        )
         .route("/control/logs", get(control_api::logs))
         // Chat sessions: the desktop view of the Conversations API.
         .route(
@@ -576,13 +580,15 @@ async fn chat_completions(
     let dispatched = match chat::dispatch_chat(&state, &session_id, &worker_request).await {
         Ok(dispatched) => dispatched,
         Err(err) => {
-            recorder.finish(
-                "",
-                MessageStatus::Error,
-                "error",
-                None,
-                Some(&err.to_string()),
-            ).await;
+            recorder
+                .finish(
+                    "",
+                    MessageStatus::Error,
+                    "error",
+                    None,
+                    Some(&err.to_string()),
+                )
+                .await;
             return chat_error_response(err);
         }
     };
@@ -690,17 +696,21 @@ async fn collect_completion(
             }
             PumpEvent::Finished { usage, finish } => break (Some(usage), finish),
             PumpEvent::Failed { code, message } => {
-                recorder.finish(&text, MessageStatus::Error, "error", None, Some(&message)).await;
+                recorder
+                    .finish(&text, MessageStatus::Error, "error", None, Some(&message))
+                    .await;
                 return Err(worker_error(code, message));
             }
             PumpEvent::Timeout => {
-                recorder.finish(
-                    &text,
-                    MessageStatus::Error,
-                    "timeout",
-                    None,
-                    Some("worker_timeout"),
-                ).await;
+                recorder
+                    .finish(
+                        &text,
+                        MessageStatus::Error,
+                        "timeout",
+                        None,
+                        Some("worker_timeout"),
+                    )
+                    .await;
                 return Err(openai_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "timeout",
@@ -710,13 +720,15 @@ async fn collect_completion(
                 ));
             }
             PumpEvent::Disconnected => {
-                recorder.finish(
-                    &text,
-                    MessageStatus::Error,
-                    "error",
-                    None,
-                    Some("worker_disconnected"),
-                ).await;
+                recorder
+                    .finish(
+                        &text,
+                        MessageStatus::Error,
+                        "error",
+                        None,
+                        Some("worker_disconnected"),
+                    )
+                    .await;
                 return Err(openai_error(
                     StatusCode::BAD_GATEWAY,
                     "server_error",
@@ -735,13 +747,15 @@ async fn collect_completion(
         finish = OpenAiFinish::Stop;
     }
 
-    recorder.finish(
-        &text,
-        MessageStatus::Complete,
-        finish_name(finish),
-        usage,
-        None,
-    ).await;
+    recorder
+        .finish(
+            &text,
+            MessageStatus::Complete,
+            finish_name(finish),
+            usage,
+            None,
+        )
+        .await;
     Ok(Completion {
         text,
         usage,
@@ -811,18 +825,16 @@ fn stream_response(
                             .is_err()
                         {
                             // The client went away; keep what it saw.
-                            recorder.finish(
-                                &emitted,
-                                MessageStatus::Partial,
-                                "cancelled",
-                                None,
-                                None,
-                            ).await;
+                            recorder
+                                .finish(&emitted, MessageStatus::Partial, "cancelled", None, None)
+                                .await;
                             break;
                         }
                     }
                     if stopped {
-                        recorder.finish(&emitted, MessageStatus::Complete, "stop", None, None).await;
+                        recorder
+                            .finish(&emitted, MessageStatus::Complete, "stop", None, None)
+                            .await;
                         let _ = tx
                             .send(Ok(sse_json(
                                 &ChatCompletionChunk::finish(
@@ -848,13 +860,15 @@ fn stream_response(
                         include_usage,
                     )
                     .await;
-                    recorder.finish(
-                        &emitted,
-                        MessageStatus::Complete,
-                        finish_name(finish),
-                        Some(usage),
-                        None,
-                    ).await;
+                    recorder
+                        .finish(
+                            &emitted,
+                            MessageStatus::Complete,
+                            finish_name(finish),
+                            Some(usage),
+                            None,
+                        )
+                        .await;
                     // OpenAI order: the finish-reason chunk comes first, then
                     // the usage-only chunk right before `[DONE]`.
                     let _ = tx
@@ -884,13 +898,15 @@ fn stream_response(
                     )
                     .await;
                     let body = worker_error_body(code, message);
-                    recorder.finish(
-                        &emitted,
-                        MessageStatus::Error,
-                        "error",
-                        None,
-                        Some(&body.error.message),
-                    ).await;
+                    recorder
+                        .finish(
+                            &emitted,
+                            MessageStatus::Error,
+                            "error",
+                            None,
+                            Some(&body.error.message),
+                        )
+                        .await;
                     let _ = tx.send(Ok(sse_json(&body))).await;
                     break;
                 }
@@ -905,13 +921,15 @@ fn stream_response(
                         include_usage,
                     )
                     .await;
-                    recorder.finish(
-                        &emitted,
-                        MessageStatus::Error,
-                        "timeout",
-                        None,
-                        Some("worker_timeout"),
-                    ).await;
+                    recorder
+                        .finish(
+                            &emitted,
+                            MessageStatus::Error,
+                            "timeout",
+                            None,
+                            Some("worker_timeout"),
+                        )
+                        .await;
                     let err = ErrorResponse::new(
                         "timeout",
                         "The worker did not answer in time.",
@@ -932,13 +950,15 @@ fn stream_response(
                         include_usage,
                     )
                     .await;
-                    recorder.finish(
-                        &emitted,
-                        MessageStatus::Error,
-                        "error",
-                        None,
-                        Some("worker_disconnected"),
-                    ).await;
+                    recorder
+                        .finish(
+                            &emitted,
+                            MessageStatus::Error,
+                            "error",
+                            None,
+                            Some("worker_disconnected"),
+                        )
+                        .await;
                     let err = ErrorResponse::new(
                         "server_error",
                         "The worker connection closed before the request finished.",
@@ -1249,9 +1269,7 @@ async fn serve_model_logo(State(state): State<AppState>, Path(id): Path<String>)
                     bytes,
                 )
                     .into_response(),
-                Err(err) => {
-                    (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
-                }
+                Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
             };
         }
         Ok(None) => {}

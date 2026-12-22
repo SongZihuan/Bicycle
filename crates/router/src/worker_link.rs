@@ -7,7 +7,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicU64, Ordering},
@@ -16,7 +16,7 @@ use std::{
 };
 
 use bicycle_protocol::{
-    manifest::ModelManifest,
+    manifest::{ModelManifest, SourceKind},
     session::new_request_id,
     state::Backend as WorkerBackend,
     v1::{
@@ -449,8 +449,57 @@ pub enum LinkError {
 pub struct ModelPull {
     pub repo: Arc<ModelRepository>,
     pub downloads: DownloadManager,
-    /// Base URL of the router HTTP server, e.g. `http://192.168.1.10:8443`.
-    pub base_url: String,
+    /// Host to fall back to when the requesting device's address is unknown.
+    pub advertise_host: String,
+    /// Port of the router HTTP server (the model file server).
+    pub port: u16,
+}
+
+impl ModelPull {
+    /// Base URL of the file server as seen from `peer`.
+    ///
+    /// The address that routes to the device is used instead of the advertised
+    /// host, so a download URL is always reachable from the device that asked
+    /// for it (e.g. the Wi-Fi address, not a WSL/VPN adapter's).
+    fn base_url_for(&self, peer: Option<SocketAddr>) -> String {
+        let host = peer
+            .and_then(local_ip_towards)
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| self.advertise_host.clone());
+        format!("http://{host}:{}", self.port)
+    }
+}
+
+/// Local IP the OS would use to reach `peer` (no packet is sent).
+fn local_ip_towards(peer: SocketAddr) -> Option<IpAddr> {
+    let bind: SocketAddr = if peer.is_ipv4() {
+        "0.0.0.0:0".parse().ok()?
+    } else {
+        "[::]:0".parse().ok()?
+    };
+    let socket = std::net::UdpSocket::bind(bind).ok()?;
+    socket.connect(peer).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// Manifest sources as the phone sees them: lowercase kind, sorted by
+/// priority (the order the PC downloader tries them in).
+fn repo_sources(manifest: &ModelManifest) -> Vec<v1::ModelSource> {
+    let mut sources: Vec<_> = manifest.sources.iter().collect();
+    sources.sort_by_key(|source| source.priority);
+    sources
+        .into_iter()
+        .map(|source| v1::ModelSource {
+            kind: match source.kind {
+                SourceKind::Lan => "lan",
+                SourceKind::Hf => "hf",
+                SourceKind::Local => "local",
+            }
+            .to_owned(),
+            url: source.url.clone(),
+            priority: source.priority,
+        })
+        .collect()
 }
 
 /// Push the current repository listing to one worker.
@@ -485,6 +534,7 @@ async fn send_repo_models(
                     .map(|job| job.state.as_str().to_owned())
                     .unwrap_or_default(),
                 download_error: job.and_then(|job| job.error).unwrap_or_default(),
+                sources: repo_sources(&manifest),
             }
         })
         .collect();
@@ -579,11 +629,19 @@ async fn push_sync(
     pull: &ModelPull,
     registry: &StdMutex<DeviceRegistry>,
 ) {
-    let token = registry
-        .lock()
-        .expect("registry poisoned")
-        .get(device_id)
-        .map(|device| device.token.clone());
+    let (token, peer) = {
+        let registry = registry.lock().expect("registry poisoned");
+        match registry.get(device_id) {
+            Some(device) => (
+                Some(device.token.clone()),
+                device
+                    .last_addr
+                    .as_deref()
+                    .and_then(|addr| addr.parse().ok()),
+            ),
+            None => (None, None),
+        }
+    };
     let Some(token) = token else {
         send_repo_models(
             connections,
@@ -611,7 +669,7 @@ async fn push_sync(
         charging_only: false,
         download_url: format!(
             "{}/models/{}/{}",
-            pull.base_url.trim_end_matches('/'),
+            pull.base_url_for(peer),
             manifest.id,
             manifest.file
         ),
@@ -744,11 +802,7 @@ impl WorkerLink {
     }
 
     /// Set how first-time pairing from LAN discovery is handled.
-    pub fn with_pairing_approval(
-        mut self,
-        approval: PairingApproval,
-        timeout: Duration,
-    ) -> Self {
+    pub fn with_pairing_approval(mut self, approval: PairingApproval, timeout: Duration) -> Self {
         self.approval = approval;
         self.approval_timeout = timeout;
         self
@@ -767,11 +821,7 @@ impl WorkerLink {
 
     /// Check version, nonce and credentials. First contact exchanges the
     /// pairing secret for a per-device token.
-    async fn authenticate(
-        &self,
-        hello: &Hello,
-        peer: Option<SocketAddr>,
-    ) -> Result<Auth, Status> {
+    async fn authenticate(&self, hello: &Hello, peer: Option<SocketAddr>) -> Result<Auth, Status> {
         if hello.device_id.is_empty() {
             return Err(Status::invalid_argument("hello: missing device_id"));
         }
@@ -1125,16 +1175,20 @@ impl Router for WorkerLink {
         .map_err(|_| Status::internal("worker went away during handshake"))?;
 
         let device_id = hello.device_id;
-        let supports_embeddings = hello
-            .caps
-            .as_ref()
-            .is_some_and(|caps| caps.supports_embeddings);
+        let caps = hello.caps.unwrap_or_default();
+        let supports_embeddings = caps.supports_embeddings;
+        // Seed the connection table and the scheduler from the handshake:
+        // a request arriving before the worker's first DeviceStatus must
+        // already see its installed models instead of "no worker".
         let status = DeviceStatus {
             device_id: device_id.clone(),
+            installed_models: caps.installed_models,
             battery_percent: 100,
             temp_c: 30.0,
+            backend: caps.backend,
             ..DeviceStatus::default()
         };
+        apply_status(&mut *self.scheduler.lock().await, &status);
         tracing::info!(%device_id, client = %hello.client_name, "worker connected");
         // A reconnect replaces the previous handle for the same device; the
         // returned id lets the old read loop detect that it was replaced.
@@ -1305,6 +1359,35 @@ mod tests {
             }),
         );
         assert!(!is_terminal(&token));
+    }
+
+    #[test]
+    fn local_ip_towards_loopback_is_loopback() {
+        let ip = super::local_ip_towards("127.0.0.1:9".parse().unwrap()).unwrap();
+        assert!(ip.is_loopback());
+    }
+
+    #[test]
+    fn repo_sources_are_sorted_and_named() {
+        let manifest: ModelManifest = serde_json::from_value(serde_json::json!({
+            "id": "m1",
+            "display_name": "Model 1",
+            "file": "m1.gguf",
+            "size_bytes": 10,
+            "sha256": "0".repeat(64),
+            "n_ctx_max": 4096,
+            "sources": [
+                { "kind": "hf", "url": "https://example.com/m1.gguf", "priority": 2 },
+                { "kind": "lan", "url": "http://pc.local:8080/m1.gguf", "priority": 0 },
+                { "kind": "local", "url": "D:/models/m1.gguf", "priority": 1 }
+            ]
+        }))
+        .unwrap();
+        let sources = repo_sources(&manifest);
+        let kinds: Vec<_> = sources.iter().map(|source| source.kind.as_str()).collect();
+        assert_eq!(kinds, ["lan", "local", "hf"]);
+        assert_eq!(sources[0].url, "http://pc.local:8080/m1.gguf");
+        assert_eq!(sources[0].priority, 0);
     }
 
     #[test]

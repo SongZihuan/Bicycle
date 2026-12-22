@@ -66,14 +66,15 @@ fn content_block_start_parses_with_async_anthropic() {
     };
     let json = serde_json::to_string(&event).unwrap();
     let parsed: MessagesStreamEvent = serde_json::from_str(&json).unwrap();
-    let MessagesStreamEvent::ContentBlockStart { index, content_block } = parsed else {
+    let MessagesStreamEvent::ContentBlockStart {
+        index,
+        content_block,
+    } = parsed
+    else {
         panic!("expected content_block_start, got {parsed:?}");
     };
     assert_eq!(index, 0);
-    assert_eq!(
-        content_block,
-        SdkMessageContent::Text(SdkText::from(""))
-    );
+    assert_eq!(content_block, SdkMessageContent::Text(SdkText::from("")));
 }
 
 #[test]
@@ -88,10 +89,7 @@ fn content_block_delta_parses_with_async_anthropic() {
         panic!("expected content_block_delta, got {parsed:?}");
     };
     assert_eq!(index, 0);
-    assert_eq!(
-        delta,
-        SdkContentBlockDelta::TextDelta { text: "你".into() }
-    );
+    assert_eq!(delta, SdkContentBlockDelta::TextDelta { text: "你".into() });
 }
 
 #[test]

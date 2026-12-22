@@ -13,9 +13,8 @@ use std::{
     },
 };
 
-use bicycle_worker_core::engine::{Engine, EngineError, EngineToken, GenStats, GenerateInput};use bicycle_worker_llama::{
-    KvCacheType, LlamaEngine, LoadTuning, ModelLoadMode,
-};
+use bicycle_worker_core::engine::{Engine, EngineError, EngineToken, GenStats, GenerateInput};
+use bicycle_worker_llama::{KvCacheType, LlamaEngine, LoadTuning, ModelLoadMode};
 use jni::{
     JNIEnv,
     objects::{JClass, JObject, JString},
@@ -66,10 +65,10 @@ pub extern "system" fn Java_dev_bicycle_app_NativeEngine_create(
         }
     };
     let handle = NEXT_ENGINE.fetch_add(1, Ordering::Relaxed);
-    ENGINES
-        .lock()
-        .expect("engines poisoned")
-        .insert(handle, std::sync::Arc::new(Mutex::new(LlamaEngine::new(dir))));
+    ENGINES.lock().expect("engines poisoned").insert(
+        handle,
+        std::sync::Arc::new(Mutex::new(LlamaEngine::new(dir))),
+    );
     handle
 }
 
@@ -211,26 +210,44 @@ pub extern "system" fn Java_dev_bicycle_app_NativeEngine_generate(
 ) -> jstring {
     let request = match string_arg(&mut env, &request) {
         Ok(request) => request,
-        Err(err) => return error_string(&mut env, &json!({
-            "type": "error", "code": "protocol", "message": err, "retryable": false,
-        })),
+        Err(err) => {
+            return error_string(
+                &mut env,
+                &json!({
+                    "type": "error", "code": "protocol", "message": err, "retryable": false,
+                }),
+            );
+        }
     };
     let wire: WireGenerate = match serde_json::from_str(&request) {
         Ok(wire) => wire,
-        Err(err) => return error_string(&mut env, &json!({
-            "type": "error", "code": "protocol", "message": err.to_string(), "retryable": false,
-        })),
+        Err(err) => {
+            return error_string(
+                &mut env,
+                &json!({
+                    "type": "error", "code": "protocol", "message": err.to_string(), "retryable": false,
+                }),
+            );
+        }
     };
     let Some(engine) = engine(handle) else {
-        return error_string(&mut env, &json!({
-            "type": "error", "code": "internal", "message": "unknown engine handle", "retryable": false,
-        }));
+        return error_string(
+            &mut env,
+            &json!({
+                "type": "error", "code": "internal", "message": "unknown engine handle", "retryable": false,
+            }),
+        );
     };
     let callback = match env.new_global_ref(&callback) {
         Ok(callback) => callback,
-        Err(err) => return error_string(&mut env, &json!({
-            "type": "error", "code": "internal", "message": err.to_string(), "retryable": false,
-        })),
+        Err(err) => {
+            return error_string(
+                &mut env,
+                &json!({
+                    "type": "error", "code": "internal", "message": err.to_string(), "retryable": false,
+                }),
+            );
+        }
     };
 
     let abort = std::sync::Arc::new(AtomicBool::new(false));
@@ -252,7 +269,27 @@ pub extern "system" fn Java_dev_bicycle_app_NativeEngine_generate(
 
     let result = {
         let mut engine = engine.lock().expect("engine poisoned");
+        // One JNIEnv shared by both callbacks: JNI calls are single-threaded
+        // here, and two closures cannot capture the same `&mut JNIEnv`.
+        let env = std::cell::RefCell::new(&mut env);
+        let mut start_sink = |start: bicycle_worker_core::engine::GenStart| {
+            let Ok(mut env) = env.try_borrow_mut() else {
+                return;
+            };
+            let _ = env.call_method(
+                &*callback,
+                "onStart",
+                "(II)V",
+                &[
+                    jni::objects::JValue::Int(start.prompt_tokens as i32),
+                    jni::objects::JValue::Int(start.reused_tokens as i32),
+                ],
+            );
+        };
         let mut sink = |token: EngineToken| -> bool {
+            let Ok(mut env) = env.try_borrow_mut() else {
+                return false;
+            };
             let Ok(text) = env.new_string(&token.text) else {
                 return false;
             };
@@ -261,14 +298,20 @@ pub extern "system" fn Java_dev_bicycle_app_NativeEngine_generate(
                 &*callback,
                 "onToken",
                 "(Ljava/lang/String;I)V",
-                &[jni::objects::JValue::Object(text), jni::objects::JValue::Int(token.token_id as i32)],
+                &[
+                    jni::objects::JValue::Object(text),
+                    jni::objects::JValue::Int(token.token_id as i32),
+                ],
             )
             .is_ok()
         };
-        engine.generate(input, &abort, &mut |_start| {}, &mut sink)
+        engine.generate(input, &abort, &mut start_sink, &mut sink)
     };
 
-    ACTIVE_ABORTS.lock().expect("aborts poisoned").remove(&handle);
+    ACTIVE_ABORTS
+        .lock()
+        .expect("aborts poisoned")
+        .remove(&handle);
 
     let event = match result {
         Ok(stats) => done_event(&stats),
@@ -319,7 +362,11 @@ fn error_event(err: &EngineError) -> serde_json::Value {
             EngineError::Other(_) => "internal",
         },
     });
-    if let EngineError::ContextOverflow { prompt_tokens, n_ctx } = err {
+    if let EngineError::ContextOverflow {
+        prompt_tokens,
+        n_ctx,
+    } = err
+    {
         event["prompt_tokens"] = json!(prompt_tokens);
         event["n_ctx"] = json!(n_ctx);
     }

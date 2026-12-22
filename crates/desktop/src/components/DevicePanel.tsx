@@ -102,6 +102,7 @@ export function DevicePanel({
       total_bytes: 0,
       error: "",
       evicted_models: [],
+      url: "",
     });
     try {
       await streamSync(
@@ -227,6 +228,11 @@ export function DevicePanel({
                   </button>
                 )}
               </div>
+              {sync.url && (
+                <div className="muted mono tiny sync-job-url" title={sync.url}>
+                  {sync.url}
+                </div>
+              )}
             </div>
           )}
         </div>

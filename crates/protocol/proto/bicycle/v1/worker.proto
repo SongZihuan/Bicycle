@@ -232,6 +232,16 @@ message ModelWanted {
 // Phone-initiated: ask for the router's model repository listing.
 message RepoListRequest {}
 
+// One place the PC repository fetches a model's weights from
+// (the manifest's `sources`).
+message ModelSource {
+  // lan | hf | local
+  string kind = 1;
+  string url = 2;
+  // Lower is tried first.
+  uint32 priority = 3;
+}
+
 // One entry of the router's model repository, as shown in the phone app.
 message RepoModel {
   string id = 1;
@@ -248,6 +258,8 @@ message RepoModel {
   // cancelled. Empty when the model was never queued.
   string download_state = 9;
   string download_error = 10;
+  // Configured sources, sorted by priority.
+  repeated ModelSource sources = 11;
 }
 
 // Router reply to RepoListRequest (and a refresh after ModelWanted).
@@ -272,6 +284,9 @@ message SyncProgress {
   SyncPhase phase = 4;
   string error = 5;
   repeated string evicted_models = 6;
+  // URL the bytes come from (router file server or a mirror), so the phone
+  // UI can show where the model is being downloaded from.
+  string url = 7;
 }
 
 message DeleteModelRequest {

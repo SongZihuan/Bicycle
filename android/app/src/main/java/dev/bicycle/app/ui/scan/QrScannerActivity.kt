@@ -1,6 +1,7 @@
 package dev.bicycle.app.ui.scan
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -8,15 +9,19 @@ import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.SurfaceTexture
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.media.ImageReader
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -26,11 +31,12 @@ import android.view.HapticFeedbackConstants
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
+import android.view.WindowInsets
+import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import kotlin.math.min
-import kotlin.math.roundToInt
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -39,12 +45,12 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Full-screen QR scanner (Camera2 preview + zxing decoding).
- *
- * Returns the decoded text in [EXTRA_QR] with `RESULT_OK`. It is deliberately
- * dependency-light: only zxing's pure-Java core is used, no camera library.
+ * Full-screen QR scanner (Camera2 preview + zxing decoding) styled with the
+ * Bicycle brand gradient viewfinder and safe-area window insets.
  */
 class QrScannerActivity : Activity() {
     companion object {
@@ -54,6 +60,7 @@ class QrScannerActivity : Activity() {
     }
 
     private lateinit var textureView: TextureView
+    private var overlayView: ViewfinderOverlay? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
@@ -77,26 +84,70 @@ class QrScannerActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+        }
+
         textureView = TextureView(this).apply {
             surfaceTextureListener = surfaceListener
         }
-        val hint = TextView(this).apply {
-            text = "将 PC 端配对二维码放入取景框"
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            gravity = Gravity.CENTER
-            setShadowLayer(4f, 0f, 0f, Color.BLACK)
-            setPadding(dp(64), dp(24), dp(64), 0)
+        val viewfinder = ViewfinderOverlay(this).also { overlayView = it }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(12))
+
+            val close = pillButton("✕ 返回").apply {
+                contentDescription = "返回"
+                setOnClickListener { finish() }
+            }
+            val titleBox = LinearLayout(this@QrScannerActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), 0, 0, 0)
+                addView(
+                    TextView(this@QrScannerActivity).apply {
+                        text = "扫描配对二维码"
+                        setTextColor(Color.WHITE)
+                        textSize = 16.5f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setShadowLayer(4f, 0f, 1f, 0xAA000000.toInt())
+                    },
+                )
+                addView(
+                    TextView(this@QrScannerActivity).apply {
+                        text = "PC 控制台 →「设备」页 → 配对二维码"
+                        setTextColor(0xCCFFFFFF.toInt())
+                        textSize = 12.5f
+                        setShadowLayer(4f, 0f, 1f, 0xAA000000.toInt())
+                    },
+                )
+            }
+            addView(close)
+            addView(titleBox)
         }
-        val close = actionButton("关闭").apply {
-            contentDescription = "关闭扫码"
-            setOnClickListener { finish() }
+
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(12), dp(24), dp(36))
+
+            val hint = TextView(this@QrScannerActivity).apply {
+                text = "将二维码置于取景框内即可自动识别并连接"
+                setTextColor(0xDDFFFFFF.toInt())
+                textSize = 13.5f
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, dp(16))
+                setShadowLayer(4f, 0f, 1f, 0xAA000000.toInt())
+            }
+            val torch = pillButton("开启手电筒").apply {
+                contentDescription = "切换手电筒"
+                setOnClickListener { toggleTorch() }
+            }
+            torchButton = torch
+            addView(hint)
+            addView(torch)
         }
-        val torch = actionButton("手电筒").apply {
-            contentDescription = "切换手电筒"
-            setOnClickListener { toggleTorch() }
-        }
-        torchButton = torch
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -107,16 +158,15 @@ class QrScannerActivity : Activity() {
                     FrameLayout.LayoutParams.MATCH_PARENT,
                 ),
             )
-            // Dim everything outside the framing square.
             addView(
-                ViewfinderOverlay(this@QrScannerActivity),
+                viewfinder,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT,
                 ),
             )
             addView(
-                hint,
+                topBar,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -124,24 +174,26 @@ class QrScannerActivity : Activity() {
                 ),
             )
             addView(
-                close,
+                bottomBar,
                 FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP or Gravity.END,
-                ).apply {
-                    topMargin = dp(12)
-                    rightMargin = dp(12)
-                },
+                    Gravity.BOTTOM,
+                ),
             )
-            addView(
-                torch,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-                ).apply { bottomMargin = dp(32) },
-            )
+
+            setOnApplyWindowInsetsListener { _, insets ->
+                val (topInset, bottomInset) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                    bars.top to bars.bottom
+                } else {
+                    @Suppress("DEPRECATION")
+                    insets.systemWindowInsetTop to insets.systemWindowInsetBottom
+                }
+                topBar.setPadding(dp(16), dp(14) + topInset, dp(16), dp(12))
+                bottomBar.setPadding(dp(24), dp(12), dp(24), dp(28) + bottomInset)
+                insets
+            }
         }
         setContentView(root)
         startBackgroundThread()
@@ -153,18 +205,20 @@ class QrScannerActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
 
-    /** Rounded translucent pill used for the overlay buttons. */
-    private fun actionButton(label: String): TextView = TextView(this).apply {
+    private fun pillButton(label: String, active: Boolean = false): TextView = TextView(this).apply {
         text = label
         setTextColor(Color.WHITE)
-        textSize = 15f
+        textSize = 14f
+        typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
-        setPadding(dp(18), dp(12), dp(18), dp(12))
-        background = GradientDrawable().apply {
-            setColor(0x99000000.toInt())
-            cornerRadius = dp(24).toFloat()
-            setStroke(dp(1), 0x66FFFFFF)
-        }
+        setPadding(dp(18), dp(10), dp(18), dp(10))
+        background = pillDrawable(active)
+    }
+
+    private fun pillDrawable(active: Boolean) = GradientDrawable().apply {
+        setColor(if (active) 0xCC4263EB.toInt() else 0xAA111622.toInt())
+        cornerRadius = dp(24).toFloat()
+        setStroke(dp(1), if (active) 0xFF7C8CFF.toInt() else 0x55FFFFFF)
     }
 
     private val surfaceListener = object : TextureView.SurfaceTextureListener {
@@ -195,7 +249,7 @@ class QrScannerActivity : Activity() {
             if (textureView.isAvailable) openCamera()
         } else {
             Log.w(TAG, "camera permission denied")
-            Toast.makeText(this, "需要相机权限才能扫描二维码", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "需要相机权限才能扫描配对二维码", Toast.LENGTH_SHORT).show()
             finish()
         }
     }
@@ -311,7 +365,6 @@ class QrScannerActivity : Activity() {
         )
     }
 
-    /** Decode one YUV frame; only one decode runs at a time. */
     private fun decode(buffer: java.nio.ByteBuffer, width: Int, height: Int, rowStride: Int) {
         if (delivered || !decoding.compareAndSet(false, true)) return
         try {
@@ -336,7 +389,7 @@ class QrScannerActivity : Activity() {
                 finish()
             }
         } catch (_: NotFoundException) {
-            // No QR in this frame; keep scanning.
+            // Keep scanning.
         } catch (err: Exception) {
             Log.w(TAG, "decode failed", err)
         } finally {
@@ -344,7 +397,6 @@ class QrScannerActivity : Activity() {
         }
     }
 
-    /** Torch is a camera-manager toggle; it works while the preview runs. */
     private fun toggleTorch() {
         val id = cameraId
         if (id == null) {
@@ -356,7 +408,10 @@ class QrScannerActivity : Activity() {
         runCatching { manager.setTorchMode(id, next) }
             .onSuccess {
                 torchOn = next
-                torchButton?.text = if (next) "关闭手电筒" else "手电筒"
+                torchButton?.apply {
+                    text = if (next) "关闭手电筒" else "开启手电筒"
+                    background = pillDrawable(next)
+                }
             }
             .onFailure {
                 Toast.makeText(this, "此设备不支持手电筒", Toast.LENGTH_SHORT).show()
@@ -373,6 +428,7 @@ class QrScannerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        overlayView?.stopAnimation()
         if (torchOn) {
             val id = cameraId
             if (id != null) {
@@ -387,20 +443,55 @@ class QrScannerActivity : Activity() {
 }
 
 /**
- * Camera overlay: dims everything outside a centered square and draws white
- * corner brackets, so the user knows where to aim without extra dependencies.
+ * Camera overlay with dimmed surround, Bicycle brand gradient corner brackets
+ * (#5B8CFF -> #3ECF8E), and a smooth sweeping scan line.
  */
 private class ViewfinderOverlay(context: Context) : View(context) {
-    private val dim = Paint().apply { color = 0x99000000.toInt() }
-    private val bracket = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
+    private val dim = Paint().apply { color = 0xA6080B12.toInt() }
+    private val frameBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x33FFFFFF
         style = Paint.Style.STROKE
-        strokeWidth = dp(3)
+        strokeWidth = dp(1f)
+    }
+    private val bracket = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(3.5f)
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val scanLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2.2f)
         strokeCap = Paint.Cap.ROUND
     }
     private val frame = RectF()
+    private var scanProgress = 0f
 
-    private fun dp(value: Int): Float = value * resources.displayMetrics.density
+    private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+        duration = 2200L
+        repeatCount = ValueAnimator.INFINITE
+        repeatMode = ValueAnimator.REVERSE
+        interpolator = LinearInterpolator()
+        addUpdateListener {
+            scanProgress = it.animatedValue as Float
+            postInvalidateOnAnimation()
+        }
+    }
+
+    private fun dp(value: Float): Float = value * resources.displayMetrics.density
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (!animator.isStarted) animator.start()
+    }
+
+    override fun onDetachedFromWindow() {
+        stopAnimation()
+        super.onDetachedFromWindow()
+    }
+
+    fun stopAnimation() {
+        if (animator.isRunning) animator.cancel()
+    }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -408,6 +499,26 @@ private class ViewfinderOverlay(context: Context) : View(context) {
         val left = (w - size) / 2f
         val top = (h - size) / 2f
         frame.set(left, top, left + size, top + size)
+
+        val brandGradient = LinearGradient(
+            frame.left,
+            frame.top,
+            frame.right,
+            frame.bottom,
+            0xFF5B8CFF.toInt(),
+            0xFF3ECF8E.toInt(),
+            Shader.TileMode.CLAMP,
+        )
+        bracket.shader = brandGradient
+        scanLine.shader = LinearGradient(
+            frame.left,
+            0f,
+            frame.right,
+            0f,
+            intArrayOf(0x005B8CFF, 0xEE5B8CFF.toInt(), 0xEE3ECF8E.toInt(), 0x003ECF8E),
+            floatArrayOf(0f, 0.25f, 0.75f, 1f),
+            Shader.TileMode.CLAMP,
+        )
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -416,15 +527,15 @@ private class ViewfinderOverlay(context: Context) : View(context) {
         val w = width.toFloat()
         val h = height.toFloat()
 
-        // Dim the four bands around the square; the inside stays clear.
         canvas.drawRect(0f, 0f, w, frame.top, dim)
         canvas.drawRect(0f, frame.bottom, w, h, dim)
         canvas.drawRect(0f, frame.top, frame.left, frame.bottom, dim)
         canvas.drawRect(frame.right, frame.top, w, frame.bottom, dim)
 
-        val len = dp(26)
+        canvas.drawRect(frame, frameBorder)
+
+        val len = dp(28f)
         val corners = listOf(
-            // left, top, dx, dy for each corner
             Triple(frame.left, frame.top, 1f to 1f),
             Triple(frame.right, frame.top, -1f to 1f),
             Triple(frame.left, frame.bottom, 1f to -1f),
@@ -435,5 +546,9 @@ private class ViewfinderOverlay(context: Context) : View(context) {
             canvas.drawLine(x, y, x + dx * len, y, bracket)
             canvas.drawLine(x, y, x, y + dy * len, bracket)
         }
+
+        val inset = dp(12f)
+        val scanY = frame.top + inset + (frame.height() - inset * 2f) * scanProgress
+        canvas.drawLine(frame.left + inset, scanY, frame.right - inset, scanY, scanLine)
     }
 }

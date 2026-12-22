@@ -17,6 +17,7 @@ import type {
   SessionPage,
   SessionStreamEvent,
   SessionSummary,
+  SourceProbeReport,
   SwitchOutcome,
   SyncView,
   UpdateApiKeyRequest,
@@ -154,10 +155,18 @@ export const fetchDownloads = () => controlFetch<DownloadList>("/control/downloa
 export const clearDownloads = () =>
   controlFetch<{ cleared: number }>("/control/downloads", { method: "DELETE" });
 
-export const startDownload = (modelId: string) =>
+export const startDownload = (modelId: string, source?: string) =>
   controlFetch<DownloadSnapshot>(`/control/downloads/${encodeURIComponent(modelId)}`, {
     method: "POST",
+    ...(source ? { body: JSON.stringify({ source }) } : {}),
   });
+
+/** Check every download source of a model from this PC's network. */
+export const probeModelSources = (modelId: string) =>
+  controlFetch<SourceProbeReport>(
+    `/control/models/${encodeURIComponent(modelId)}/sources/probe`,
+    { method: "POST" },
+  );
 
 export const cancelDownload = (modelId: string) =>
   controlFetch<DownloadSnapshot>(`/control/downloads/${encodeURIComponent(modelId)}/cancel`, {

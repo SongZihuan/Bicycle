@@ -308,7 +308,8 @@ impl PairingApprovals {
 }
 
 /// Shared check for a pairing secret: present, unexpired and equal.
-fn check_pairing_secret(identity: &RouterIdentity, secret: &str) -> Result<(), PairingError> {    if identity.pairing_expires_unix == 0 || now_unix() >= identity.pairing_expires_unix {
+fn check_pairing_secret(identity: &RouterIdentity, secret: &str) -> Result<(), PairingError> {
+    if identity.pairing_expires_unix == 0 || now_unix() >= identity.pairing_expires_unix {
         return Err(PairingError::PairingExpired);
     }
     if !constant_time_eq(secret, &identity.pairing_secret) {
@@ -321,7 +322,8 @@ fn check_pairing_secret(identity: &RouterIdentity, secret: &str) -> Result<(), P
 ///
 /// Length differences still leak the length, which is acceptable here:
 /// tokens have a fixed public length anyway.
-pub fn constant_time_eq(a: &str, b: &str) -> bool {    if a.len() != b.len() {
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
         return false;
     }
     let mut diff = 0u8;

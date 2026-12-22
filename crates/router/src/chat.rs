@@ -73,20 +73,32 @@ pub async fn dispatch_chat(
     let mut excluded: Vec<String> = Vec::new();
     let mut attempts = 0usize;
     let mut trims = 0usize;
+    // Why the previous placement failed: if the retry cannot be placed either
+    // (the only worker is excluded), this is the error worth reporting, not
+    // "no worker has the model".
+    let mut first_error: Option<ChatError> = None;
 
     loop {
-        let (decision, switch, lease) = {
+        let routed = {
             let mut scheduler = state.scheduler.lock().await;
-            let (decision, switch) = scheduler.route_and_hold_switch(
+            match scheduler.route_and_hold_switch(
                 &RouteRequest {
                     session_id: session_id.to_owned(),
                     model_id: model_id.clone(),
                 },
                 &excluded,
-            )?;
-            // Reserve under the same lock so concurrent requests see it.
-            let lease = scheduler.reserve(&decision.device_id);
-            (decision, switch, lease)
+            ) {
+                Ok((decision, switch)) => {
+                    // Reserve under the same lock so concurrent requests see it.
+                    let lease = scheduler.reserve(&decision.device_id);
+                    Ok((decision, switch, lease))
+                }
+                Err(err) => Err(err),
+            }
+        };
+        let (decision, switch, lease) = match routed {
+            Ok(placed) => placed,
+            Err(err) => return Err(first_error.unwrap_or(ChatError::Route(err))),
         };
         let device_id = decision.device_id.clone();
 
@@ -103,6 +115,7 @@ pub async fn dispatch_chat(
                 if no_retry_left(&mut attempts) {
                     return Err(err);
                 }
+                first_error = Some(err);
                 continue;
             }
         }
@@ -120,9 +133,11 @@ pub async fn dispatch_chat(
             Err(err) => {
                 excluded.push(device_id);
                 state.scheduler.lock().await.release_session(session_id);
+                let err = ChatError::Link(err);
                 if no_retry_left(&mut attempts) {
-                    return Err(ChatError::Link(err));
+                    return Err(err);
                 }
+                first_error = Some(err);
                 continue;
             }
         };
@@ -158,6 +173,7 @@ pub async fn dispatch_chat(
                 if no_retry_left(&mut attempts) {
                     return Err(err);
                 }
+                first_error = Some(err);
             }
         }
     }
@@ -687,7 +703,9 @@ mod tests {
             Some("hi".into()),
         );
         assert!(recorder.begin().await.is_some());
-        let id = recorder.finish("Hel", MessageStatus::Partial, "cancelled", None, None).await;
+        let id = recorder
+            .finish("Hel", MessageStatus::Partial, "cancelled", None, None)
+            .await;
         assert!(id.is_some());
 
         let messages = sessions.messages("s1").await.unwrap();
@@ -696,7 +714,9 @@ mod tests {
         assert_eq!(messages[1].device_id.as_deref(), Some("phone-1"));
 
         // A later terminal event for the same turn is ignored.
-        recorder.finish("Hello", MessageStatus::Complete, "stop", None, None).await;
+        recorder
+            .finish("Hello", MessageStatus::Complete, "stop", None, None)
+            .await;
         assert_eq!(sessions.messages("s1").await.unwrap().len(), 2);
     }
 }

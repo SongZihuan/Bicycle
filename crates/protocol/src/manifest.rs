@@ -104,8 +104,11 @@ impl ModelManifest {
             return None;
         }
         let ext = logo.rsplit_once('.')?.1.to_ascii_lowercase();
-        matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif")
-            .then_some(logo)
+        matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif"
+        )
+        .then_some(logo)
     }
 
     /// Validate all invariants required by the repository and workers.
@@ -160,7 +163,9 @@ impl ModelManifest {
 /// `[a-z0-9][a-z0-9._-]{0,127}`
 pub fn is_valid_id(id: &str) -> bool {
     let mut chars = id.chars();
-    let Some(first) = chars.next() else { return false };
+    let Some(first) = chars.next() else {
+        return false;
+    };
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
         return false;
     }
@@ -228,8 +233,16 @@ mod tests {
             license: Some("apache-2.0".into()),
             logo: Some("qwen".into()),
             sources: vec![
-                ModelSource { kind: SourceKind::Lan, url: "http://pc.local:8443/m.gguf".into(), priority: 0 },
-                ModelSource { kind: SourceKind::Hf, url: "https://huggingface.co/x".into(), priority: 1 },
+                ModelSource {
+                    kind: SourceKind::Lan,
+                    url: "http://pc.local:8443/m.gguf".into(),
+                    priority: 0,
+                },
+                ModelSource {
+                    kind: SourceKind::Hf,
+                    url: "https://huggingface.co/x".into(),
+                    priority: 1,
+                },
             ],
         }
     }
@@ -267,7 +280,10 @@ mod tests {
     fn rejects_default_context_over_max() {
         let mut m = sample();
         m.n_ctx_default = Some(m.n_ctx_max + 1);
-        assert!(matches!(m.validate(), Err(ManifestError::DefaultContextTooLarge)));
+        assert!(matches!(
+            m.validate(),
+            Err(ManifestError::DefaultContextTooLarge)
+        ));
     }
 
     #[test]

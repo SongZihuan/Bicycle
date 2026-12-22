@@ -82,7 +82,10 @@ fn ensure_llama_cpp(llama_dir: &Path, explicit_dir: bool) {
         panic!("invalid llama.cpp dir {}", llama_dir.display());
     };
     std::fs::create_dir_all(parent).expect("create third_party dir");
-    println!("cargo:warning=llama.cpp not found; cloning tag {LLAMA_CPP_TAG} into {}", llama_dir.display());
+    println!(
+        "cargo:warning=llama.cpp not found; cloning tag {LLAMA_CPP_TAG} into {}",
+        llama_dir.display()
+    );
     let status = Command::new("git")
         .args([
             "clone",

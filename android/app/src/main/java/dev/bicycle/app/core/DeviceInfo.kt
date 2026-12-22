@@ -96,6 +96,18 @@ object DeviceInfo {
         return manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
     }
 
+    /** Whether the phone is plugged in / charging. */
+    fun isCharging(context: Context): Boolean {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            ?: return false
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        return status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+    }
+
+    /** Primary ABI of this device (e.g. "arm64-v8a"). */
+    fun primaryAbi(): String = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
+
     /** Battery temperature in Celsius, 0 when unknown. */
     fun batteryTemperature(context: Context): Float {
         val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -103,6 +115,9 @@ object DeviceInfo {
         val tenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
         return if (tenths == Int.MIN_VALUE) 0f else tenths / 10f
     }
+
+    /** Available physical memory in bytes (0 when unavailable). */
+    fun availableMemoryBytes(context: Context): Long = availableMemory(context)
 
     private fun availableMemory(context: Context): Long {
         val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -112,7 +127,8 @@ object DeviceInfo {
         return info.availMem
     }
 
-    private fun freeDiskBytes(context: Context): Long = runCatching {
+    /** Free bytes on the volume that holds synced models. */
+    fun freeDiskBytes(context: Context): Long = runCatching {
         // Models live on shared storage (SD card preferred); measure that volume.
         StatFs(AppConfig.modelsDir(context).absolutePath).availableBytes
     }.getOrDefault(0L)

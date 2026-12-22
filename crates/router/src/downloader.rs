@@ -18,7 +18,10 @@
 //! [`STALE_PART_AGE`].
 //!
 //! The repository remains the single source of truth: a completed download is
-//! registered in [`ModelRepository`] and a deleted model is removed from it.
+//! registered in [`ModelRepository`], and deleting a model only drops its
+//! cached files - the repository JSON (`catalog.json` and each model's
+//! `manifest.json`) is never rewritten, so the model stays listed and can be
+//! downloaded again.
 
 use std::{
     collections::BTreeMap,
@@ -27,7 +30,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
+use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind, is_valid_id};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -58,6 +61,8 @@ const RECORD_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Progress events are coalesced to this interval per job.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+/// One source gets this long to answer a reachability probe.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Read/write buffer for model data.
 const CHUNK_SIZE: usize = 64 * 1024;
 /// A source that sends nothing for this long is abandoned.
@@ -127,6 +132,22 @@ impl DownloadSnapshot {
             updated_at_unix: now_unix(),
         }
     }
+}
+
+/// Result of checking one download source from this machine's network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceProbe {
+    pub kind: SourceKind,
+    pub url: String,
+    pub priority: u32,
+    /// The source answered and can serve the file on this network.
+    pub reachable: bool,
+    /// HTTP status, when the source answered at all.
+    pub status: Option<u16>,
+    /// Time until the response headers arrived.
+    pub latency_ms: u64,
+    /// Why the source is unreachable (or the HTTP error).
+    pub error: Option<String>,
 }
 
 // ============================================================================
@@ -222,6 +243,40 @@ impl DownloadManager {
         self.inner.events.subscribe()
     }
 
+    /// Check every source of `manifest` in parallel.
+    ///
+    /// HTTP(S) sources get a one-byte range request: a success status (or
+    /// 416 for an empty range) means the address serves the file on this
+    /// network. Local sources only need the file to exist. Results keep the
+    /// manifest order (ascending priority).
+    pub async fn probe_sources(&self, manifest: &ModelManifest) -> Vec<SourceProbe> {
+        let mut tasks = tokio::task::JoinSet::new();
+        for source in &manifest.sources {
+            let client = self.inner.client.clone();
+            let source = source.clone();
+            tasks.spawn(async move { probe_source(client, source).await });
+        }
+        let mut probes = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(probe) = joined {
+                probes.push(probe);
+            }
+        }
+        probes.sort_by_key(|probe| probe.priority);
+        for probe in &probes {
+            tracing::info!(
+                model = %manifest.id,
+                url = %probe.url,
+                reachable = probe.reachable,
+                status = ?probe.status,
+                latency_ms = probe.latency_ms,
+                error = probe.error.as_deref().unwrap_or(""),
+                "download source probed"
+            );
+        }
+        probes
+    }
+
     /// Current snapshot of one model, if it was ever downloaded.
     pub fn get(&self, model_id: &str) -> Option<DownloadSnapshot> {
         self.inner
@@ -269,12 +324,38 @@ impl DownloadManager {
     /// is visible to the UI while it downloads; a job that already runs for
     /// the same model is rejected.
     pub fn start(&self, manifest: ModelManifest) -> Result<DownloadSnapshot, DownloadError> {
+        self.start_with_source(manifest, None)
+    }
+
+    /// Like [`start`](Self::start), but try `source` before any other address.
+    ///
+    /// `source` must be one of the manifest's source URLs; the remaining
+    /// sources stay as fallbacks. The stored manifest is not rewritten, so
+    /// the configured priority order survives the download.
+    pub fn start_with_source(
+        &self,
+        manifest: ModelManifest,
+        source: Option<&str>,
+    ) -> Result<DownloadSnapshot, DownloadError> {
         manifest
             .validate()
             .map_err(|err| DownloadError::InvalidManifest {
                 id: manifest.id.clone(),
                 reason: err.to_string(),
             })?;
+        if let Some(url) = source
+            && !manifest
+                .sources
+                .iter()
+                .any(|candidate| candidate.url == url)
+        {
+            return Err(DownloadError::UnknownSource(url.to_owned()));
+        }
+        tracing::info!(
+            model = %manifest.id,
+            source = source.unwrap_or("(manifest order)"),
+            "creating model download task"
+        );
         let final_path = self.final_path(&manifest);
         if final_path.is_file() {
             return Err(DownloadError::AlreadyPresent(manifest.id));
@@ -298,8 +379,13 @@ impl DownloadManager {
             });
         }
 
-        let snapshot =
+        let mut snapshot =
             DownloadSnapshot::new(&manifest.id, DownloadState::Queued, manifest.size_bytes);
+        // Show the chosen address right away; the job overwrites it with the
+        // source it actually tries.
+        if let Some(url) = source {
+            snapshot.source = Some(url.to_owned());
+        }
         let cancel = CancellationToken::new();
         jobs.insert(
             manifest.id.clone(),
@@ -315,7 +401,8 @@ impl DownloadManager {
         self.inner.persist(true);
 
         let manager = self.clone();
-        tokio::spawn(async move { manager.run(manifest, cancel).await });
+        let preferred = source.map(str::to_owned);
+        tokio::spawn(async move { manager.run(manifest, cancel, preferred).await });
         Ok(snapshot)
     }
 
@@ -348,10 +435,14 @@ impl DownloadManager {
         removed
     }
 
-    /// Delete a model from the repository.
+    /// Delete a model's local cache from the repository.
     ///
-    /// `referenced_by` lists models installed on connected workers; those may
-    /// not be deleted. An active download also blocks deletion.
+    /// Only downloaded data is removed: the model file, partial transfers and
+    /// the verified marker. Repository JSON is never touched - `catalog.json`
+    /// keeps the entry and the model's `manifest.json` stays on disk - so the
+    /// model remains listed and can be downloaded again. `referenced_by`
+    /// lists models installed on connected workers; those may not be deleted.
+    /// An active download also blocks deletion.
     pub async fn delete(
         &self,
         model_id: &str,
@@ -363,10 +454,39 @@ impl DownloadManager {
         if referenced_by.iter().any(|id| id == model_id) {
             return Err(DownloadError::InUse(model_id.to_owned()));
         }
+        // The id names a directory; never let it escape the repository.
+        if !is_valid_id(model_id) {
+            return Err(DownloadError::InvalidManifest {
+                id: model_id.to_owned(),
+                reason: "invalid model id".to_owned(),
+            });
+        }
 
         let dir = self.model_dir(model_id);
-        match fs::remove_dir_all(&dir).await {
-            Ok(()) => {}
+        let manifest = self.inner.repo.get(model_id).or_else(|| {
+            std::fs::read_to_string(dir.join(MANIFEST_FILE))
+                .ok()
+                .and_then(|json| ModelManifest::from_json(&json).ok())
+        });
+        let model_file = manifest.as_ref().map(|manifest| manifest.file.clone());
+
+        match fs::read_dir(&dir).await {
+            Ok(mut entries) => {
+                while let Some(entry) = entries.next_entry().await? {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let is_cache = name == VERIFIED_MARKER
+                        || name.ends_with(PART_SUFFIX)
+                        || model_file.as_deref() == Some(name.as_str());
+                    if !is_cache {
+                        continue;
+                    }
+                    match fs::remove_file(entry.path()).await {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
@@ -375,11 +495,6 @@ impl DownloadManager {
             .lock()
             .expect("download jobs poisoned")
             .remove(model_id);
-        self.inner.repo.remove(model_id);
-        self.inner
-            .repo
-            .remove_from_catalog(model_id)
-            .map_err(|err| DownloadError::Catalog(err.to_string()))?;
         self.inner.persist(true);
         Ok(())
     }
@@ -400,7 +515,12 @@ impl DownloadManager {
     // Job task
     // ------------------------------------------------------------------
 
-    async fn run(&self, manifest: ModelManifest, cancel: CancellationToken) {
+    async fn run(
+        &self,
+        manifest: ModelManifest,
+        cancel: CancellationToken,
+        preferred: Option<String>,
+    ) {
         let permit = tokio::select! {
             _ = cancel.cancelled() => {
                 self.inner.finish(&manifest.id, DownloadState::Cancelled, None);
@@ -411,7 +531,10 @@ impl DownloadManager {
         // The semaphore is never closed, so acquisition cannot fail.
         let _permit = permit.expect("download semaphore closed");
 
-        let result = self.inner.download(&manifest, &cancel, &self.local_dirs).await;
+        let result = self
+            .inner
+            .download(&manifest, &cancel, &self.local_dirs, preferred.as_deref())
+            .await;
         match result {
             Ok(()) => self.inner.finish(&manifest.id, DownloadState::Done, None),
             Err(JobError::Cancelled) => {
@@ -515,6 +638,7 @@ impl Inner {
         manifest: &ModelManifest,
         cancel: &CancellationToken,
         local_dirs: &[PathBuf],
+        preferred: Option<&str>,
     ) -> Result<(), JobError> {
         let dir = self
             .repo
@@ -546,8 +670,16 @@ impl Inner {
                 });
             }
         }
-        // Local files first (no network), then the manifest's priority order.
-        sources.sort_by_key(|source| (source.kind != SourceKind::Local, source.priority));
+        // Local files first (no network), then the chosen address, then the
+        // manifest's priority order.
+        let preferred = preferred.filter(|url| sources.iter().any(|source| source.url == *url));
+        sources.sort_by_key(|source| {
+            let is_preferred = preferred.is_some_and(|url| source.url == url);
+            (
+                source.kind != SourceKind::Local && !is_preferred,
+                source.priority,
+            )
+        });
 
         let mut last_error = format!("model {} has no usable source", manifest.id);
         for source in &sources {
@@ -559,6 +691,12 @@ impl Inner {
                 snapshot.source = Some(source.url.clone());
                 snapshot.error = None;
             });
+            tracing::info!(
+                model = %manifest.id,
+                kind = ?source.kind,
+                url = %source.url,
+                "trying model source"
+            );
 
             match self.fetch(manifest, source, &part_path, cancel).await {
                 Ok((hasher, total)) => {
@@ -566,6 +704,10 @@ impl Inner {
                         last_error = format!(
                             "{}: size mismatch (got {total} bytes, manifest says {})",
                             source.url, manifest.size_bytes
+                        );
+                        tracing::warn!(
+                            model = %manifest.id, url = %source.url, error = %last_error,
+                            "download source failed"
                         );
                         // A short file can be completed by the next source; an
                         // oversized one cannot.
@@ -583,6 +725,10 @@ impl Inner {
                     if digest == manifest.sha256 {
                         fs::rename(&part_path, &final_path).await?;
                         fs::write(dir.join(VERIFIED_MARKER), &digest).await?;
+                        tracing::info!(
+                            model = %manifest.id, url = %source.url,
+                            "model downloaded and verified"
+                        );
                         return Ok(());
                     }
 
@@ -590,11 +736,21 @@ impl Inner {
                         "{}: sha256 mismatch (got {digest}, manifest says {})",
                         source.url, manifest.sha256
                     );
+                    tracing::warn!(
+                        model = %manifest.id, url = %source.url, error = %last_error,
+                        "download source failed"
+                    );
                     // Corrupt data: never resume from it.
                     let _ = fs::remove_file(&part_path).await;
                 }
                 Err(FetchError::Cancelled) => return Err(JobError::Cancelled),
-                Err(FetchError::Failed(message)) => last_error = message,
+                Err(FetchError::Failed(message)) => {
+                    tracing::warn!(
+                        model = %manifest.id, url = %source.url, error = %message,
+                        "download source failed"
+                    );
+                    last_error = message;
+                }
             }
         }
         Err(JobError::Failed(last_error))
@@ -791,16 +947,16 @@ fn source_model_id(part_path: &Path) -> String {
 /// Hash an existing partial file, returning an empty hash for a missing one.
 ///
 /// Checks `cancel` between chunks: hashing a multi-GB resume can take minutes.
-async fn hash_part(
-    path: &Path,
-    cancel: &CancellationToken,
-) -> Result<(Sha256, u64), FetchError> {
+async fn hash_part(path: &Path, cancel: &CancellationToken) -> Result<(Sha256, u64), FetchError> {
     let mut hasher = Sha256::new();
     let mut file = match fs::File::open(path).await {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((hasher, 0)),
         Err(err) => {
-            return Err(FetchError::Failed(format!("read {}: {err}", path.display())));
+            return Err(FetchError::Failed(format!(
+                "read {}: {err}",
+                path.display()
+            )));
         }
     };
     let mut buffer = vec![0u8; CHUNK_SIZE];
@@ -977,6 +1133,53 @@ pub fn local_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(if drive { &rest[1..] } else { rest }))
 }
 
+/// Check one source without transferring the model.
+///
+/// HTTP(S) sources are asked for a single byte: the response headers prove
+/// the address works, and dropping the body closes the connection.
+async fn probe_source(client: reqwest::Client, source: ModelSource) -> SourceProbe {
+    let started = Instant::now();
+    let mut probe = SourceProbe {
+        kind: source.kind,
+        url: source.url.clone(),
+        priority: source.priority,
+        reachable: false,
+        status: None,
+        latency_ms: 0,
+        error: None,
+    };
+
+    match source.kind {
+        SourceKind::Local => match local_path(&source.url) {
+            Some(path) if path.is_file() => probe.reachable = true,
+            Some(path) => probe.error = Some(format!("找不到文件：{}", path.display())),
+            None => probe.error = Some("不是本地文件路径".to_owned()),
+        },
+        SourceKind::Lan | SourceKind::Hf => {
+            let request = client
+                .get(&source.url)
+                .header(reqwest::header::RANGE, "bytes=0-0");
+            match tokio::time::timeout(PROBE_TIMEOUT, request.send()).await {
+                Err(_) => probe.error = Some("连接超时".to_owned()),
+                Ok(Err(err)) => probe.error = Some(err.to_string()),
+                Ok(Ok(response)) => {
+                    let status = response.status();
+                    probe.status = Some(status.as_u16());
+                    // 416 means the resource exists but the range is empty.
+                    probe.reachable =
+                        status.is_success() || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE;
+                    if !probe.reachable {
+                        probe.error = Some(format!("HTTP {status}"));
+                    }
+                }
+            }
+        }
+    }
+
+    probe.latency_ms = started.elapsed().as_millis() as u64;
+    probe
+}
+
 /// Total size of a directory tree (metadata only).
 fn dir_size(path: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else {
@@ -1021,12 +1224,12 @@ pub enum DownloadError {
     Busy(String),
     #[error("model {0:?} is installed on a connected worker")]
     InUse(String),
+    #[error("download source {0:?} is not listed in the model manifest")]
+    UnknownSource(String),
     #[error("repository quota exceeded: {needed} bytes needed, {free} bytes free")]
     Quota { needed: u64, free: u64 },
     #[error("invalid manifest for {id:?}: {reason}")]
     InvalidManifest { id: String, reason: String },
-    #[error("catalog: {0}")]
-    Catalog(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
@@ -1356,22 +1559,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_removes_model_and_rejects_references() {
+    async fn delete_clears_cache_but_keeps_repository_json() {
         let dir = temp_dir("delete");
         let bytes = content(1024);
         let src = dir.join("model.gguf");
         std::fs::write(&src, &bytes).unwrap();
+        let manifest = manifest("demo", "demo.gguf", &bytes, vec![local_source(&src)]);
 
-        let manager = open_manager(&dir);
-        manager
-            .start(manifest(
-                "demo",
-                "demo.gguf",
-                &bytes,
-                vec![local_source(&src)],
-            ))
-            .unwrap();
+        // The catalog is the repository's source of truth for the model.
+        let repo_dir = dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(
+            repo_dir.join(crate::repo::CATALOG_FILE),
+            serde_json::to_string_pretty(&serde_json::json!({ "models": [manifest] })).unwrap(),
+        )
+        .unwrap();
+        let repo = Arc::new(ModelRepository::open(repo_dir.clone()).unwrap());
+        repo.load_catalog().unwrap();
+        let manager = DownloadManager::new(repo.clone(), 10).unwrap();
+
+        manager.start(manifest).unwrap();
         wait_for(&manager, "demo", |s| !s.is_active()).await;
+
+        let model_dir = repo_dir.join("models").join("demo");
+        assert!(model_dir.join("demo.gguf").exists());
 
         let err = manager
             .delete("demo", &["demo".to_owned()])
@@ -1380,9 +1591,30 @@ mod tests {
         assert!(matches!(err, DownloadError::InUse(_)));
 
         manager.delete("demo", &[]).await.unwrap();
-        assert!(!dir.join("repo").join("models").join("demo").exists());
-        // Deleting again is a no-op, not an error.
+
+        // Only the cache is gone; the manifest and the catalog entry stay.
+        assert!(model_dir.join("manifest.json").exists());
+        assert!(!model_dir.join("demo.gguf").exists());
+        assert!(!model_dir.join("demo.gguf.part").exists());
+        assert!(!model_dir.join(VERIFIED_MARKER).exists());
+        assert!(repo.get("demo").is_some());
+        assert!(manager.get("demo").is_none());
+        let catalog = std::fs::read_to_string(repo_dir.join(crate::repo::CATALOG_FILE)).unwrap();
+        assert!(catalog.contains("\"demo\""));
+
+        // The model can be downloaded again from the same repository entry.
+        manager.start(repo.get("demo").unwrap()).unwrap();
+        let done = wait_for(&manager, "demo", |s| !s.is_active()).await;
+        assert_eq!(done.state, DownloadState::Done, "{done:?}");
         manager.delete("demo", &[]).await.unwrap();
+
+        // Deleting a model that has no files is a no-op, not an error.
+        manager.delete("missing", &[]).await.unwrap();
+        // An id that could escape the repository directory is rejected.
+        assert!(matches!(
+            manager.delete("../escape", &[]).await,
+            Err(DownloadError::InvalidManifest { .. })
+        ));
 
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1671,6 +1903,100 @@ mod tests {
         let done = wait_for(&manager, "demo", |s| !s.is_active()).await;
         assert_eq!(done.state, DownloadState::Done, "{done:?}");
         assert_eq!(std::fs::read(model_dir.join("demo.gguf")).unwrap(), bytes);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn preferred_source_is_tried_first() {
+        let dir = temp_dir("preferred");
+        let bytes = content(20_000);
+        let state_a = http_state(bytes.clone());
+        let ranges_a = state_a.range_requests.clone();
+        let addr_a = spawn_http(state_a).await;
+        let state_b = http_state(bytes.clone());
+        let addr_b = spawn_http(state_b).await;
+        let url_b = format!("http://{addr_b}/model.gguf");
+
+        let source_a = ModelSource {
+            kind: SourceKind::Hf,
+            url: format!("http://{addr_a}/model.gguf"),
+            priority: 0,
+        };
+        let source_b = ModelSource {
+            kind: SourceKind::Hf,
+            url: format!("http://{addr_b}/model.gguf"),
+            priority: 1,
+        };
+        let manifest = manifest("demo", "demo.gguf", &bytes, vec![source_a, source_b]);
+
+        // A source that is not in the manifest is rejected, not silently used.
+        let manager = open_manager(&dir);
+        let err = manager
+            .start_with_source(manifest.clone(), Some("http://elsewhere/model.gguf"))
+            .unwrap_err();
+        assert!(matches!(err, DownloadError::UnknownSource(_)));
+
+        // The lower-priority source is used first because the caller chose it.
+        manager.start_with_source(manifest, Some(&url_b)).unwrap();
+        let done = wait_for(&manager, "demo", |s| !s.is_active()).await;
+        assert_eq!(done.state, DownloadState::Done, "{done:?}");
+        assert_eq!(done.source.as_deref(), Some(url_b.as_str()));
+        assert!(
+            ranges_a.lock().unwrap().is_empty(),
+            "source A must not be touched"
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn probes_every_source_without_downloading() {
+        let dir = temp_dir("probe");
+        let bytes = content(10_000);
+        let local = dir.join("local.gguf");
+        std::fs::write(&local, &bytes).unwrap();
+        let addr = spawn_http(http_state(bytes.clone())).await;
+
+        let manifest = manifest(
+            "demo",
+            "demo.gguf",
+            &bytes,
+            vec![
+                ModelSource {
+                    kind: SourceKind::Hf,
+                    url: format!("http://{addr}/model.gguf"),
+                    priority: 0,
+                },
+                ModelSource {
+                    kind: SourceKind::Hf,
+                    url: "http://127.0.0.1:1/unreachable.gguf".into(),
+                    priority: 1,
+                },
+                local_source(&local),
+                local_source(&dir.join("missing.gguf")),
+            ],
+        );
+        let manager = open_manager(&dir);
+        let probes = manager.probe_sources(&manifest).await;
+        assert_eq!(probes.len(), 4);
+        let probe = |url: &str| {
+            probes
+                .iter()
+                .find(|probe| probe.url == url)
+                .unwrap_or_else(|| panic!("no probe for {url}"))
+        };
+        // The working HTTP source is reachable, the dead one is not.
+        let http_url = &manifest.sources[0].url;
+        assert!(probe(http_url).reachable, "{:?}", probe(http_url));
+        assert_eq!(probe(http_url).status, Some(206));
+        let dead_url = &manifest.sources[1].url;
+        assert!(!probe(dead_url).reachable, "{:?}", probe(dead_url));
+        assert!(probe(dead_url).error.is_some());
+        assert!(probe(&local.display().to_string()).reachable);
+        assert!(!probe(&dir.join("missing.gguf").display().to_string()).reachable);
+        // Nothing was written to the repository.
+        assert!(!dir.join("repo/models/demo/demo.gguf").exists());
 
         std::fs::remove_dir_all(dir).unwrap();
     }

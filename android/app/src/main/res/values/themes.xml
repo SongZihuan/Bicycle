@@ -2,6 +2,6 @@
 <resources>
     <!-- Plain platform theme: the UI is Compose, no AppCompat needed. -->
     <style name="Theme.Bicycle" parent="@android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:windowBackground">#FFF4F6FB</item>
     </style>
 </resources>

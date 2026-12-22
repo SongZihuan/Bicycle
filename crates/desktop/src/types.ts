@@ -43,6 +43,35 @@ export interface ModelView {
   logo: string | null;
   /** The GGUF file is present in the repository. */
   downloaded: boolean;
+  /** Download addresses from the manifest, in priority order. */
+  sources: ModelSource[];
+}
+
+/** Where a model file can be fetched from. */
+export type ModelSourceKind = "lan" | "hf" | "local";
+
+export interface ModelSource {
+  kind: ModelSourceKind;
+  url: string;
+  /** Lower is tried first. */
+  priority: number;
+}
+
+/** Result of checking one download source from the PC's network. */
+export interface SourceProbe {
+  kind: ModelSourceKind;
+  url: string;
+  priority: number;
+  reachable: boolean;
+  /** HTTP status, when the source answered at all. */
+  status: number | null;
+  latency_ms: number;
+  error: string | null;
+}
+
+export interface SourceProbeReport {
+  model_id: string;
+  results: SourceProbe[];
 }
 
 /** Optional per-turn sampling overrides; unset fields use the router defaults. */
@@ -86,6 +115,8 @@ export interface SyncView {
   total_bytes: number;
   error: string;
   evicted_models: string[];
+  /** URL the phone downloads from (router file server or mirror). */
+  url: string;
 }
 
 export interface SwitchOutcome {

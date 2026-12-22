@@ -62,7 +62,10 @@ impl InputItem {
 
     /// Message text, empty when the item carries no content.
     pub fn text(&self) -> String {
-        self.content.as_ref().map(ItemContentInput::text).unwrap_or_default()
+        self.content
+            .as_ref()
+            .map(ItemContentInput::text)
+            .unwrap_or_default()
     }
 }
 
@@ -177,7 +180,9 @@ impl ResponseUsage {
             input_tokens,
             input_tokens_details: InputTokensDetails { cached_tokens: 0 },
             output_tokens,
-            output_tokens_details: OutputTokensDetails { reasoning_tokens: 0 },
+            output_tokens_details: OutputTokensDetails {
+                reasoning_tokens: 0,
+            },
             total_tokens: input_tokens + output_tokens,
         }
     }

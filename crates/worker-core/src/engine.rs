@@ -133,7 +133,11 @@ pub trait Engine: Send {
     ) -> Result<GenStats, EngineError>;
     /// Embed raw texts with the loaded model. Engines without an embedding
     /// backend reject the request (default).
-    fn embed(&mut self, input: EmbedInput<'_>, abort: &AtomicBool) -> Result<EmbedStats, EngineError> {
+    fn embed(
+        &mut self,
+        input: EmbedInput<'_>,
+        abort: &AtomicBool,
+    ) -> Result<EmbedStats, EngineError> {
         let _ = (input, abort);
         Err(EngineError::Unsupported(
             "this engine has no embedding backend",
@@ -270,7 +274,10 @@ impl Engine for MockEngine {
             .map(|m| m.content.len() as u32 / 4 + 1)
             .sum::<u32>()
             .max(1);
-        on_start(GenStart { prompt_tokens, reused_tokens: 0 });
+        on_start(GenStart {
+            prompt_tokens,
+            reused_tokens: 0,
+        });
 
         let start = Instant::now();
         let mut ttft_ms = None;
@@ -371,7 +378,8 @@ mod tests {
         }
     }
 
-    fn input() -> GenerateInput<'static> {        // Leak-free defaults for the test: static slices.
+    fn input() -> GenerateInput<'static> {
+        // Leak-free defaults for the test: static slices.
         static MESSAGES: std::sync::OnceLock<Vec<ChatMessage>> = std::sync::OnceLock::new();
         static SAMPLING: std::sync::OnceLock<SamplingParams> = std::sync::OnceLock::new();
         let messages = MESSAGES.get_or_init(|| {

@@ -1405,6 +1405,12 @@ button:focus-visible,
   gap: 8px;
 }
 
+.sync-job-url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .device-offline {
   display: flex;
   align-items: center;
@@ -1702,6 +1708,106 @@ tbody tr:last-child td {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* The source address the job is currently fetching from. */
+.job-source {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ------------------------------------------------- download source picker */
+
+.source-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.source-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  cursor: pointer;
+  transition:
+    border-color 120ms ease,
+    background 120ms ease;
+}
+
+.source-item:hover {
+  border-color: var(--border-strong);
+}
+
+.source-item.on {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.source-item input[type="radio"] {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 3px 0 0;
+  padding: 0;
+  appearance: auto;
+  background: none;
+  border: none;
+  border-radius: 50%;
+  accent-color: var(--accent);
+}
+
+.source-item input[type="radio"]:focus {
+  box-shadow: none;
+}
+
+.source-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.source-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.source-name {
+  margin-right: 2px;
+}
+
+.source-url {
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.source-meta {
+  font-size: 10.5px;
+}
+
+.source-warning {
+  color: var(--warn, #e5b567);
 }
 
 /* ---------------------------------------------------------------------- chat */

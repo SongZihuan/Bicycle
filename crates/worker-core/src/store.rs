@@ -59,7 +59,11 @@ impl ModelStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => StoreState::default(),
             Err(err) => return Err(StoreError::Io(err)),
         };
-        Ok(Self { root, quota_bytes, state })
+        Ok(Self {
+            root,
+            quota_bytes,
+            state,
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -97,8 +101,18 @@ impl ModelStore {
     /// Reserve space for a sync: evicts LRU models until `size_bytes` fits.
     ///
     /// Returns the ids that were evicted (the caller deletes their files).
-    pub fn begin_sync(&mut self, id: &str, size_bytes: u64, now: u64) -> Result<Vec<String>, StoreError> {
-        if self.state.models.get(id).is_some_and(|m| m.state == DiskState::Present) {
+    pub fn begin_sync(
+        &mut self,
+        id: &str,
+        size_bytes: u64,
+        now: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        if self
+            .state
+            .models
+            .get(id)
+            .is_some_and(|m| m.state == DiskState::Present)
+        {
             return Ok(Vec::new());
         }
         // A leftover `.part` is resumed, not downloaded again: only the
@@ -121,7 +135,11 @@ impl ModelStore {
 
     /// Mark a sync as complete and verified.
     pub fn finish_sync(&mut self, id: &str, now: u64) -> Result<(), StoreError> {
-        let record = self.state.models.get_mut(id).ok_or_else(|| StoreError::UnknownModel(id.to_owned()))?;
+        let record = self
+            .state
+            .models
+            .get_mut(id)
+            .ok_or_else(|| StoreError::UnknownModel(id.to_owned()))?;
         record.state = DiskState::Present;
         record.sha256_verified = true;
         record.last_used = now;
@@ -148,12 +166,7 @@ impl ModelStore {
             .map(|entries| {
                 entries
                     .filter_map(Result::ok)
-                    .filter(|entry| {
-                        entry
-                            .file_name()
-                            .to_string_lossy()
-                            .ends_with(".part")
-                    })
+                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
                     .filter_map(|entry| entry.metadata().ok())
                     .filter(|meta| meta.is_file())
                     .map(|meta| meta.len())
@@ -169,7 +182,11 @@ impl ModelStore {
     /// Set (or clear) the active model. It must be present on disk.
     pub fn set_active(&mut self, id: Option<&str>) -> Result<(), StoreError> {
         if let Some(id) = id {
-            let record = self.state.models.get(id).ok_or_else(|| StoreError::UnknownModel(id.to_owned()))?;
+            let record = self
+                .state
+                .models
+                .get(id)
+                .ok_or_else(|| StoreError::UnknownModel(id.to_owned()))?;
             if !record.state.is_installed() {
                 return Err(StoreError::NotInstalled(id.to_owned()));
             }
@@ -215,7 +232,11 @@ impl ModelStore {
     ///
     /// Complete models go first (LRU); only when none is left are failed
     /// partial transfers dropped, since their `.part` files also hold space.
-    fn evict_until_fits(&mut self, required_bytes: u64, exclude: &str) -> Result<Vec<String>, StoreError> {
+    fn evict_until_fits(
+        &mut self,
+        required_bytes: u64,
+        exclude: &str,
+    ) -> Result<Vec<String>, StoreError> {
         let mut evicted = Vec::new();
         while self.used_bytes().saturating_add(required_bytes) > self.quota_bytes {
             let candidate = self
@@ -266,7 +287,11 @@ pub enum StoreError {
     #[error("model is not installed: {0}")]
     NotInstalled(String),
     #[error("quota exceeded: used {used} + required {required} > quota {quota}")]
-    QuotaExceeded { used: u64, required: u64, quota: u64 },
+    QuotaExceeded {
+        used: u64,
+        required: u64,
+        quota: u64,
+    },
 }
 
 #[cfg(test)]
@@ -276,8 +301,14 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("bicycle-store-{name}-{}-{nanos}", std::process::id()));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "bicycle-store-{name}-{}-{nanos}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -324,10 +355,16 @@ mod tests {
     fn set_active_requires_installed_model() {
         let dir = temp_dir("setactive");
         let mut store = ModelStore::open(dir.clone(), 100).unwrap();
-        assert!(matches!(store.set_active(Some("nope")), Err(StoreError::UnknownModel(_))));
+        assert!(matches!(
+            store.set_active(Some("nope")),
+            Err(StoreError::UnknownModel(_))
+        ));
 
         store.begin_sync("partial", 10, 1).unwrap();
-        assert!(matches!(store.set_active(Some("partial")), Err(StoreError::NotInstalled(_))));
+        assert!(matches!(
+            store.set_active(Some("partial")),
+            Err(StoreError::NotInstalled(_))
+        ));
 
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -384,7 +421,8 @@ mod tests {
     }
 
     #[test]
-    fn remove_clears_active_pointer() {        let dir = temp_dir("remove");
+    fn remove_clears_active_pointer() {
+        let dir = temp_dir("remove");
         let mut store = ModelStore::open(dir.clone(), 100).unwrap();
         preset(&mut store, "m1", 10, 5);
         store.set_active(Some("m1")).unwrap();

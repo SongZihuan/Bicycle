@@ -1,6 +1,6 @@
 # Android App 设计（页面与交互）
 
-> 日期：2026-12-18
+> 日期：2026-12-21
 > 范围：`android/` Gradle 工程里的 UI 层（Kotlin + Compose）
 
 ## 1. 结构决策：单 Activity + Compose
@@ -19,13 +19,14 @@
 
 界面截图见 [README](../README.md#android-app真机截图)。
 
-底部菜单（Material 3 `NavigationBar`）四个入口：
+底部菜单（Material 3 `NavigationBar`）五个入口：
 
 ```
-概览 (Home)      连接状态、当前模型、同步进度、启动/停止/重连
-模型 (Models)    本地模型列表、存储配额、同步进度（只读，PC 端管理仓库）
-日志 (Logs)      应用侧事件环形缓冲（Rust 日志仍走 logcat）
-设置 (Settings)  纯菜单入口：设备名称、外观、配对与连接、模型优化、保活与权限、存储、关于、清除配对
+概览 (Home)       连接状态、当前模型、同步进度、启动/停止/重连
+模型 (Models)     本机模型列表、删除、默认模型、存储配额、同步进度
+仓库 (Repository) 路由端 GET /models 仓库 JSON：模型清单、镜像源、一键同步
+日志 (Logs)       应用侧事件环形缓冲（Rust 日志同时镜像到 logcat，tag `BicycleRust`）
+设置 (Settings)   纯菜单入口：设备名称、外观、配对与连接、模型优化、保活与权限、存储、关于、清除配对
 ```
 
 设置页只做菜单，每一项都是独立的二级页面（详情路由），各自维护自己的状态：
@@ -47,6 +48,12 @@
 概览 ──「配对与连接」──▶ 配对与连接 ──保存/扫码──▶ 启动服务 ──▶ 返回概览
 ```
 
+仓库页里的同步队列也是独立详情页：
+
+```
+仓库 ──「同步任务」──▶ sync-tasks   进度 / 速率 / 暂停 / 继续 / 重试 / 移除记录
+```
+
 顶部栏由外层 `Scaffold` 统一提供：一级页面显示标题，详情页显示返回箭头。
 
 ## 3. 状态与数据流
@@ -64,7 +71,28 @@ Compose 页面 ── collectAsStateWithLifecycle() ── 自动重组
 |---|---|
 | `state/WorkerState` | 进程级状态快照：服务/会话/在线/:llm/模型/同步/配对/电量/温度 |
 | `state/AppLog` | 最近 200 条 Kotlin 侧事件（服务生命周期、连接与同步迁移、配对） |
-| `state/ModelCatalog` | 只读解析 `models/state.json`（Rust `worker-core::store` 写出的同一份文件） |
+| `state/ModelCatalog` | 只读解析 `models/state.json`（Rust `worker-core::store` 写出的同一份文件）；`DeleteModelResult` 解析删除结果并映射中文提示 |
+| `state/RepoCatalog` | 仓库页数据：解析路由端 `GET /models` JSON（`{"models":[…]}` 或数组）、按端口推导 HTTP 地址、合并 gRPC `RepoModels` 与会话安装状态、离线缓存 |
+| `state/SyncTasks` | 模型同步队列与历史（持久化到 SharedPreferences）：排队 / 下载 / 校验 / 暂停 / 完成 / 失败，实时速率与 ETA，服务重启后继续 |
+
+模型页的「删除」通过 JNI 调用 Rust `ModelAdmin`（经 `WorkerService.deleteLocalModel`）：
+服务运行时走会话内的校验（正在使用的模型拒绝删除、同步中的模型等待完成），
+服务停止时走 `delete_model_from_disk` 直接清理文件与记录；Kotlin 不直接删文件。
+删除当前默认模型会清空 `EnginePrefs.defaultModel`，服务运行时自动重启会话让
+`Hello` 上报新的默认模型；成功后页面重新读取 `state.json`。
+
+模型页下半部分是进入「仓库」的入口，仓库页负责浏览 PC 模型仓库：页面调用路由端
+`GET /models` JSON 接口（携带设备 token），也读取服务在线时 router 回推的
+`RepoModels`（含每个模型的 manifest 来源 `sources`），并由 `RepoCatalog` 合并成
+一份清单。仓库卡片显示模型大小、量化、参数量、上下文、PC 下载状态与镜像来源，
+点开可查看单条清单 JSON 与全部原始 JSON。
+
+同步通过 `SyncTasks` 队列发起：`requestModelSync` 先登记任务，必要时自动拉起
+前台服务，在线后由服务 ticker 逐个发送 `wantModel(modelId)`（同一时间只跑一个
+同步）。PC 已有文件时立即同步到手机，没有时先在 PC 端下载、完成后再自动同步。
+「同步任务」页显示进度条、下载速率、ETA、同步 URL 与状态，可暂停 / 继续 / 重试 / 移除：
+暂停经 JNI 取消 Rust 侧的同步任务，`.part` 断点文件保留，继续时从断点续传；
+下载完成后仍由 Rust 侧做 SHA-256 校验。
 
 `WorkerState` 是普通单例而不是 ViewModel：服务（非 UI 进程组件）也要写入
 它，而 StateFlow 天生跨组件共享。页面在 `ON_RESUME` 时刷新配对、电量等
@@ -86,6 +114,7 @@ Compose 页面 ── collectAsStateWithLifecycle() ── 自动重组
 | `androidx.lifecycle:lifecycle-viewmodel-compose` | `viewModel()` |
 | `androidx.compose.material:material-icons-core` | 底部菜单图标（不引入巨大的 extended 包） |
 | `com.google.zxing:core` | 二维码解码（相机预览仍是平台 Camera2） |
+| `org.json:json`（仅测试） | JVM 单元测试里的真实 org.json 实现（mockable android.jar 只有空壳） |
 
 ## 5. 目录
 
@@ -111,20 +140,32 @@ android/app/src/main/java/dev/bicycle/app/
 ├── state/                   # UI 观察的进程级状态
 │   ├── WorkerState.kt       # StateFlow 快照
 │   ├── AppLog.kt            # 环形日志
-│   └── ModelCatalog.kt      # 只读解析 models/state.json
+│   ├── ModelCatalog.kt      # 只读解析 models/state.json 与删除结果
+│   ├── RepoCatalog.kt       # 解析路由端仓库 JSON 与离线缓存
+│   └── SyncTasks.kt         # 同步队列：状态 / 速率 / 持久化
 └── ui/
     ├── BicycleApp.kt        # Scaffold + NavigationBar + NavHost
     ├── UiMessages.kt        # 一次性消息 → 全局 Snackbar
-    ├── theme/Theme.kt       # Material 3 品牌配色（亮/暗）
-    ├── components/Common.kt # SectionCard / InfoRow / StatusChip / 格式化
+    ├── theme/Theme.kt       # Material 3 品牌配色（亮/暗）与扩展语义色
+    ├── components/
+    │   ├── Common.kt        # SectionCard / InfoRow / StatusChip / 格式化
+    │   ├── BicycleLogo.kt   # Canvas 绘制的 Bicycle 车标与 App 徽标
+    │   └── ModelFamilyLogo.kt # 模型家族矢量图标（对应路由端内置 logo）
     ├── scan/QrScannerActivity.kt # 唯一的第二个 Activity（相机扫码）
     └── screens/
         ├── HomeScreen.kt
         ├── ConnectScreen.kt
         ├── ModelsScreen.kt
+        ├── RepositoryScreen.kt # 仓库 JSON 浏览、详情、同步请求
+        ├── SyncTasksScreen.kt  # 同步队列：进度 / 速率 / 暂停 / 继续
         ├── LogsScreen.kt
         ├── SettingsScreen.kt
-        └── TuningScreen.kt
+        ├── TuningScreen.kt
+        ├── PermissionsScreen.kt
+        ├── StorageScreen.kt
+        ├── AppearanceScreen.kt
+        ├── DeviceNameScreen.kt
+        └── AboutScreen.kt
 ```
 
 包结构规则：根包只放 UI 入口和 JNI 类；其余按功能分包，页面之间不互相
@@ -147,7 +188,5 @@ gradlew.bat -p android :app:assembleDebug
 
 ## 7. 后续可做
 
-- 模型页支持删除 / 设为当前（需要给 Rust store 增加 JNI 方法，不能在 Kotlin 里直接删文件）
-- Rust `tracing` 日志经 JNI 回调进日志页（目前只显示 logcat 之外的 Kotlin 事件）
 - 首次启动引导页（权限、电池白名单、扫码三步）
-- 通知栏快捷操作与 `Overview` 的 tok/s 指标（需要 worker 状态里补字段）
+- 通知栏快捷操作（暂停同步、打开同步任务页）

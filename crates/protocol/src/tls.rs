@@ -6,11 +6,7 @@
 //! [`install_crypto_provider`] once at startup; the config builders here also
 //! pass the provider explicitly, so they never depend on process state.
 
-use std::{
-    fs,
-    path::Path,
-    sync::Arc,
-};
+use std::{fs, path::Path, sync::Arc};
 
 use rustls::{
     ClientConfig, ServerConfig,
@@ -98,18 +94,29 @@ impl TlsIdentity {
         let cert_pem = certified.cert.pem();
         let key_pem = certified.signing_key.serialize_pem();
         let fingerprint = fingerprint(certified.cert.der());
-        Ok(Self { cert_pem, key_pem, fingerprint })
+        Ok(Self {
+            cert_pem,
+            key_pem,
+            fingerprint,
+        })
     }
 
     /// Load `tls-cert.pem` / `tls-key.pem` from `dir`, generating them if missing.
     pub fn load_or_create(dir: &Path) -> Result<Self, TlsError> {
         let cert_path = dir.join(CERT_FILE);
         let key_path = dir.join(KEY_FILE);
-        match (fs::read_to_string(&cert_path), fs::read_to_string(&key_path)) {
+        match (
+            fs::read_to_string(&cert_path),
+            fs::read_to_string(&key_path),
+        ) {
             (Ok(cert_pem), Ok(key_pem)) => {
                 let certs = certs_from_pem(&cert_pem)?;
                 let der = certs.first().ok_or(TlsError::MissingCertificate)?;
-                Ok(Self { cert_pem, key_pem, fingerprint: fingerprint(der) })
+                Ok(Self {
+                    cert_pem,
+                    key_pem,
+                    fingerprint: fingerprint(der),
+                })
             }
             _ => {
                 let identity = Self::generate()?;
@@ -167,7 +174,9 @@ impl FingerprintVerifier {
         if !crate::pairing::is_valid_fingerprint(expected) {
             return Err(TlsError::InvalidFingerprint(expected.to_owned()));
         }
-        Ok(Self { expected: expected.to_ascii_lowercase() })
+        Ok(Self {
+            expected: expected.to_ascii_lowercase(),
+        })
     }
 }
 
@@ -183,7 +192,9 @@ impl ServerCertVerifier for FingerprintVerifier {
         if fingerprint(end_entity) == self.expected {
             Ok(ServerCertVerified::assertion())
         } else {
-            Err(rustls::Error::General("certificate fingerprint mismatch".into()))
+            Err(rustls::Error::General(
+                "certificate fingerprint mismatch".into(),
+            ))
         }
     }
 
@@ -216,7 +227,9 @@ impl ServerCertVerifier for FingerprintVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        ring_provider().signature_verification_algorithms.supported_schemes()
+        ring_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -244,9 +257,12 @@ mod tests {
     use crate::pairing::is_valid_fingerprint;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir()
-            .join(format!("bicycle-tls-{name}-{}-{nanos}", std::process::id()));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("bicycle-tls-{name}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -277,7 +293,8 @@ mod tests {
         let now = UnixTime::since_unix_epoch(Duration::from_secs(0));
 
         let good = FingerprintVerifier::new(&identity.fingerprint).unwrap();
-        good.verify_server_cert(&cert, &[], &name, &[], now).unwrap();
+        good.verify_server_cert(&cert, &[], &name, &[], now)
+            .unwrap();
 
         let other = TlsIdentity::generate().unwrap();
         let bad = FingerprintVerifier::new(&other.fingerprint).unwrap();
@@ -286,6 +303,9 @@ mod tests {
 
     #[test]
     fn rejects_malformed_fingerprint() {
-        assert!(matches!(FingerprintVerifier::new("md5:00"), Err(TlsError::InvalidFingerprint(_))));
+        assert!(matches!(
+            FingerprintVerifier::new("md5:00"),
+            Err(TlsError::InvalidFingerprint(_))
+        ));
     }
 }

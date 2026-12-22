@@ -115,6 +115,7 @@ async fn handshake_status_heartbeat_disconnect() {
             cpu_abi: "arm64-v8a".into(),
             backend: Backend::Cpu as i32,
             ram_free_bytes: 1 << 30,
+            installed_models: vec!["qwen".into()],
             ..Capabilities::default()
         }),
     })))
@@ -146,6 +147,18 @@ async fn handshake_status_heartbeat_disconnect() {
     );
     assert_eq!(registered.app_version.as_deref(), Some("0.1.0 (1)"));
 
+    // The handshake already made the installed models routable: a request can
+    // arrive before the worker's first DeviceStatus.
+    assert!(
+        scheduler
+            .lock()
+            .await
+            .worker("phone-1")
+            .expect("hello registers the worker")
+            .can_serve("qwen"),
+        "scheduler should learn installed models from Hello.caps"
+    );
+
     // Status is stored and fed to the scheduler.
     tx.send(WorkerMessage::session(worker_message::Body::Status(
         DeviceStatus {
@@ -162,7 +175,15 @@ async fn handshake_status_heartbeat_disconnect() {
     .await
     .unwrap();
 
-    wait_for(|| async { scheduler.lock().await.worker("phone-1").is_some() }).await;
+    // The Hello already registered the worker; wait for the status frame to be
+    // folded in before asserting on its telemetry.
+    wait_for(|| async {
+        connections
+            .status("phone-1")
+            .await
+            .is_some_and(|status| status.battery_percent == 80)
+    })
+    .await;
     assert!(
         scheduler
             .lock()

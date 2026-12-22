@@ -145,18 +145,65 @@ async fn download_lifecycle_over_the_control_api() {
     let (status, _) = call(&app, "POST", "/control/downloads/mock-model", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // Unknown models cannot be queued.
+    // Unknown models cannot be queued or probed.
     let (status, _) = call(&app, "POST", "/control/downloads/nope", Some(&token), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/control/models/nope/sources/probe",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Queue the model and watch it finish.
-    let (status, started) =
-        call(&app, "POST", "/control/downloads/mock-model", Some(&token), None).await;
+    // Every source of the model can be probed before downloading it.
+    let (status, probe) = call(
+        &app,
+        "POST",
+        "/control/models/mock-model/sources/probe",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{probe}");
+    assert_eq!(probe["model_id"], "mock-model");
+    assert_eq!(probe["results"][0]["kind"], "local");
+    assert_eq!(probe["results"][0]["reachable"], true);
+
+    // A source the manifest does not list is rejected.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/control/downloads/mock-model",
+        Some(&token),
+        Some(json!({ "source": "http://elsewhere/model.gguf" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Queue the model from the chosen source and watch it finish.
+    let (status, started) = call(
+        &app,
+        "POST",
+        "/control/downloads/mock-model",
+        Some(&token),
+        Some(json!({ "source": dir.join("source.gguf").display().to_string() })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{started}");
     assert!(started["state"].is_string());
 
     // Queueing the same model twice is a conflict while it runs.
-    let (status, _) = call(&app, "POST", "/control/downloads/mock-model", Some(&token), None).await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/control/downloads/mock-model",
+        Some(&token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
     let mut finished = None;
@@ -194,13 +241,47 @@ async fn download_lifecycle_over_the_control_api() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Delete the files; a second delete is a no-op.
+    // Delete the local cache; the repository entry stays and a second
+    // delete is a no-op.
     let model_dir = dir.join("repo").join("models").join("mock-model");
     assert!(model_dir.join("mock.gguf").exists());
-    let (status, body) = call(&app, "DELETE", "/control/models/mock-model", Some(&token), None).await;
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/control/models/mock-model",
+        Some(&token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(!model_dir.exists());
-    let (status, _) = call(&app, "DELETE", "/control/models/mock-model", Some(&token), None).await;
+    assert!(model_dir.join("manifest.json").exists());
+    assert!(!model_dir.join("mock.gguf").exists());
+    let (_, all) = call(&app, "GET", "/v1/models?all=true", None, None).await;
+    assert!(
+        all["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == "mock-model"),
+        "the model must stay in the repository: {all}"
+    );
+    let (_, downloaded) = call(&app, "GET", "/v1/models?downloaded=true", None, None).await;
+    assert!(
+        downloaded["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|model| model["id"] != "mock-model"),
+        "the cached weights must be gone: {downloaded}"
+    );
+    let (status, _) = call(
+        &app,
+        "DELETE",
+        "/control/models/mock-model",
+        Some(&token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
 
     std::fs::remove_dir_all(dir).unwrap();

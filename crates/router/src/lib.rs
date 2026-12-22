@@ -8,16 +8,17 @@
 //! - expose an OpenAI-compatible API to local clients,
 //! - schedule requests onto phone workers (V2).
 
+pub mod anthropic_api;
 pub mod api_keys;
 pub mod api_keys_api;
-pub mod anthropic_api;
 pub mod chat;
 pub mod completions_api;
 pub mod config;
+pub mod control_api;
 pub mod conversations_api;
 pub mod discovery;
-pub mod embeddings_api;
 pub mod downloader;
+pub mod embeddings_api;
 pub mod http;
 pub mod local_worker;
 pub mod logging;
@@ -31,5 +32,4 @@ pub mod scheduler;
 pub mod server;
 pub mod session;
 pub mod session_api;
-pub mod control_api;
 pub mod worker_link;

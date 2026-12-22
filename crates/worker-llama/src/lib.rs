@@ -425,7 +425,9 @@ impl Engine for LlamaEngine {
 
         // SAFETY: `model` is a valid, owned pointer.
         let vocab = unsafe { sys::llama_model_get_vocab(model) };
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
         // Decode is memory-bound: keep it on the fast cluster on big.LITTLE
         // phones. Prompt processing is compute-bound and uses every core.
         let threads = if config.n_threads > 0 {
@@ -442,7 +444,11 @@ impl Engine for LlamaEngine {
         } else {
             cores.saturating_sub(1).max(1) as i32
         };
-        let n_ctx = if config.n_ctx == 0 { DEFAULT_N_CTX } else { config.n_ctx };
+        let n_ctx = if config.n_ctx == 0 {
+            DEFAULT_N_CTX
+        } else {
+            config.n_ctx
+        };
         let n_ctx = if self.tuning.n_ctx_cap > 0 {
             n_ctx.min(self.tuning.n_ctx_cap)
         } else {
@@ -640,7 +646,8 @@ impl Engine for LlamaEngine {
                 self.forget_cache();
                 return Err(err);
             }
-            self.cached_tokens.extend_from_slice(&tokens[processed..end]);
+            self.cached_tokens
+                .extend_from_slice(&tokens[processed..end]);
             processed = end;
         }
 
@@ -922,13 +929,17 @@ fn cached_template<'a>(
 ) -> Result<&'a crate::chat_template::ChatTemplate, crate::chat_template::TemplateError> {
     let hit = cache.as_ref().is_some_and(|(text, _)| text == template);
     if !hit {
-        *cache = Some((template.to_owned(), crate::chat_template::ChatTemplate::new(template)?));
+        *cache = Some((
+            template.to_owned(),
+            crate::chat_template::ChatTemplate::new(template)?,
+        ));
     }
     Ok(&cache.as_ref().expect("filled above").1)
 }
 
 /// Minimal `role: content` prompt for models without a chat template.
-fn fallback_prompt(messages: &[ChatMessage]) -> String {    let mut out = String::new();
+fn fallback_prompt(messages: &[ChatMessage]) -> String {
+    let mut out = String::new();
     for message in messages {
         out.push_str(&message.role);
         out.push_str(": ");
@@ -1217,7 +1228,11 @@ mod tests {
     fn reusable_prefix_keeps_one_token_to_decode() {
         assert_eq!(reusable_prefix(&[1, 2, 3], &[]), 0, "cold cache");
         assert_eq!(reusable_prefix(&[1, 2, 3], &[1, 2]), 2, "cache is a prefix");
-        assert_eq!(reusable_prefix(&[1, 9], &[1, 2, 3]), 1, "stops at a mismatch");
+        assert_eq!(
+            reusable_prefix(&[1, 9], &[1, 2, 3]),
+            1,
+            "stops at a mismatch"
+        );
         assert_eq!(
             reusable_prefix(&[1, 2, 3], &[1, 2, 3, 4]),
             2,

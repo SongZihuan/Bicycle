@@ -58,7 +58,9 @@ fn loads_and_generates_with_a_real_model() {
     std::fs::copy(&model, model_dir.join("model.gguf")).unwrap();
 
     let mut engine = LlamaEngine::new(&models);
-    engine.load("test-model", &test_load_config()).expect("load model");
+    engine
+        .load("test-model", &test_load_config())
+        .expect("load model");
     assert_eq!(engine.active_model(), Some("test-model"));
     assert!(engine.n_ctx() >= 512);
 

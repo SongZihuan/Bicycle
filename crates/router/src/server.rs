@@ -138,7 +138,8 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
     let model_pull = crate::worker_link::ModelPull {
         repo: repo.clone(),
         downloads: downloads.clone(),
-        base_url: format!("http://{}:{}", advertise_host, config.port),
+        advertise_host,
+        port: config.port,
     };
     let worker_link = WorkerLink::new(pairing.clone(), registry.clone(), scheduler.clone())
         .with_model_pull(model_pull)

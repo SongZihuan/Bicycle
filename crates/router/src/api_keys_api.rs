@@ -13,8 +13,8 @@ use bicycle_protocol::openai::ErrorResponse;
 
 use crate::{
     api_keys::{ApiKeyView, CreateKeyRequest, CreatedKey, UpdateKeyRequest},
-    http::AppState,
     control_api::authorize,
+    http::AppState,
 };
 
 /// `GET /control/api-keys`

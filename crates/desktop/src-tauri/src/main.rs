@@ -28,7 +28,10 @@ struct RouterAccess {
 
 #[tauri::command]
 fn router_access(state: tauri::State<'_, AccessInfo>) -> RouterAccess {
-    RouterAccess { endpoint: state.endpoint.clone(), token: state.token.clone() }
+    RouterAccess {
+        endpoint: state.endpoint.clone(),
+        token: state.token.clone(),
+    }
 }
 
 fn main() {

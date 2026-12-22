@@ -12,6 +12,7 @@ import android.os.SystemClock
 import dev.bicycle.app.core.EnginePrefs
 import dev.bicycle.app.state.AppLog
 import dev.bicycle.app.state.ModelCatalog
+import dev.bicycle.app.state.WorkerState
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -46,6 +47,11 @@ class LlmBridge(context: Context) {
     private var service: ILlmService? = null
     private val queues = ConcurrentHashMap<Long, LinkedBlockingQueue<String>>()
     private val nextHandle = AtomicLong(1)
+
+    // Handle of the generation currently running in `:llm`. A late stop from an
+    // older request (session torn down while the next one already started) must
+    // not abort the new generation.
+    private val activeHandle = AtomicLong(0)
 
     // Model currently resident in the `:llm` engine, as requested here:
     // lets the startup preload satisfy the router's first load for free.
@@ -322,16 +328,20 @@ class LlmBridge(context: Context) {
     /** Starts a generation; returns a handle for [pollEvent] / [stop]. */
     fun startGenerate(requestJson: String): Long {
         val handle = nextHandle.getAndIncrement()
+        activeHandle.set(handle)
         val request = runCatching { JSONObject(requestJson) }.getOrNull()
         val model = request?.optString("model_id").orEmpty().ifEmpty { "未知模型" }
         val messages = request?.optJSONArray("messages")?.length() ?: 0
         val maxTokens = request?.optJSONObject("sampling")?.optInt("max_tokens") ?: 0
         AppLog.info(TAG, "开始生成 · $model · $messages 条消息 · 上限 $maxTokens tokens")
+        WorkerState.publishGenerationStart()
         val startedAt = SystemClock.elapsedRealtime()
         // Bounded: a slow consumer applies backpressure to the :llm process.
         val queue = LinkedBlockingQueue<String>(EVENT_QUEUE_CAPACITY)
         queues[handle] = queue
         Thread({
+            var streamedTokens = 0
+            var lastUiReportAt = 0L
             // Deliver with backpressure, but stop as soon as release() drops
             // the queue so the thread cannot block forever.
             fun emit(text: String) {
@@ -348,6 +358,12 @@ class LlmBridge(context: Context) {
                     requestJson,
                     object : ILlmCallback.Stub() {
                         override fun onToken(text: String, tokenId: Int) {
+                            streamedTokens += 1
+                            val now = SystemClock.elapsedRealtime()
+                            if (streamedTokens == 1 || now - lastUiReportAt >= 120L) {
+                                lastUiReportAt = now
+                                WorkerState.publishGenerationProgress(streamedTokens)
+                            }
                             emit(
                                 JSONObject()
                                     .put("type", "token")
@@ -356,11 +372,22 @@ class LlmBridge(context: Context) {
                                     .toString(),
                             )
                         }
+
+                        override fun onStart(promptTokens: Int, reusedTokens: Int) {
+                            emit(
+                                JSONObject()
+                                    .put("type", "started")
+                                    .put("prompt_tokens", promptTokens)
+                                    .put("reused_tokens", reusedTokens)
+                                    .toString(),
+                            )
+                        }
                     },
                 )
                 logFinished(model, result, SystemClock.elapsedRealtime() - startedAt)
                 emit(result)
             } catch (err: Exception) {
+                WorkerState.publishGenerationEnd()
                 AppLog.error(TAG, "生成失败 · $model：${err.message ?: "llm call failed"}")
                 emit(
                     JSONObject()
@@ -374,9 +401,13 @@ class LlmBridge(context: Context) {
         return handle
     }
 
-    /** Records the outcome of one generation in the in-app log. */
+    /** Records the outcome of one generation in the in-app log and UI state. */
     private fun logFinished(model: String, resultJson: String, elapsedMs: Long) {
-        val event = runCatching { JSONObject(resultJson) }.getOrNull() ?: return
+        val event = runCatching { JSONObject(resultJson) }.getOrNull()
+        if (event == null) {
+            WorkerState.publishGenerationEnd()
+            return
+        }
         when (event.optString("type")) {
             "done" -> {
                 val prompt = event.optInt("prompt_tokens")
@@ -384,6 +415,11 @@ class LlmBridge(context: Context) {
                 val ttft = event.optDouble("ttft_ms")
                 val decode = event.optDouble("decode_ms")
                 val tps = if (decode > 0) completion * 1000.0 / decode else 0.0
+                WorkerState.publishGenerationDone(
+                    completionTokens = completion,
+                    ttftMs = ttft.toInt(),
+                    tokPerSec = tps,
+                )
                 val reason = when (event.optInt("finish_reason")) {
                     1 -> "stop"
                     2 -> "length"
@@ -408,6 +444,7 @@ class LlmBridge(context: Context) {
             }
 
             "error" -> {
+                WorkerState.publishGenerationEnd()
                 val message = event.optString("message").ifEmpty { "未知错误" }
                 val code = event.optString("code")
                 AppLog.error(
@@ -415,6 +452,8 @@ class LlmBridge(context: Context) {
                     "生成失败 · $model · ${if (code.isEmpty()) message else "$code: $message"}",
                 )
             }
+
+            else -> WorkerState.publishGenerationEnd()
         }
     }
 
@@ -423,11 +462,15 @@ class LlmBridge(context: Context) {
         queues[handle]?.poll(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
 
     fun stop(handle: Long) {
+        // Stale stop from a request that already ended: the engine is serving
+        // a newer generation now, so leave it alone.
+        if (activeHandle.get() != handle) return
         AppLog.info(TAG, "停止生成")
         runCatching { awaitService().stop() }
     }
 
     fun release(handle: Long) {
+        activeHandle.compareAndSet(handle, 0)
         // Drop buffered events so a producer blocked on backpressure wakes up.
         queues.remove(handle)?.clear()
     }

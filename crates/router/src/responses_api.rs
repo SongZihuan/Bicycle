@@ -149,13 +149,15 @@ pub async fn responses(
     let dispatched = match chat::dispatch_chat(&state, &session_id, &worker_request).await {
         Ok(dispatched) => dispatched,
         Err(err) => {
-            recorder.finish(
-                "",
-                MessageStatus::Error,
-                "error",
-                None,
-                Some(&err.to_string()),
-            ).await;
+            recorder
+                .finish(
+                    "",
+                    MessageStatus::Error,
+                    "error",
+                    None,
+                    Some(&err.to_string()),
+                )
+                .await;
             return chat_error_response(err);
         }
     };
@@ -286,17 +288,21 @@ async fn collect(
             }
             PumpEvent::Finished { usage, finish } => break (usage, finish),
             PumpEvent::Failed { code, message } => {
-                recorder.finish(&text, MessageStatus::Error, "error", None, Some(&message)).await;
+                recorder
+                    .finish(&text, MessageStatus::Error, "error", None, Some(&message))
+                    .await;
                 return Err(worker_error(code, message));
             }
             PumpEvent::Timeout => {
-                recorder.finish(
-                    &text,
-                    MessageStatus::Error,
-                    "timeout",
-                    None,
-                    Some("worker_timeout"),
-                ).await;
+                recorder
+                    .finish(
+                        &text,
+                        MessageStatus::Error,
+                        "timeout",
+                        None,
+                        Some("worker_timeout"),
+                    )
+                    .await;
                 return Err(openai_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "timeout",
@@ -306,13 +312,15 @@ async fn collect(
                 ));
             }
             PumpEvent::Disconnected => {
-                recorder.finish(
-                    &text,
-                    MessageStatus::Error,
-                    "error",
-                    None,
-                    Some("worker_disconnected"),
-                ).await;
+                recorder
+                    .finish(
+                        &text,
+                        MessageStatus::Error,
+                        "error",
+                        None,
+                        Some("worker_disconnected"),
+                    )
+                    .await;
                 return Err(openai_error(
                     StatusCode::BAD_GATEWAY,
                     "server_error",
@@ -339,13 +347,15 @@ async fn collect(
         OpenAiFinish::Length => "length",
         _ => "stop",
     };
-    recorder.finish(
-        &text,
-        MessageStatus::Complete,
-        finish_name,
-        Some(usage),
-        None,
-    ).await;
+    recorder
+        .finish(
+            &text,
+            MessageStatus::Complete,
+            finish_name,
+            Some(usage),
+            None,
+        )
+        .await;
     Ok(Completion {
         request_id,
         text,
@@ -429,13 +439,9 @@ fn stream_response(
                             .await
                             .is_err()
                         {
-                            recorder.finish(
-                                &emitted,
-                                MessageStatus::Partial,
-                                "cancelled",
-                                None,
-                                None,
-                            ).await;
+                            recorder
+                                .finish(&emitted, MessageStatus::Partial, "cancelled", None, None)
+                                .await;
                             break 'stream;
                         }
                     }
@@ -580,13 +586,15 @@ async fn finish_response(
         OpenAiFinish::Length => "length",
         _ => "stop",
     };
-    recorder.finish(
-        emitted,
-        MessageStatus::Complete,
-        finish_name,
-        Some(usage),
-        None,
-    ).await;
+    recorder
+        .finish(
+            emitted,
+            MessageStatus::Complete,
+            finish_name,
+            Some(usage),
+            None,
+        )
+        .await;
 
     let mut item = OutputMessage::new(message_id);
     item.status = "completed".into();
@@ -626,13 +634,15 @@ async fn fail_response(
     emitted: &str,
     record_error: &str,
 ) {
-    recorder.finish(
-        emitted,
-        MessageStatus::Error,
-        "error",
-        None,
-        Some(record_error),
-    ).await;
+    recorder
+        .finish(
+            emitted,
+            MessageStatus::Error,
+            "error",
+            None,
+            Some(record_error),
+        )
+        .await;
     response.status = ResponseStatus::Failed;
     response.error = Some(serde_json::json!({
         "message": record_error,

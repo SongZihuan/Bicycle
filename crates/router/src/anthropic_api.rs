@@ -7,16 +7,17 @@
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
-    Json, response::{IntoResponse, Response, sse::Event, sse::Sse},
+    Json,
     extract::State,
     http::StatusCode,
     response::sse::KeepAlive,
+    response::{IntoResponse, Response, sse::Event, sse::Sse},
 };
 use bicycle_protocol::{
     anthropic::{
         ContentBlockDelta, ContentBlockStart, ErrorResponse as AnthropicError, MessageDelta,
-        MessagesRequest, MessagesResponse, OutputUsage, Role as AnthropicRole, SSE_DONE, StopReason,
-        StreamEvent, TextBlock, Usage,
+        MessagesRequest, MessagesResponse, OutputUsage, Role as AnthropicRole, SSE_DONE,
+        StopReason, StreamEvent, TextBlock, Usage,
     },
     openai::{FinishReason as OpenAiFinish, Stop},
     v1::{ChatMessage, ErrorCode, GenerateRequest, SamplingParams},
@@ -34,10 +35,7 @@ use crate::{
 };
 
 /// `POST /v1/messages`: Anthropic-compatible chat, non-streaming or SSE.
-pub async fn messages(
-    State(state): State<AppState>,
-    Json(req): Json<MessagesRequest>,
-) -> Response {
+pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesRequest>) -> Response {
     if state.repo.get(&req.model).is_none() {
         return api_error(
             StatusCode::NOT_FOUND,
@@ -110,13 +108,15 @@ pub async fn messages(
     let dispatched = match chat::dispatch_chat(&state, &session_id, &worker_request).await {
         Ok(dispatched) => dispatched,
         Err(err) => {
-            recorder.finish(
-                "",
-                MessageStatus::Error,
-                "error",
-                None,
-                Some(&err.to_string()),
-            ).await;
+            recorder
+                .finish(
+                    "",
+                    MessageStatus::Error,
+                    "error",
+                    None,
+                    Some(&err.to_string()),
+                )
+                .await;
             return chat_error_response(err);
         }
     };
@@ -150,11 +150,7 @@ pub async fn messages(
 }
 
 /// Map an Anthropic request onto the worker's generate request.
-fn to_worker_request(
-    req: &MessagesRequest,
-    session_id: &str,
-    api: &ApiConfig,
-) -> GenerateRequest {
+fn to_worker_request(req: &MessagesRequest, session_id: &str, api: &ApiConfig) -> GenerateRequest {
     let mut messages: Vec<ChatMessage> = Vec::with_capacity(req.messages.len() + 1);
     if let Some(system) = &req.system {
         let system = system.text();
@@ -165,13 +161,15 @@ fn to_worker_request(
             });
         }
     }
-    messages.extend(req.messages.iter().map(|m| ChatMessage {
-        role: match m.role {
-            AnthropicRole::User => "user",
-            AnthropicRole::Assistant => "assistant",
+    messages.extend(req.messages.iter().map(|m| {
+        ChatMessage {
+            role: match m.role {
+                AnthropicRole::User => "user",
+                AnthropicRole::Assistant => "assistant",
+            }
+            .into(),
+            content: m.text(),
         }
-        .into(),
-        content: m.text(),
     }));
     GenerateRequest {
         session_id: session_id.to_owned(),
@@ -238,20 +236,28 @@ async fn collect(
                 } else {
                     StopReason::EndTurn
                 };
-                break (Usage::new(usage.prompt_tokens, usage.completion_tokens), reason, None);
+                break (
+                    Usage::new(usage.prompt_tokens, usage.completion_tokens),
+                    reason,
+                    None,
+                );
             }
             PumpEvent::Failed { code, message } => {
-                recorder.finish(&text, MessageStatus::Error, "error", None, Some(&message)).await;
+                recorder
+                    .finish(&text, MessageStatus::Error, "error", None, Some(&message))
+                    .await;
                 return Err(worker_error(code, message));
             }
             PumpEvent::Timeout => {
-                recorder.finish(
-                    &text,
-                    MessageStatus::Error,
-                    "timeout",
-                    None,
-                    Some("worker_timeout"),
-                ).await;
+                recorder
+                    .finish(
+                        &text,
+                        MessageStatus::Error,
+                        "timeout",
+                        None,
+                        Some("worker_timeout"),
+                    )
+                    .await;
                 return Err(api_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "api_error",
@@ -259,13 +265,15 @@ async fn collect(
                 ));
             }
             PumpEvent::Disconnected => {
-                recorder.finish(
-                    &text,
-                    MessageStatus::Error,
-                    "error",
-                    None,
-                    Some("worker_disconnected"),
-                ).await;
+                recorder
+                    .finish(
+                        &text,
+                        MessageStatus::Error,
+                        "error",
+                        None,
+                        Some("worker_disconnected"),
+                    )
+                    .await;
                 return Err(api_error(
                     StatusCode::BAD_GATEWAY,
                     "api_error",
@@ -288,7 +296,15 @@ async fn collect(
 
     let finish = finish_name(stop_reason);
     let record_usage = openai_usage(usage);
-    recorder.finish(&text, MessageStatus::Complete, finish, Some(record_usage), None).await;
+    recorder
+        .finish(
+            &text,
+            MessageStatus::Complete,
+            finish,
+            Some(record_usage),
+            None,
+        )
+        .await;
     Ok(Completion {
         text,
         usage,
@@ -379,13 +395,9 @@ fn stream_response(
                         .await
                         {
                             // The client went away; keep what it saw.
-                            recorder.finish(
-                                &emitted,
-                                MessageStatus::Partial,
-                                "cancelled",
-                                None,
-                                None,
-                            ).await;
+                            recorder
+                                .finish(&emitted, MessageStatus::Partial, "cancelled", None, None)
+                                .await;
                             break;
                         }
                     }
@@ -483,14 +495,13 @@ fn stream_response(
         let _ = tx.send(Ok(Event::default().data(SSE_DONE))).await;
     });
 
-    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response()
+    Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 /// Send one named SSE event; false when the client is gone.
-async fn send_event(
-    tx: &mpsc::Sender<Result<Event, Infallible>>,
-    event: &StreamEvent,
-) -> bool {
+async fn send_event(tx: &mpsc::Sender<Result<Event, Infallible>>, event: &StreamEvent) -> bool {
     let data = serde_json::to_string(event).expect("Anthropic events serialize");
     tx.send(Ok(Event::default().event(event.event_name()).data(data)))
         .await
@@ -546,7 +557,15 @@ async fn finish_stream(
     }
     let finish = finish_name(stop_reason);
     let record_usage = openai_usage(usage);
-    recorder.finish(emitted, MessageStatus::Complete, finish, Some(record_usage), None).await;
+    recorder
+        .finish(
+            emitted,
+            MessageStatus::Complete,
+            finish,
+            Some(record_usage),
+            None,
+        )
+        .await;
     let _ = send_event(
         tx,
         &StreamEvent::MessageDelta {
@@ -575,7 +594,15 @@ async fn fail_stream(
     if *block_open {
         let _ = send_event(tx, &StreamEvent::ContentBlockStop { index: 0 }).await;
     }
-    recorder.finish(emitted, MessageStatus::Error, "error", None, Some(record_error)).await;
+    recorder
+        .finish(
+            emitted,
+            MessageStatus::Error,
+            "error",
+            None,
+            Some(record_error),
+        )
+        .await;
     let _ = send_event(
         tx,
         &StreamEvent::Error {
@@ -617,7 +644,11 @@ fn worker_error(error_code: i32, message: String) -> Response {
         ) => (StatusCode::SERVICE_UNAVAILABLE, "overloaded_error"),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "api_error"),
     };
-    api_error(status, kind, format!("{message} (worker code {error_code})"))
+    api_error(
+        status,
+        kind,
+        format!("{message} (worker code {error_code})"),
+    )
 }
 
 /// Map a placement failure onto the Anthropic error shape.
@@ -628,20 +659,28 @@ fn chat_error_response(err: ChatError) -> Response {
             RouteError::NoWorkerForModel(_)
             | RouteError::AllWorkersUnhealthy(_)
             | RouteError::AllWorkersBusy(_),
-        ) => api_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", err.to_string()),
-        ChatError::Link(LinkError::Offline(_)) => {
-            api_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", err.to_string())
-        }
-        ChatError::Link(LinkError::Busy(_)) => {
-            api_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", err.to_string())
-        }
-        ChatError::Load(_) | ChatError::LoadTimeout => {
-            api_error(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", err.to_string())
-        }
+        ) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            err.to_string(),
+        ),
+        ChatError::Link(LinkError::Offline(_)) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            err.to_string(),
+        ),
+        ChatError::Link(LinkError::Busy(_)) => api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            err.to_string(),
+        ),
+        ChatError::Load(_) | ChatError::LoadTimeout => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            err.to_string(),
+        ),
         ChatError::Timeout => api_error(StatusCode::GATEWAY_TIMEOUT, "api_error", err.to_string()),
-        ChatError::Disconnected => {
-            api_error(StatusCode::BAD_GATEWAY, "api_error", err.to_string())
-        }
+        ChatError::Disconnected => api_error(StatusCode::BAD_GATEWAY, "api_error", err.to_string()),
     }
 }
 

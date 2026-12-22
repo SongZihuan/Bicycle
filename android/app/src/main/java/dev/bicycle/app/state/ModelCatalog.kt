@@ -28,6 +28,46 @@ data class ModelSnapshot(
 )
 
 /**
+ * Outcome of deleting a local model through the Rust model store.
+ *
+ * `code` is stable (`model_active`, `model_syncing`, `no_store`,
+ * `not_running`, `invalid_id`, `io_error`, ...); `message` carries the raw
+ * Rust error for the fallback path.
+ */
+data class DeleteModelResult(
+    val ok: Boolean,
+    val code: String = "",
+    val message: String = "",
+) {
+    /** User-facing snackbar text for either outcome. */
+    val userMessage: String
+        get() = when {
+            ok -> "模型已删除"
+            code == "model_active" -> "模型正在使用中，请先卸载或切换到其他模型后再删除"
+            code == "model_syncing" -> "模型正在同步中，请等待同步结束后再删除"
+            code == "no_store" -> "当前没有可用的模型存储"
+            code == "not_running" -> "推理服务未运行，无法删除模型"
+            code == "invalid_id" -> "模型标识无效"
+            code == "io_error" && message.isNotEmpty() -> "删除模型文件失败：$message"
+            message.isNotEmpty() -> message
+            else -> "删除模型失败"
+        }
+
+    companion object {
+        fun parse(json: String): DeleteModelResult = runCatching {
+            val obj = JSONObject(json)
+            DeleteModelResult(
+                ok = obj.optBoolean("ok"),
+                code = obj.optString("code"),
+                message = obj.optString("message"),
+            )
+        }.getOrElse { err ->
+            DeleteModelResult(ok = false, code = "internal", message = err.message.orEmpty())
+        }
+    }
+}
+
+/**
  * Read-only view of the Rust model store.
  *
  * `worker-core::store::ModelStore` persists `state.json` under the models

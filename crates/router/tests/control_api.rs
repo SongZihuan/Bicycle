@@ -37,8 +37,10 @@ fn temp_dir(name: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("bicycle-desktop-{name}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "bicycle-desktop-{name}-{}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -188,7 +190,8 @@ async fn overview_auth_and_worker_model_control() {
     let (status, _) = call(&app, "GET", "/control/overview", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let (status, overview) = call(&app, "GET", "/control/overview", Some(&control_token), None).await;
+    let (status, overview) =
+        call(&app, "GET", "/control/overview", Some(&control_token), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(overview["router"]["name"], "Test-PC");
     assert_eq!(overview["models"][0]["id"], "mock-model");
@@ -270,8 +273,14 @@ async fn overview_auth_and_worker_model_control() {
     assert_eq!(payload.token, pairing["secret"].as_str().unwrap());
 
     // Pairing approval endpoints: nothing pending, unknown ids are a 409.
-    let (status, pending) =
-        call(&app, "GET", "/control/pairing/requests", Some(&control_token), None).await;
+    let (status, pending) = call(
+        &app,
+        "GET",
+        "/control/pairing/requests",
+        Some(&control_token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(pending, json!([]));
     let (status, _) = call(
@@ -287,7 +296,14 @@ async fn overview_auth_and_worker_model_control() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // Rotating invalidates the old QR.
-    let (status, rotated) = call(&app, "POST", "/control/pairing/rotate", Some(&control_token), None).await;
+    let (status, rotated) = call(
+        &app,
+        "POST",
+        "/control/pairing/rotate",
+        Some(&control_token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_ne!(rotated["secret"], pairing["secret"]);
 

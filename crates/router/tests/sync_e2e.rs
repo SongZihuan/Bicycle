@@ -312,8 +312,13 @@ async fn sync_then_switch_over_the_control_api() {
     assert_eq!(outcome["phase"], "ready", "{outcome}");
 
     // Unload, then delete the synced model from the phone.
-    let (status, outcome) =
-        post_json(&calls, "/control/workers/phone-1/unload", &control_token, json!({})).await;
+    let (status, outcome) = post_json(
+        &calls,
+        "/control/workers/phone-1/unload",
+        &control_token,
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{outcome}");
     assert_eq!(outcome["state"], "unloaded", "{outcome}");
 
@@ -385,7 +390,8 @@ async fn phone_lists_repo_and_pulls_a_model() {
         .with_model_pull(ModelPull {
             repo: repo.clone(),
             downloads: downloads.clone(),
-            base_url: format!("http://127.0.0.1:{}", config.port),
+            advertise_host: "127.0.0.1".into(),
+            port: config.port,
         });
     let connections = link.connections.clone();
 

@@ -75,7 +75,10 @@ impl PairingPayload {
     /// Used when scanning the QR is inconvenient: the PC console copies this
     /// URL and the user pastes it into the app's pairing field.
     pub fn to_pair_url(&self) -> String {
-        format!("{PAIR_URL_PREFIX}?payload={}", percent_encode(&self.to_qr_string()))
+        format!(
+            "{PAIR_URL_PREFIX}?payload={}",
+            percent_encode(&self.to_qr_string())
+        )
     }
 
     /// Parse and validate a scanned QR string or a [`Self::to_pair_url`] link.
@@ -241,22 +244,34 @@ mod tests {
         assert!(matches!(p.validate(), Err(PairingError::InvalidPort)));
         let mut p = sample();
         p.host = "  ".into();
-        assert!(matches!(p.validate(), Err(PairingError::EmptyField("host"))));
+        assert!(matches!(
+            p.validate(),
+            Err(PairingError::EmptyField("host"))
+        ));
     }
 
     #[test]
     fn rejects_bad_version_and_fingerprint() {
         let mut p = sample();
         p.v = PROTOCOL_VERSION + 1;
-        assert!(matches!(p.validate(), Err(PairingError::UnsupportedVersion(_))));
+        assert!(matches!(
+            p.validate(),
+            Err(PairingError::UnsupportedVersion(_))
+        ));
 
         let mut p = sample();
         p.fingerprint = Some("sha256:nothex".into());
-        assert!(matches!(p.validate(), Err(PairingError::InvalidFingerprint(_))));
+        assert!(matches!(
+            p.validate(),
+            Err(PairingError::InvalidFingerprint(_))
+        ));
 
         let mut p = sample();
         p.fingerprint = Some(FP.to_uppercase());
-        assert!(matches!(p.validate(), Err(PairingError::InvalidFingerprint(_))));
+        assert!(matches!(
+            p.validate(),
+            Err(PairingError::InvalidFingerprint(_))
+        ));
     }
 
     #[test]

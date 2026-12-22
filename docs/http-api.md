@@ -123,9 +123,10 @@
 | POST | `/control/pairing/requests/{id}` | 审批 `{ "approve": true }`（策略见 `[pairing] approval`） |
 | GET/DELETE | `/control/downloads` | 下载任务列表 / 清理已结束任务 |
 | GET | `/control/downloads/events` | 下载进度 SSE |
-| POST | `/control/downloads/{model_id}` | 开始下载 |
+| POST | `/control/downloads/{model_id}` | 开始下载（可选 `{ "source": "<url>" }` 优先使用该地址，其余源回退） |
 | POST | `/control/downloads/{model_id}/cancel` | 取消下载 |
-| DELETE | `/control/models/{model_id}` | 删除仓库模型 |
+| POST | `/control/models/{model_id}/sources/probe` | 并行检测该模型各下载源在当前网络是否可达（1 字节 Range 请求） |
+| DELETE | `/control/models/{model_id}` | 删除本机缓存的模型文件（保留 `catalog.json` 与 `manifest.json`，可重新下载） |
 | GET/POST | `/control/sessions` | 会话列表 / 创建 |
 | GET/PATCH/DELETE | `/control/sessions/{id}` | 会话详情 / 改名换模型 / 删除 |
 | POST | `/control/sessions/{id}/messages` | 发送消息（SSE，原生事件） |
