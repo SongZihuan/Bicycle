@@ -52,10 +52,19 @@ pub struct CreateDirRequest {
     pub path: String,
 }
 
+/// One selectable workspace entry for the desktop picker.
+#[derive(Debug, Serialize)]
+pub struct WorkspaceDir {
+    /// Value stored in the session (`""`, `docs`, or an absolute path).
+    pub value: String,
+    pub label: String,
+    /// Group label, e.g. `本机工作区` or `外部目录`.
+    pub group: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DirsResponse {
-    /// `""` is the workspace root, then every subdirectory, sorted.
-    pub directories: Vec<String>,
+    pub directories: Vec<WorkspaceDir>,
 }
 
 /// `GET /control/workspace`: files under the workspace root.
@@ -98,13 +107,41 @@ pub async fn file(
 }
 
 /// `GET /control/workspace/dirs`: selectable workspace directories.
+///
+/// The default workspace (and its subdirectories) first, then every
+/// `[agent] workspace_roots` entry that exists.
 pub async fn dirs(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<DirsResponse>, Response> {
     authorize(&state, &headers)?;
     let root = state.config.data_dir.join("workspace");
-    let directories = workspace::list_dirs(&root, 500).map_err(bad_request)?;
+    let mut directories = Vec::new();
+    for sub in workspace::list_dirs(&root, 400).map_err(bad_request)? {
+        directories.push(WorkspaceDir {
+            label: if sub.is_empty() {
+                "/（根目录）".to_owned()
+            } else {
+                format!("/{sub}")
+            },
+            value: sub,
+            group: "本机工作区".to_owned(),
+        });
+    }
+    for extra in &state.config.agent.workspace_roots {
+        let Ok(path) = extra.canonicalize() else {
+            continue;
+        };
+        if !path.is_dir() {
+            continue;
+        }
+        let value = path.to_string_lossy().into_owned();
+        directories.push(WorkspaceDir {
+            label: value.clone(),
+            value,
+            group: "外部目录".to_owned(),
+        });
+    }
     Ok(Json(DirsResponse { directories }))
 }
 
@@ -132,10 +169,15 @@ pub async fn create_dir(
     ))
 }
 
-/// The workspace root, or one of its subdirectories (created on demand).
+/// The selected workspace: the sandbox root, one of its subdirectories, or an
+/// authorized external directory.
 fn workspace_root(state: &AppState, root: Option<&str>) -> Result<PathBuf, Response> {
-    workspace::resolve_dir(&state.config.data_dir.join("workspace"), root.unwrap_or(""))
-        .map_err(bad_request)
+    workspace::resolve_workspace(
+        &state.config.data_dir.join("workspace"),
+        &state.config.agent.workspace_roots,
+        root.unwrap_or(""),
+    )
+    .map_err(bad_request)
 }
 
 fn bad_request(message: String) -> Response {

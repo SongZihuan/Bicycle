@@ -141,7 +141,7 @@
 
 `/control/workspace` 与路由端工具共用 `<data_dir>/workspace` 沙箱：绝对路径、`..` 和指向沙箱外的符号链接都会被拒绝。桌面端聊天输入框的 `@` 文件选择就调用这些接口：选中的文件以标签形式锁定在输入框（按会话保存草稿，可点 × 移除），发送时才读取内容并以 `【文件：路径】` 代码块加入消息。
 
-会话可以选定一个工作区子目录（`PATCH /control/sessions/{id}` 的 `workspace` 字段，存于会话 metadata）：`@` 文件选择、文件读取和 `read_file` 工具都以它为根，未设置时为工作区根目录。
+会话可以选定一个工作区目录（`PATCH /control/sessions/{id}` 的 `workspace` 字段，存于会话 metadata）：可以是 `<data_dir>/workspace` 内的相对子目录，也可以是 `[agent] workspace_roots` 中显式授权的外部绝对路径。`@` 文件选择、文件读取和 `read_file` 工具都以它为根，未设置时为工作区根目录；未授权的外部路径一律拒绝。
 
 `/control/sessions` 是桌面端的富界面；`/v1/conversations` 是同一份 SQLite 历史的 OpenAI 兼容视图，两者读写同一份数据。
 

@@ -13,7 +13,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use bicycle_router::{
-    config::{RepoConfig, RouterConfig},
+    config::{AgentConfig, RepoConfig, RouterConfig},
     downloader::DownloadManager,
     http::{AppState, build_router},
     pairing::PairingManager,
@@ -82,12 +82,17 @@ async fn call_with_body(
 #[tokio::test]
 async fn workspace_files_are_listed_and_read_inside_the_sandbox() {
     let dir = temp_dir("api");
+    let external = temp_dir("external");
     let config = RouterConfig {
         data_dir: dir.clone(),
         repo: RepoConfig {
             path: dir.join("repo"),
             max_size_gb: 1,
             local_dirs: Vec::new(),
+        },
+        agent: AgentConfig {
+            workspace_roots: vec![external.clone()],
+            ..AgentConfig::default()
         },
         ..RouterConfig::default()
     };
@@ -158,7 +163,35 @@ async fn workspace_files_are_listed_and_read_inside_the_sandbox() {
     // Session-scoped subdirectories: list, create, then browse one.
     let (status, dirs) = call(&app, "GET", "/control/workspace/dirs", Some(&token)).await;
     assert_eq!(status, StatusCode::OK, "{dirs}");
-    assert_eq!(dirs["directories"], serde_json::json!(["", "docs"]));
+    let values: Vec<&str> = dirs["directories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|dir| dir["value"].as_str().unwrap())
+        .collect();
+    let external_path = external.canonicalize().unwrap();
+    assert_eq!(values, vec!["", "docs", external_path.to_str().unwrap()]);
+
+    // A configured external root is browsable…
+    std::fs::write(external.join("outside.txt"), "outside").unwrap();
+    let (status, outside) = call(
+        &app,
+        "GET",
+        &format!("/control/workspace?root={}", external_path.display()),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{outside}");
+    assert_eq!(outside["files"][0]["path"], "outside.txt");
+    // …but an arbitrary absolute path is not.
+    let (status, _) = call(
+        &app,
+        "GET",
+        &format!("/control/workspace?root={}", dir.display()),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let (status, created) = call_with_body(
         &app,
@@ -202,4 +235,5 @@ async fn workspace_files_are_listed_and_read_inside_the_sandbox() {
     }
 
     std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(external).ok();
 }

@@ -26,6 +26,7 @@ import type {
   SwitchOutcome,
   SyncView,
   UpdateApiKeyRequest,
+  WorkspaceDir,
   WorkspaceFileContent,
   WorkspaceListing,
 } from "./types";
@@ -497,7 +498,7 @@ export const fetchWorkspaceFile = (path: string, root?: string) => {
 };
 
 export const fetchWorkspaceDirs = () =>
-  controlFetch<{ directories: string[] }>("/control/workspace/dirs");
+  controlFetch<{ directories: WorkspaceDir[] }>("/control/workspace/dirs");
 
 export const createWorkspaceDir = (path: string) =>
   controlFetch<{ created: string }>("/control/workspace/dirs", {

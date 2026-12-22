@@ -121,7 +121,12 @@ pub async fn create_session(
     if let Some(workspace) = body.workspace.as_deref().map(str::trim)
         && !workspace.is_empty()
     {
-        crate::workspace::validate_relative(workspace).map_err(|err| bad_request(&err))?;
+        crate::workspace::resolve_workspace(
+            &state.config.data_dir.join("workspace"),
+            &state.config.agent.workspace_roots,
+            workspace,
+        )
+        .map_err(|err| bad_request(&err))?;
         state
             .sessions
             .set_workspace(&session.id, workspace)
@@ -191,7 +196,12 @@ pub async fn update_session(
     }
     if let Some(workspace) = body.workspace {
         let workspace = workspace.trim();
-        crate::workspace::validate_relative(workspace).map_err(|err| bad_request(&err))?;
+        crate::workspace::resolve_workspace(
+            &state.config.data_dir.join("workspace"),
+            &state.config.agent.workspace_roots,
+            workspace,
+        )
+        .map_err(|err| bad_request(&err))?;
         if !state
             .sessions
             .set_workspace(&id, workspace)

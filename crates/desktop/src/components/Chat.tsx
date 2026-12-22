@@ -18,6 +18,7 @@ import type {
   SessionSummary,
   StoredMessage,
   WorkerView,
+  WorkspaceDir,
   WorkspaceFile,
 } from "../types";
 import { GenerationPanel } from "./chat/GenerationPanel";
@@ -126,8 +127,8 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   const [mentionLoading, setMentionLoading] = useState(false);
   /** Files locked to this composer; their content is added on send. */
   const [attachments, setAttachments] = useState<WorkspaceFile[]>([]);
-  /** Selectable workspace subdirectories and the draft session's choice. */
-  const [workspaceDirs, setWorkspaceDirs] = useState<string[]>([]);
+  /** Selectable workspace directories and the draft session's choice. */
+  const [workspaceDirs, setWorkspaceDirs] = useState<WorkspaceDir[]>([]);
   const [draftWorkspace, setDraftWorkspace] = useState("");
 
   const abortRef = useRef<AbortController | null>(null);
@@ -157,9 +158,18 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
 
   const onlineWorkers = useMemo(() => workers.filter((w) => w.online), [workers]);
 
-  /** Workspace subdirectory of the open session (or of the draft). */
+  /** Workspace directory of the open session (or of the draft). */
   const workspace =
     sessions.find((session) => session.id === selected)?.workspace ?? draftWorkspace;
+  const workspaceGroups = useMemo(() => {
+    const groups = new Map<string, WorkspaceDir[]>();
+    for (const dir of workspaceDirs) {
+      const list = groups.get(dir.group);
+      if (list) list.push(dir);
+      else groups.set(dir.group, [dir]);
+    }
+    return [...groups.entries()];
+  }, [workspaceDirs]);
 
   /**
    * Every model the user can reach right now, folded across online devices:
@@ -370,6 +380,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   }
 
   async function newWorkspaceDir() {
+    if (workspace.startsWith("/")) return;
     const name = window.prompt("新子目录名（相对当前工作区）");
     if (!name?.trim()) return;
     const path = workspace ? `${workspace}/${name.trim()}` : name.trim();
@@ -1031,21 +1042,30 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                   }}
                   disabled={streaming}
                 >
-                  {workspaceDirs.map((dir) => (
-                    <option key={dir} value={dir}>
-                      {dir ? `/${dir}` : "/（根目录）"}
-                    </option>
+                  {workspaceGroups.map(([group, dirs]) => (
+                    <optgroup key={group} label={group}>
+                      {dirs.map((dir) => (
+                        <option key={dir.value} value={dir.value}>
+                          {dir.label}
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
-                  {workspace && !workspaceDirs.includes(workspace) && (
-                    <option value={workspace}>/{workspace}</option>
-                  )}
+                  {workspace &&
+                    !workspaceDirs.some((dir) => dir.value === workspace) && (
+                      <option value={workspace}>{workspace}</option>
+                    )}
                 </select>
               </label>
               <button
                 className="icon-btn"
-                title="新建工作区子目录"
+                title={
+                  workspace.startsWith("/")
+                    ? "外部目录的子目录请在文件系统中管理"
+                    : "新建工作区子目录"
+                }
                 onClick={() => void newWorkspaceDir()}
-                disabled={streaming}
+                disabled={streaming || workspace.startsWith("/")}
               >
                 <Icon name="plus" size={12} />
               </button>

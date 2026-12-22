@@ -91,6 +91,42 @@ pub fn resolve_dir(root: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+/// Resolve a workspace selector to a directory.
+///
+/// - `""` → the default workspace root;
+/// - a relative path → a subdirectory of the default root (created);
+/// - an absolute path → an existing directory inside one of `extra_roots`
+///   (or the default root), so a session can work in a real project folder
+///   without opening the whole disk.
+pub fn resolve_workspace(
+    default_root: &Path,
+    extra_roots: &[PathBuf],
+    selector: &str,
+) -> Result<PathBuf, String> {
+    let selector = selector.trim();
+    if !Path::new(selector).is_absolute() {
+        return resolve_dir(default_root, selector);
+    }
+    let target = Path::new(selector)
+        .canonicalize()
+        .map_err(|err| format!("cannot open {selector:?}: {err}"))?;
+    if !target.is_dir() {
+        return Err(format!("{selector:?} is not a directory"));
+    }
+    let default_root = canonical_root(default_root)?;
+    let allowed = std::iter::once(default_root.as_path())
+        .chain(extra_roots.iter().map(PathBuf::as_path))
+        .filter_map(|root| root.canonicalize().ok());
+    for root in allowed {
+        if target.starts_with(&root) {
+            return Ok(target);
+        }
+    }
+    Err(format!(
+        "workspace {selector:?} is outside the allowed roots (add it to [agent] workspace_roots)"
+    ))
+}
+
 /// Recursively list directories under `root`; the root itself is `""`.
 pub fn list_dirs(root: &Path, limit: usize) -> Result<Vec<String>, String> {
     let root = canonical_root(root)?;
@@ -279,5 +315,38 @@ mod tests {
         assert!(list_dirs(&root, 1).unwrap().len() <= 1);
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn workspace_selectors_stay_within_allowed_roots() {
+        let root = temp_dir("select");
+        let project = temp_dir("project");
+        let outside = temp_dir("outside");
+        let extra = vec![project.clone()];
+
+        assert_eq!(
+            resolve_workspace(&root, &extra, "").unwrap(),
+            root.canonicalize().unwrap()
+        );
+        assert!(
+            resolve_workspace(&root, &extra, "docs")
+                .unwrap()
+                .ends_with("docs")
+        );
+        assert_eq!(
+            resolve_workspace(&root, &extra, project.to_str().unwrap()).unwrap(),
+            project.canonicalize().unwrap()
+        );
+        // A directory outside every allowed root is rejected.
+        assert!(resolve_workspace(&root, &extra, outside.to_str().unwrap()).is_err());
+        // The default root is implicitly allowed as an absolute path.
+        assert_eq!(
+            resolve_workspace(&root, &extra, root.to_str().unwrap()).unwrap(),
+            root.canonicalize().unwrap()
+        );
+
+        for dir in [root, project, outside] {
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 }

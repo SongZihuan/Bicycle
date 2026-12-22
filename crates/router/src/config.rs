@@ -243,6 +243,10 @@ pub struct AgentConfig {
     pub denied_tools: Vec<String>,
     /// Tool rounds per request before the last call is handed back.
     pub max_tool_rounds: usize,
+    /// Extra directories a session may use as its workspace, besides
+    /// `<data_dir>/workspace`. Absolute paths; the desktop console lists them
+    /// in its workspace selector.
+    pub workspace_roots: Vec<PathBuf>,
 }
 
 impl Default for AgentConfig {
@@ -251,6 +255,7 @@ impl Default for AgentConfig {
             allowed_tools: Vec::new(),
             denied_tools: Vec::new(),
             max_tool_rounds: 4,
+            workspace_roots: Vec::new(),
         }
     }
 }

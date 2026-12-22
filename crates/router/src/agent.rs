@@ -244,7 +244,8 @@ async fn session_workspace(state: &AppState, session_id: &str) -> PathBuf {
                 .map(str::to_owned)
         })
         .unwrap_or_default();
-    crate::workspace::resolve_dir(&root, &relative).unwrap_or(root)
+    crate::workspace::resolve_workspace(&root, &state.config.agent.workspace_roots, &relative)
+        .unwrap_or(root)
 }
 
 /// Read a UTF-8-ish file confined to `root`.

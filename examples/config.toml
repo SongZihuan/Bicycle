@@ -75,6 +75,7 @@ max_files = 7            # 保留最近 7 个文件，0 表示全部保留
 # allowed_tools = ["read_file", "kb_search"]      # 空 = 允许所有已注册工具
 # denied_tools = ["mcp__filesystem__write_file"]  # 优先于 allow，支持 "*"
 # max_tool_rounds = 4
+# workspace_roots = ["/Users/me/projects", "D:/work"]  # 允许会话选择的外部工作区目录（绝对路径）
 
 # 小模型任务路由：请求里写 "model": "auto" 时，先用分类模型（或关键词兜底）
 # 判断意图，再按规则选择真正执行的模型。

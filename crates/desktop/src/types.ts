@@ -369,3 +369,11 @@ export interface KbQueryResponse {
   usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null;
   model: string;
 }
+
+/** One selectable workspace directory in the composer picker. */
+export interface WorkspaceDir {
+  /** Stored on the session: `""`, a relative subdirectory, or an absolute path. */
+  value: string;
+  label: string;
+  group: string;
+}
