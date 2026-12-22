@@ -266,6 +266,10 @@ fn ui_routes() -> Router<AppState> {
         )
         .route("/control/kb/collections/{id}/search", post(kb_api::search))
         .route(
+            "/control/kb/documents/{id}/chunks",
+            get(kb_api::list_chunks),
+        )
+        .route(
             "/control/kb/documents/{id}",
             delete(kb_api::delete_document),
         )

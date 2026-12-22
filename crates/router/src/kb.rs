@@ -116,6 +116,16 @@ pub struct KbDocument {
     pub created_at: i64,
 }
 
+/// One stored chunk of a document, without its vector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KbChunk {
+    pub id: i64,
+    pub document_id: String,
+    pub chunk_index: i64,
+    pub text: String,
+    pub dims: i64,
+}
+
 /// One retrieved chunk, with its similarity to the query.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct KbChunkHit {
@@ -331,6 +341,35 @@ impl KbStore {
             .execute(&self.pool)
             .await?;
         Ok(deleted.rows_affected() > 0)
+    }
+
+    /// Chunks of one document in ingestion order, for the console's viewer.
+    pub async fn list_chunks(
+        &self,
+        document_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> KbResult<Vec<KbChunk>> {
+        let rows = sqlx::query(
+            "SELECT id, document_id, chunk_index, text, dims
+             FROM kb_chunks WHERE document_id = ?1
+             ORDER BY chunk_index LIMIT ?2 OFFSET ?3",
+        )
+        .bind(document_id)
+        .bind(limit.clamp(1, 500) as i64)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| KbChunk {
+                id: row.get("id"),
+                document_id: row.get("document_id"),
+                chunk_index: row.get("chunk_index"),
+                text: row.get("text"),
+                dims: row.get("dims"),
+            })
+            .collect())
     }
 
     /// Top-`top_k` chunks of a collection by a hybrid score: cosine
@@ -692,6 +731,23 @@ mod tests {
         assert_eq!(hits[0].text, "关于自行车");
         assert!(hits[0].score > hits[1].score);
         assert!(hits[0].score <= 1.0 + EXACT_PHRASE_BONUS);
+
+        // The console can inspect what was stored, in chunk order.
+        let document_id = hits[0].document_id.clone();
+        let chunks = store.list_chunks(&document_id, 10, 0).await.unwrap();
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["关于自行车", "关于汽车"]
+        );
+        assert_eq!(chunks[0].chunk_index, 0);
+        assert_eq!(chunks[0].dims, 3);
+        assert_eq!(
+            store.list_chunks(&document_id, 1, 1).await.unwrap()[0].text,
+            "关于汽车"
+        );
 
         // Deleting the collection cascades to documents and chunks.
         assert!(store.delete_collection(&collection.id).await.unwrap());

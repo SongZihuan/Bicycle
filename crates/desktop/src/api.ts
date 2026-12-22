@@ -9,6 +9,7 @@ import type {
   DownloadList,
   DownloadSnapshot,
   GenerationSettings,
+  KbChunk,
   KbChunkHit,
   KbCollection,
   KbDocument,
@@ -488,4 +489,9 @@ export const fetchWorkspaceFiles = (q?: string) => {
 export const fetchWorkspaceFile = (path: string) =>
   controlFetch<WorkspaceFileContent>(
     `/control/workspace/file?path=${encodeURIComponent(path)}`,
+  );
+
+export const fetchKbChunks = (documentId: string, limit = 200, offset = 0) =>
+  controlFetch<KbChunk[]>(
+    `/control/kb/documents/${encodeURIComponent(documentId)}/chunks?limit=${limit}&offset=${offset}`,
   );

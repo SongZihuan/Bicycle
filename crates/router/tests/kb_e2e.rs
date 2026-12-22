@@ -252,6 +252,32 @@ async fn ingest_search_and_answer_with_citations() {
     assert!(document["chunk_count"].as_i64().unwrap() >= 1);
     let document_id = document["id"].as_str().unwrap().to_owned();
 
+    // The console can inspect the stored chunks in order.
+    let (status, chunks) = call(
+        &app,
+        "GET",
+        &format!("/control/kb/documents/{document_id}/chunks"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chunks}");
+    let chunks = chunks.as_array().unwrap();
+    assert_eq!(
+        chunks.len(),
+        document["chunk_count"].as_u64().unwrap() as usize
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| chunk["text"].as_str().unwrap().contains("年假"))
+    );
+    assert!(
+        chunks
+            .windows(2)
+            .all(|pair| pair[0]["chunk_index"].as_i64() < pair[1]["chunk_index"].as_i64())
+    );
+
     // Retrieval returns the stored chunks, ranked.
     let (status, hits) = call(
         &app,
@@ -323,6 +349,17 @@ async fn ingest_search_and_answer_with_citations() {
     assert_eq!(status, StatusCode::OK);
     let (_, collections) = call(&app, "GET", "/control/kb/collections", Some(token), None).await;
     assert_eq!(collections[0]["chunk_count"], 0);
+    // Chunks are deleted with their document.
+    let (status, chunks) = call(
+        &app,
+        "GET",
+        &format!("/control/kb/documents/{document_id}/chunks"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(chunks.as_array().unwrap().is_empty());
 
     std::fs::remove_dir_all(dir).ok();
 }

@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, time::Duration};
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -27,8 +27,8 @@ use crate::{
     embeddings_api::dispatch_embed,
     http::{AppState, chat_error_response, openai_error},
     kb::{
-        DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP, DEFAULT_TOP_K, KbChunkHit, KbCollection,
-        KbDocument, KbError, MAX_TOP_K, chunk_text, normalize,
+        DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP, DEFAULT_TOP_K, KbChunk, KbChunkHit,
+        KbCollection, KbDocument, KbError, MAX_TOP_K, chunk_text, normalize,
     },
 };
 
@@ -56,6 +56,14 @@ pub struct SearchRequest {
     pub query: String,
     #[serde(default)]
     pub top_k: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChunkQuery {
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub offset: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -212,6 +220,26 @@ pub async fn add_document(
     state
         .kb
         .add_document(&collection_id, req.name.trim(), &chunks)
+        .await
+        .map(Json)
+        .map_err(kb_error)
+}
+
+/// `GET /control/kb/documents/{id}/chunks`: what was stored, in chunk order.
+pub async fn list_chunks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(document_id): Path<String>,
+    Query(query): Query<ChunkQuery>,
+) -> Result<Json<Vec<KbChunk>>, Response> {
+    authorize(&state, &headers)?;
+    state
+        .kb
+        .list_chunks(
+            &document_id,
+            query.limit.unwrap_or(200),
+            query.offset.unwrap_or(0),
+        )
         .await
         .map(Json)
         .map_err(kb_error)

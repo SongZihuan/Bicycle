@@ -3935,3 +3935,48 @@ tbody tr:last-child td {
   line-height: 1.6;
   white-space: pre-wrap;
 }
+
+.kb-caret {
+  display: inline-flex;
+  color: var(--muted);
+}
+
+.kb-chunks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0 10px 20px;
+  padding-left: 10px;
+  border-left: 1px dashed var(--border);
+}
+
+.kb-chunk {
+  padding: 6px 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+
+.kb-chunk-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.kb-chunk-head .icon-btn {
+  margin-left: auto;
+}
+
+.kb-topk-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.kb-topk {
+  width: 54px;
+  padding: 2px 4px;
+  font-size: 11px;
+}

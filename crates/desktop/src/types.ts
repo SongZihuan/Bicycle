@@ -340,3 +340,12 @@ export interface WorkspaceFileContent {
   /** The file exceeded the router's 256 KiB cap and was cut. */
   truncated: boolean;
 }
+
+/** One stored chunk of a document, without its vector. */
+export interface KbChunk {
+  id: number;
+  document_id: string;
+  chunk_index: number;
+  text: string;
+  dims: number;
+}

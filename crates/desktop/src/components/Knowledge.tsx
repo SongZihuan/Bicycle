@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { copyText } from "../clipboard";
 import {
   addKbDocument,
   createKbCollection,
   deleteKbCollection,
   deleteKbDocument,
+  fetchKbChunks,
   fetchKbCollections,
   fetchKbDocuments,
   searchKb,
 } from "../api";
-import type { KbChunkHit, KbCollection, KbDocument } from "../types";
+import type { KbChunk, KbChunkHit, KbCollection, KbDocument } from "../types";
 import { Icon } from "./Icon";
 import { useToast } from "./Toast";
 
@@ -37,11 +39,17 @@ export function Knowledge({ models }: { models: string[] }) {
   const [hits, setHits] = useState<KbChunkHit[]>([]);
   /** Query behind the current hits; `null` before the first search. */
   const [searched, setSearched] = useState<string | null>(null);
+  const [topK, setTopK] = useState(4);
+  /** Document whose stored chunks are expanded, and those chunks. */
+  const [openDoc, setOpenDoc] = useState<string | null>(null);
+  const [chunks, setChunks] = useState<KbChunk[]>([]);
+  const [chunksLoading, setChunksLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const notify = useToast();
   const fileRef = useRef<HTMLInputElement>(null);
+  const restoredSelection = useRef(false);
 
   const selected = useMemo(
     () => collections.find((collection) => collection.id === selectedId) ?? null,
@@ -87,6 +95,26 @@ export function Knowledge({ models }: { models: string[] }) {
     if (!embeddingModel && models.length > 0) setEmbeddingModel(models[0]);
   }, [models, embeddingModel]);
 
+  // Reopen the collection from the last visit, once the list is loaded.
+  useEffect(() => {
+    if (restoredSelection.current || loading) return;
+    restoredSelection.current = true;
+    const stored = localStorage.getItem("bicycle.kb.collection");
+    if (stored && collections.some((collection) => collection.id === stored)) {
+      setSelectedId(stored);
+    }
+  }, [collections, loading]);
+
+  useEffect(() => {
+    if (selectedId) localStorage.setItem("bicycle.kb.collection", selectedId);
+  }, [selectedId]);
+
+  // Collapsing or switching collections closes the chunk viewer.
+  useEffect(() => {
+    setOpenDoc(null);
+    setChunks([]);
+  }, [selectedId]);
+
   async function run(id: string, action: () => Promise<void>) {
     setBusy(id);
     setError(null);
@@ -113,7 +141,10 @@ export function Knowledge({ models }: { models: string[] }) {
     if (!confirm(`删除集合「${collection.name}」及其全部文档？`)) return;
     void run(`collection:${collection.id}`, async () => {
       await deleteKbCollection(collection.id);
-      if (selectedId === collection.id) setSelectedId(null);
+      if (selectedId === collection.id) {
+        setSelectedId(null);
+        localStorage.removeItem("bicycle.kb.collection");
+      }
       await refreshCollections();
       notify("集合已删除");
     });
@@ -134,16 +165,47 @@ export function Knowledge({ models }: { models: string[] }) {
     if (!confirm(`删除文档「${document.name}」？`)) return;
     void run(`document:${document.id}`, async () => {
       await deleteKbDocument(document.id);
+      if (openDoc === document.id) {
+        setOpenDoc(null);
+        setChunks([]);
+      }
       if (selected) await loadDocuments(selected.id);
       await refreshCollections();
       notify("文档已删除");
     });
   }
 
+  async function toggleChunks(document: KbDocument) {
+    if (openDoc === document.id) {
+      setOpenDoc(null);
+      setChunks([]);
+      return;
+    }
+    setOpenDoc(document.id);
+    setChunksLoading(true);
+    try {
+      setChunks(await fetchKbChunks(document.id));
+    } catch (err) {
+      setError(errorText(err));
+      setChunks([]);
+    } finally {
+      setChunksLoading(false);
+    }
+  }
+
+  async function copyChunk(text: string) {
+    try {
+      await copyText(text);
+      notify("片段已复制");
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
   const search = () =>
     run("search", async () => {
       if (!selected || !query.trim()) return;
-      const result = await searchKb(selected.id, query.trim());
+      const result = await searchKb(selected.id, query.trim(), topK);
       setHits(result.hits);
       setSearched(query.trim());
     });
@@ -323,20 +385,57 @@ export function Knowledge({ models }: { models: string[] }) {
               ) : (
                 <div className="kb-list">
                   {documents.map((document) => (
-                    <div key={document.id} className="kb-row static">
-                      <div className="kb-row-main">
-                        <span className="kb-row-name">{document.name}</span>
-                        <span className="muted tiny">{formatTime(document.created_at)}</span>
+                    <div key={document.id}>
+                      <div className="kb-row" onClick={() => void toggleChunks(document)}>
+                        <span className="kb-caret">
+                          <Icon
+                            name={openDoc === document.id ? "chevronDown" : "chevronRight"}
+                            size={12}
+                          />
+                        </span>
+                        <div className="kb-row-main">
+                          <span className="kb-row-name">{document.name}</span>
+                          <span className="muted tiny">{formatTime(document.created_at)}</span>
+                        </div>
+                        <span className="badge">{document.chunk_count} 块</span>
+                        <button
+                          className="icon-btn danger"
+                          title="删除文档"
+                          disabled={busy !== null}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            removeDocument(document);
+                          }}
+                        >
+                          <Icon name="trash" size={13} />
+                        </button>
                       </div>
-                      <span className="badge">{document.chunk_count} 块</span>
-                      <button
-                        className="icon-btn danger"
-                        title="删除文档"
-                        disabled={busy !== null}
-                        onClick={() => removeDocument(document)}
-                      >
-                        <Icon name="trash" size={13} />
-                      </button>
+                      {openDoc === document.id && (
+                        <div className="kb-chunks">
+                          {chunksLoading ? (
+                            <p className="muted">加载片段…</p>
+                          ) : chunks.length === 0 ? (
+                            <p className="muted">没有片段。</p>
+                          ) : (
+                            chunks.map((chunk) => (
+                              <div key={chunk.id} className="kb-chunk">
+                                <div className="kb-chunk-head">
+                                  <span className="badge">片段 {chunk.chunk_index}</span>
+                                  <span className="muted tiny">{chunk.dims} 维</span>
+                                  <button
+                                    className="icon-btn"
+                                    title="复制片段"
+                                    onClick={() => void copyChunk(chunk.text)}
+                                  >
+                                    <Icon name="copy" size={12} />
+                                  </button>
+                                </div>
+                                <div className="kb-hit-text">{chunk.text}</div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -397,7 +496,21 @@ export function Knowledge({ models }: { models: string[] }) {
             <div className="kb-section">
               <div className="kb-section-head">
                 <strong>检索预览</strong>
-                <span className="muted tiny">top 4 · 混合检索 + 短语重排</span>
+                <span className="muted tiny">混合检索 + 短语重排</span>
+                <label className="kb-topk-field muted tiny">
+                  top
+                  <select
+                    className="kb-topk"
+                    value={topK}
+                    onChange={(event) => setTopK(Number(event.target.value))}
+                  >
+                    {Array.from({ length: 12 }, (_, index) => index + 1).map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
               <div className="kb-search">
                 <input
@@ -431,6 +544,13 @@ export function Knowledge({ models }: { models: string[] }) {
                         />
                       </span>
                       <span className="muted tiny">{hit.score.toFixed(3)}</span>
+                      <button
+                        className="icon-btn"
+                        title="复制片段"
+                        onClick={() => void copyChunk(hit.text)}
+                      >
+                        <Icon name="copy" size={12} />
+                      </button>
                     </div>
                     <div className="kb-hit-text">{hit.text}</div>
                   </div>
