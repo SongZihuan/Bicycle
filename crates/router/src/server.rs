@@ -31,7 +31,10 @@ use crate::{
     control::repo::ModelRepository,
     control::scheduler::Scheduler,
     control::worker_link::WorkerLink,
-    conversations::store::{DB_FILE, SessionRuntimes, SessionStore},
+    conversations::{
+        service::SessionRuntimes,
+        store::{DB_FILE, SessionStore},
+    },
     state::AppState,
 };
 
@@ -143,7 +146,7 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
 
     // Worker link: phones dial this gRPC endpoint and stay connected.
     let scheduler = Arc::new(AsyncMutex::new(Scheduler::default()));
-    let model_pull = crate::control::nodes::worker_link::ModelPull {
+    let model_pull = crate::control::nodes::model_pull::ModelPull {
         repo: repo.clone(),
         downloads: downloads.clone(),
         advertise_host,
@@ -206,11 +209,8 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
             .context("open knowledge base")?,
     );
     let mcp = Arc::new(crate::agent::mcp::McpManager::connect(&config.mcp).await);
-    let audit = Arc::new(
-        crate::agent::audit::AuditLog::open(config.data_dir.join(crate::agent::audit::DB_FILE))
-            .await
-            .context("open tool audit log")?,
-    );
+    // Audit log lives in sessions.db and shares its pool and migrations.
+    let audit = Arc::new(crate::agent::audit::AuditLog::from_pool(sessions.pool()));
     let state = AppState {
         config: Arc::new(config),
         repo,

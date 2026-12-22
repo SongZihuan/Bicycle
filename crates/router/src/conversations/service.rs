@@ -5,7 +5,7 @@
 //! domain [`SessionEvent`]s over a channel; the HTTP adapter only serializes
 //! them into SSE frames.
 
-use std::time::Duration;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bicycle_protocol::{
     openai::Usage,
@@ -17,12 +17,10 @@ use bicycle_protocol::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use std::sync::Arc;
-
 use crate::{
     config::RouterConfig,
     control::repo::ModelRepository,
-    conversations::store::{MessageStatus, SessionError, SessionRuntimes, SessionStore},
+    conversations::store::{MessageStatus, SessionError, SessionStore},
     inference::{
         InferenceContext,
         chat::{self, ChatError, TurnRecorder},
@@ -383,3 +381,26 @@ fn finish_name(reason: i32) -> &'static str {
         _ => "stop",
     }
 }
+
+/// One single-flight lock per session, shared across HTTP handlers.
+///
+/// A phone has a single KV slot, so two generations of the same conversation
+/// must never run at once. Locks live as long as the router process; deleting
+/// a session only forgets its placement, not the lock.
+#[derive(Debug, Clone, Default)]
+pub struct SessionRuntimes {
+    inner: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl SessionRuntimes {
+    /// Take the session's lock when it is free; `None` means a generation is
+    /// already running for that session.
+    pub async fn try_lock(&self, session_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let lock = {
+            let mut map = self.inner.lock().await;
+            map.entry(session_id.to_owned()).or_default().clone()
+        };
+        lock.try_lock_owned().ok()
+    }
+}
+

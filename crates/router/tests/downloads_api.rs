@@ -24,7 +24,7 @@ use bicycle_router::{
     http::{AppState, build_router},
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use tower::ServiceExt as _;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -40,13 +40,6 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
 /// Install a manifest with a local source and return the source bytes.
 fn write_model(root: &Path, id: &str, source: &Path) -> Vec<u8> {
     let bytes: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
@@ -58,7 +51,7 @@ fn write_model(root: &Path, id: &str, source: &Path) -> Vec<u8> {
         "display_name": "Mock Model",
         "file": "mock.gguf",
         "size_bytes": bytes.len(),
-        "sha256": sha256_hex(&bytes),
+        "sha256": hex::encode(&bytes),
         "n_ctx_max": 4096,
         "sources": [{ "kind": "local", "url": source.display().to_string() }]
     });

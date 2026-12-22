@@ -8,9 +8,9 @@ license.workspace = true
 
 [dependencies]
 base64 = { workspace = true }
+hex = { workspace = true }
 jiff = { workspace = true }
 prost = { workspace = true }
-rand = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
@@ -19,6 +19,7 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
+uuid = { workspace = true }
 
 [build-dependencies]
 # Transport codegen is disabled: it would generate a `connect` constructor on

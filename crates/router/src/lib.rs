@@ -18,6 +18,7 @@ pub mod api;
 pub mod config;
 pub mod control;
 pub mod conversations;
+pub mod db;
 pub mod http;
 pub mod inference;
 pub mod kb;
@@ -25,5 +26,5 @@ pub mod state;
 
 pub mod logging;
 pub mod logos;
-mod private_file;
+pub mod private_file;
 pub mod server;

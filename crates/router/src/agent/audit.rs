@@ -5,45 +5,24 @@
 //! exposed through `GET /control/audit`. Writes never fail a tool call: a
 //! broken audit database only logs a warning.
 
-use std::{path::Path, str::FromStr, time::Duration};
-
 use serde::Serialize;
-use sqlx::{
-    Row, SqlitePool,
-    sqlite::{
-        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
-    },
-};
+use sqlx::SqlitePool;
 
-pub const DB_FILE: &str = "audit.db";
+use crate::db;
 /// Longest stored outcome, in characters.
 pub const MAX_OUTCOME_CHARS: usize = 2000;
 const PAGE_MAX: u32 = 500;
-
-const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS tool_audit (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    tool        TEXT NOT NULL,
-    arguments   TEXT NOT NULL,
-    ok          INTEGER NOT NULL,
-    outcome     TEXT NOT NULL,
-    elapsed_ms  INTEGER NOT NULL,
-    session_id  TEXT,
-    created_at  INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS tool_audit_by_time ON tool_audit(created_at DESC, id DESC);
-"#;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuditError {
     #[error("audit database: {0}")]
     Db(#[from] sqlx::Error),
-    #[error("audit files: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("audit migration: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
 }
 
 /// One recorded tool execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct AuditEntry {
     pub id: i64,
     pub tool: String,
@@ -55,43 +34,23 @@ pub struct AuditEntry {
     pub created_at: i64,
 }
 
-/// SQLite-backed audit log.
+/// SQLite-backed audit log. Lives in `sessions.db` on a shared pool; its table
+/// is created by the app migrations (`migrations/app/0002_audit.sql`).
 #[derive(Debug)]
 pub struct AuditLog {
     pool: SqlitePool,
 }
 
 impl AuditLog {
-    pub async fn open(path: impl AsRef<Path>) -> Result<Self, AuditError> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(2)
-            .connect_with(options)
-            .await?;
-        Self::from_pool(pool).await
+    /// Wrap an already-migrated pool belonging to `sessions.db`.
+    pub fn from_pool(pool: SqlitePool) -> Self {
+        Self { pool }
     }
 
-    /// Ephemeral log for tests (one connection: `:memory:` is per connection).
+    /// Ephemeral log for tests on an isolated in-memory `sessions.db` schema.
     pub async fn open_in_memory() -> Result<Self, AuditError> {
-        let options = SqliteConnectOptions::from_str("sqlite::memory:")?;
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        Self::from_pool(pool).await
-    }
-
-    async fn from_pool(pool: SqlitePool) -> Result<Self, AuditError> {
-        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+        let pool = db::in_memory_pool().await?;
+        db::SESSIONS_MIGRATOR.run(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -125,28 +84,14 @@ impl AuditLog {
 
     /// Newest entries first.
     pub async fn list(&self, limit: u32, offset: u32) -> Result<Vec<AuditEntry>, AuditError> {
-        let rows = sqlx::query(
+        Ok(sqlx::query_as::<_, AuditEntry>(
             "SELECT id, tool, arguments, ok, outcome, elapsed_ms, session_id, created_at
              FROM tool_audit ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2",
         )
         .bind(limit.clamp(1, PAGE_MAX) as i64)
         .bind(offset as i64)
         .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.iter().map(row_to_entry).collect())
-    }
-}
-
-fn row_to_entry(row: &SqliteRow) -> AuditEntry {
-    AuditEntry {
-        id: row.get("id"),
-        tool: row.get("tool"),
-        arguments: row.get("arguments"),
-        ok: row.get::<i64, _>("ok") != 0,
-        outcome: row.get("outcome"),
-        elapsed_ms: row.get("elapsed_ms"),
-        session_id: row.get("session_id"),
-        created_at: row.get("created_at"),
+        .await?)
     }
 }
 
@@ -159,31 +104,3 @@ fn truncate(text: &str, max: usize) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn entries_are_recorded_newest_first_and_truncated() {
-        let log = AuditLog::open_in_memory().await.unwrap();
-        let long = "字".repeat(MAX_OUTCOME_CHARS + 10);
-        log.record("read_file", r#"{"path":"a"}"#, true, "内容", 12, Some("s1"))
-            .await
-            .unwrap();
-        log.record("kb_search", "{}", false, &long, 34, None)
-            .await
-            .unwrap();
-
-        let entries = log.list(10, 0).await.unwrap();
-        assert_eq!(entries.len(), 2);
-        // Newest first.
-        assert_eq!(entries[0].tool, "kb_search");
-        assert!(!entries[0].ok);
-        assert_eq!(entries[0].outcome.chars().count(), MAX_OUTCOME_CHARS + 1);
-        assert_eq!(entries[1].tool, "read_file");
-        assert!(entries[1].ok);
-        assert_eq!(entries[1].session_id.as_deref(), Some("s1"));
-
-        assert_eq!(log.list(1, 1).await.unwrap()[0].tool, "read_file");
-    }
-}

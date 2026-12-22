@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::{
     config::RouterConfig,
     control::repo::ModelRepository,
-    conversations::store::SessionRuntimes,
+    conversations::service::SessionRuntimes,
     inference::{
         InferenceContext,
         chat::{self, ChatError, PumpEvent},
@@ -25,9 +25,9 @@ use crate::{
         routing,
     },
     kb::KbStore,
-    kb::store::{
-        DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP, DEFAULT_TOP_K, KbChunkHit, KbCollection,
-        KbDocument, KbError, MAX_TOP_K, chunk_text, normalize,
+    kb::{
+        DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP, chunk_text, normalize,
+        store::{DEFAULT_TOP_K, KbChunkHit, KbCollection, KbDocument, KbError, MAX_TOP_K},
     },
 };
 
@@ -412,7 +412,7 @@ pub async fn query(
 // ============================================================================
 
 /// Prompt with numbered sources; markers match [`Citation::index`].
-fn rag_messages(query: &str, hits: &[KbChunkHit], instructions: Option<&str>) -> Vec<ChatMessage> {
+pub fn rag_messages(query: &str, hits: &[KbChunkHit], instructions: Option<&str>) -> Vec<ChatMessage> {
     let mut system = String::from(
         "你是「Bicycle 私有知识库助手」，一个严谨的企业文档问答助手。\n\
          只允许依据【参考资料】回答问题，不得使用资料以外的知识，也不得编造。\n\
@@ -449,7 +449,7 @@ fn rag_messages(query: &str, hits: &[KbChunkHit], instructions: Option<&str>) ->
 
 /// Keep the sources the answer cites; fall back to every source when it
 /// cites none, so the caller always sees what the model was given.
-fn select_citations(answer: &str, hits: &[KbChunkHit]) -> Vec<Citation> {
+pub fn select_citations(answer: &str, hits: &[KbChunkHit]) -> Vec<Citation> {
     let cited = cited_indexes(answer);
     hits.iter()
         .enumerate()
@@ -467,7 +467,7 @@ fn select_citations(answer: &str, hits: &[KbChunkHit]) -> Vec<Citation> {
 }
 
 /// `[n]` markers in an answer, capped so a malformed number cannot overflow.
-fn cited_indexes(answer: &str) -> BTreeSet<usize> {
+pub fn cited_indexes(answer: &str) -> BTreeSet<usize> {
     let bytes = answer.as_bytes();
     let mut indexes = BTreeSet::new();
     let mut i = 0;
@@ -492,45 +492,3 @@ fn cited_indexes(answer: &str) -> BTreeSet<usize> {
     indexes
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn hit(index: i64, name: &str) -> KbChunkHit {
-        KbChunkHit {
-            chunk_id: index,
-            document_id: format!("doc_{index}"),
-            document_name: name.to_owned(),
-            chunk_index: index,
-            text: format!("chunk {index}"),
-            score: 0.5,
-        }
-    }
-
-    #[test]
-    fn citation_markers_are_parsed() {
-        let hits = vec![hit(1, "a.md"), hit(2, "b.md"), hit(3, "c.md")];
-        let citations = select_citations("结论如下 [2]。另见 [1][2]，[99] 不存在。", &hits);
-        assert_eq!(
-            citations.iter().map(|c| c.index).collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-
-        // No marker at all: every retrieved source is returned.
-        assert_eq!(select_citations("没有标注", &hits).len(), 3);
-        // Malformed brackets are ignored.
-        assert!(cited_indexes("[abc] [] [1234567890123]").is_empty());
-    }
-
-    #[test]
-    fn rag_prompt_numbers_sources() {
-        let hits = vec![hit(1, "a.md"), hit(2, "b.md")];
-        let messages = rag_messages("问题", &hits, Some("更简洁"));
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].role, "system");
-        assert!(messages[0].content.contains("[1] 来源：a.md"));
-        assert!(messages[0].content.contains("[2] 来源：b.md"));
-        assert!(messages[0].content.contains("更简洁"));
-        assert_eq!(messages[1].content, "问题");
-    }
-}

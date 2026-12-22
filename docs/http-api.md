@@ -165,7 +165,7 @@
 - 带 `tools` 的请求是缓冲式流式（先生成完整信封，再回放 SSE）；不带 tools 时保持逐 token 流式；
 - `response_format` 单独使用时支持 `{"type":"json_object"}` 与 `{"type":"json_schema","json_schema":{"schema":{...}}}`（JSON Schema 子集：object/array/string/number/integer/boolean/null、properties/required、items、enum、const、anyOf/oneOf），同样通过 GBNF 约束；与 `tools` 互斥；
 - Bicycle 扩展 `auto_execute_tools: true`：路由端自己执行工具并继续生成，直到模型给出最终回答（每个请求最多 4 轮）；轮数用尽时把最后一次工具调用以 `tool_calls` 返回。目前仅支持非流式；
-- 每次执行都写入审计：`bicycle::audit` 日志 + `audit.db` 持久化记录，可通过 `GET /control/audit` 查询（工具名、参数、结果摘要、耗时、会话）；
+- 每次执行都写入审计：`bicycle::audit` 日志 + `sessions.db` 中的 `tool_audit` 表持久化记录，可通过 `GET /control/audit` 查询（工具名、参数、结果摘要、耗时、会话）；
 - 工具权限由 `[agent]` 配置：`allowed_tools`（空 = 全部）、`denied_tools`（优先于 allow，支持 `"*"`）、`max_tool_rounds`；未授权的工具会以工具错误回填给模型，而不是执行；
 - MCP：配置 `[mcp.servers.<name>]`（stdio，`command` / `args` / `env` / `cwd`）后，`auto_execute_tools` 请求会自动把外部工具 `mcp__<server>__<tool>` 并入工具表，由路由端转发 `tools/call`；连接失败的服务器会被跳过，不影响路由端启动；
 - `/v1/messages` 同样支持 tools：请求中的 `tool_use` / `tool_result` 内容块会回放给模型，回复映射为 `tool_use` 内容块与 `stop_reason: "tool_use"`；带 tools 的流式请求同样是缓冲式（`content_block_start` → `input_json_delta` → `content_block_stop`）。

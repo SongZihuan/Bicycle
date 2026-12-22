@@ -47,7 +47,7 @@ messages(id INTEGER PK AUTOINCREMENT,
 
 规则：
 
-- 迁移通过 `PRAGMA user_version`，只加列，旧库原样升级。
+- `sessions.db` 同时存放工具审计表 `tool_audit`（共享连接池）；迁移使用嵌入二进制的 `sqlx::migrate!`（`migrations/app/`），通过 `_sqlx_migrations` 表记录版本。
 - 首条用户消息自动成为会话标题（标题仍为 `新对话` 时）。
 - 只有 `status = complete` 的消息会回放进下一轮 prompt；失败或部分的回复只用于展示。
 - 每次请求最多回放最近 20 条完整消息（`chat::MAX_HISTORY_MESSAGES`）。

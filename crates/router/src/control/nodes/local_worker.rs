@@ -13,9 +13,11 @@ use std::{
 use bicycle_worker_core::session::{Session, SessionConfig};
 use bicycle_worker_llama::LlamaEngine;
 
+use bicycle_protocol::time::now_unix;
+
 use crate::{
     config::RouterConfig,
-    control::pairing::{TOKEN_BYTES, now_unix, random_hex},
+    control::pairing::{TOKEN_BYTES, random_hex},
     control::registry::{DeviceEntry, DeviceRegistry},
     control::repo::{MODELS_DIR, ModelRepository},
 };

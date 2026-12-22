@@ -11,13 +11,13 @@
 use crate::{KvCacheType, ModelLoadMode};
 
 /// Smallest context worth creating: below this most chat prompts overflow.
-pub(crate) const MIN_CTX: u32 = 512;
+pub const MIN_CTX: u32 = 512;
 
 /// Upper bound for the logical batch (prompt chunks are split to fit).
 const MAX_BATCH: u32 = 2048;
 
-const MIB: u64 = 1024 * 1024;
-const GIB: u64 = 1024 * MIB;
+pub const MIB: u64 = 1024 * 1024;
+pub const GIB: u64 = 1024 * MIB;
 
 /// Share of `MemAvailable` the engine may plan with. The rest is headroom for
 /// the UI process, page cache and the kernel's own reclaim.
@@ -30,7 +30,7 @@ const INITIAL_RESERVE: u64 = GIB;
 
 /// Memory-relevant facts read from a loaded GGUF model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ModelFacts {
+pub struct ModelFacts {
     /// Weight bytes reported by llama.cpp (or the on-disk size when larger).
     pub weights_bytes: u64,
     pub n_layer: u32,
@@ -51,7 +51,7 @@ impl ModelFacts {
     /// Each layer stores one K and one V tensor with
     /// `n_head_kv * head_dim` elements. Quantized types are blocked (32
     /// values per block), so the block count is rounded up per tensor.
-    pub(crate) fn kv_bytes_per_token(self, kv: KvCacheType) -> u64 {
+    pub fn kv_bytes_per_token(self, kv: KvCacheType) -> u64 {
         // One K (or V) tensor per layer, blocked independently.
         let elements_per_tensor = u64::from(self.n_head_kv.max(1)).saturating_mul(self.head_dim());
         let bytes_per_tensor = match kv {
@@ -68,7 +68,7 @@ impl ModelFacts {
 
 /// Parameters derived from the device and the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AutoPlan {
+pub struct AutoPlan {
     pub n_ctx: u32,
     pub kv_type: KvCacheType,
     pub load_mode: ModelLoadMode,
@@ -81,7 +81,7 @@ pub(crate) struct AutoPlan {
 /// Plan a load for `requested_ctx` on a device with `available_bytes` free.
 ///
 /// `gpu_offload` reflects whether the linked llama.cpp has a GPU backend.
-pub(crate) fn plan(
+pub fn plan(
     requested_ctx: u32,
     model: ModelFacts,
     available_bytes: u64,
@@ -123,7 +123,7 @@ pub(crate) fn plan(
 /// Pick mlock vs mmap before the model is loaded, when only its file size is
 /// known. A model that fits comfortably is pinned; otherwise pages stay
 /// reclaimable instead of risking the low-memory killer.
-pub(crate) fn initial_load_mode(file_bytes: u64, available_bytes: u64) -> ModelLoadMode {
+pub fn initial_load_mode(file_bytes: u64, available_bytes: u64) -> ModelLoadMode {
     if file_bytes.saturating_add(INITIAL_RESERVE) <= memory_budget(available_bytes) {
         ModelLoadMode::Mlock
     } else {
@@ -132,7 +132,7 @@ pub(crate) fn initial_load_mode(file_bytes: u64, available_bytes: u64) -> ModelL
 }
 
 /// Bytes the engine may plan with, leaving headroom on top of MemAvailable.
-pub(crate) fn memory_budget(available_bytes: u64) -> u64 {
+pub fn memory_budget(available_bytes: u64) -> u64 {
     available_bytes.saturating_mul(BUDGET_NUM) / BUDGET_DEN
 }
 
@@ -214,129 +214,3 @@ fn fits(model: ModelFacts, budget: u64, compute: u64, n_ctx: u32, kv: KvCacheTyp
     needed <= budget
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn stories_3b() -> ModelFacts {
-        ModelFacts {
-            weights_bytes: 1900 * MIB,
-            n_layer: 28,
-            n_head: 24,
-            n_head_kv: 8,
-            n_embd: 3072,
-            n_ctx_train: 32768,
-        }
-    }
-
-    fn llama_7b() -> ModelFacts {
-        ModelFacts {
-            weights_bytes: 4300 * MIB,
-            n_layer: 32,
-            n_head: 32,
-            n_head_kv: 8,
-            n_embd: 4096,
-            n_ctx_train: 32768,
-        }
-    }
-
-    #[test]
-    fn budget_keeps_thirty_percent_headroom() {
-        assert_eq!(memory_budget(10 * GIB), 7 * GIB);
-    }
-
-    #[test]
-    fn kv_sizing_matches_gqa_math() {
-        let model = llama_7b();
-        // 32 layers * 8 KV heads * 128 head dim = 32768 elements per tensor.
-        assert_eq!(model.kv_bytes_per_token(KvCacheType::F16), 131_072);
-        assert_eq!(model.kv_bytes_per_token(KvCacheType::Q8_0), 69_632);
-        assert_eq!(model.kv_bytes_per_token(KvCacheType::Q4_0), 36_864);
-    }
-
-    #[test]
-    fn small_model_keeps_requested_context_on_a_8gb_phone() {
-        let plan = plan(8192, stories_3b(), 8 * GIB, false);
-
-        assert_eq!(plan.kv_type, KvCacheType::Q8_0);
-        assert_eq!(plan.n_ctx, 8192);
-        assert_eq!(plan.load_mode, ModelLoadMode::Mlock);
-        assert_eq!(plan.n_ubatch, 256);
-        assert_eq!(plan.n_batch, 1024);
-        assert_eq!(plan.n_gpu_layers, 0);
-        assert_eq!(plan.budget_bytes, memory_budget(8 * GIB));
-    }
-
-    #[test]
-    fn oversized_model_falls_back_to_small_context_and_mmap() {
-        let plan = plan(8192, llama_7b(), 4 * GIB, false);
-
-        assert_eq!(plan.kv_type, KvCacheType::Q4_0);
-        assert_eq!(plan.n_ctx, MIN_CTX);
-        assert_eq!(plan.load_mode, ModelLoadMode::Mmap);
-        assert_eq!(plan.n_ubatch, 128);
-    }
-
-    #[test]
-    fn q4_kv_is_chosen_when_q8_holds_less_than_half() {
-        // 7B on 7GB available: Q8 cannot hold half of 8192, Q4 holds more.
-        let plan = plan(8192, llama_7b(), 7 * GIB, false);
-
-        assert_eq!(plan.kv_type, KvCacheType::Q4_0);
-        assert!(
-            plan.n_ctx > 4096,
-            "Q4 should buy more than half: {}",
-            plan.n_ctx
-        );
-        assert!(plan.n_ctx < 8192);
-    }
-
-    #[test]
-    fn context_is_capped_by_the_training_window() {
-        let mut model = stories_3b();
-        model.n_ctx_train = 4096;
-        let plan = plan(32768, model, 16 * GIB, false);
-
-        assert_eq!(plan.n_ctx, 4096);
-    }
-
-    #[test]
-    fn requested_context_wins_when_it_is_smaller() {
-        let plan = plan(1024, llama_7b(), 16 * GIB, false);
-
-        assert_eq!(plan.n_ctx, 1024);
-        assert_eq!(plan.kv_type, KvCacheType::Q8_0);
-    }
-
-    #[test]
-    fn gpu_offload_covers_every_layer_plus_output() {
-        let plan = plan(4096, stories_3b(), 8 * GIB, true);
-
-        assert_eq!(plan.n_gpu_layers, 29);
-    }
-
-    #[test]
-    fn initial_load_mode_pins_only_when_it_fits() {
-        assert_eq!(initial_load_mode(2 * GIB, 8 * GIB), ModelLoadMode::Mlock);
-        assert_eq!(initial_load_mode(6 * GIB, 8 * GIB), ModelLoadMode::Mmap);
-    }
-
-    #[test]
-    fn zero_memory_or_metadata_does_not_panic() {
-        let model = ModelFacts {
-            weights_bytes: 0,
-            n_layer: 0,
-            n_head: 0,
-            n_head_kv: 0,
-            n_embd: 0,
-            n_ctx_train: 0,
-        };
-        let plan = plan(8192, model, 0, false);
-
-        // A zero-sized KV shape cannot be trusted, so the request is kept
-        // rather than silently capped; the context allocation reports OOM.
-        assert_eq!(plan.n_ctx, 8192);
-        assert_eq!(plan.kv_type, KvCacheType::Q8_0);
-        assert_eq!(plan.load_mode, ModelLoadMode::Mmap);
-    }
-}

@@ -201,7 +201,7 @@ fn no_retry_left(attempts: &mut usize) -> bool {
 /// Drop the oldest non-system messages, keeping the newest one.
 ///
 /// Returns `false` when only one non-system message is left (nothing to do).
-fn trim_oldest(messages: &mut Vec<ChatMessage>) -> bool {
+pub fn trim_oldest(messages: &mut Vec<ChatMessage>) -> bool {
     let first = messages
         .iter()
         .position(|message| message.role != "system")
@@ -226,7 +226,7 @@ fn trim_oldest(messages: &mut Vec<ChatMessage>) -> bool {
 ///
 /// `Started` alone does not prove it: a retryable failure right after it still
 /// belongs to placement. Buffered frames are put back on success.
-async fn wait_for_first_frame(
+pub async fn wait_for_first_frame(
     generation: &mut Generation,
     ttft_secs: u64,
 ) -> Result<(), ChatError> {
@@ -654,163 +654,3 @@ pub async fn aggregate(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use bicycle_protocol::v1::{
-        ChatMessage, ErrorCode, GenEvent, GenStarted, RequestError, Token, WorkerMessage,
-        gen_event, worker_message,
-    };
-
-    use super::*;
-    use crate::control::nodes::worker_link::Generation;
-
-    fn started() -> WorkerMessage {
-        WorkerMessage::event(
-            "r",
-            1,
-            worker_message::Body::GenEvent(GenEvent {
-                event: Some(gen_event::Event::Started(GenStarted {
-                    model_id: "m".into(),
-                    prompt_tokens: 2,
-                    kv_reused: false,
-                })),
-            }),
-        )
-    }
-
-    fn token() -> WorkerMessage {
-        WorkerMessage::event(
-            "r",
-            2,
-            worker_message::Body::GenEvent(GenEvent {
-                event: Some(gen_event::Event::Token(Token {
-                    token_id: 1,
-                    text: "hi".into(),
-                })),
-            }),
-        )
-    }
-
-    fn error(retryable: bool) -> WorkerMessage {
-        WorkerMessage::event(
-            "r",
-            2,
-            worker_message::Body::GenEvent(GenEvent {
-                event: Some(gen_event::Event::Error(RequestError {
-                    code: ErrorCode::Internal as i32,
-                    message: "boom".into(),
-                    retryable,
-                })),
-            }),
-        )
-    }
-
-    fn overflow() -> WorkerMessage {
-        WorkerMessage::event(
-            "r",
-            2,
-            worker_message::Body::GenEvent(GenEvent {
-                event: Some(gen_event::Event::Error(RequestError {
-                    code: ErrorCode::ContextOverflow as i32,
-                    message: "context overflow".into(),
-                    retryable: false,
-                })),
-            }),
-        )
-    }
-
-    #[tokio::test]
-    async fn context_overflow_is_reported_for_trimming() {
-        let mut generation = Generation::test(vec![started(), overflow()]);
-        match wait_for_first_frame(&mut generation, 1).await {
-            Err(ChatError::Worker { code, .. }) => {
-                assert_eq!(code, ErrorCode::ContextOverflow as i32);
-            }
-            other => panic!("expected a context overflow, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn trimming_keeps_system_and_the_latest_message() {
-        let mut messages: Vec<ChatMessage> = [
-            ("system", "sys"),
-            ("user", "u1"),
-            ("assistant", "a1"),
-            ("user", "u2"),
-            ("assistant", "a2"),
-            ("user", "u3"),
-        ]
-        .into_iter()
-        .map(|(role, content)| ChatMessage {
-            role: role.into(),
-            content: content.into(),
-        })
-        .collect();
-
-        assert!(trim_oldest(&mut messages));
-        assert_eq!(messages[0].content, "sys");
-        assert_eq!(messages.last().unwrap().content, "u3");
-
-        while trim_oldest(&mut messages) {}
-        assert_eq!(messages.len(), 2, "system + newest");
-        assert_eq!(messages[1].content, "u3");
-    }
-
-    #[tokio::test]
-    async fn retryable_error_before_first_token_is_reported() {
-        let mut generation = Generation::test(vec![started(), error(true)]);
-        let err = wait_for_first_frame(&mut generation, 1).await.unwrap_err();
-        assert!(matches!(err, ChatError::Worker { .. }));
-    }
-
-    #[tokio::test]
-    async fn fatal_error_is_passed_to_the_caller() {
-        let mut generation = Generation::test(vec![error(false)]);
-        wait_for_first_frame(&mut generation, 1).await.unwrap();
-        assert!(matches!(
-            generation.next().await.unwrap().body,
-            Some(worker_message::Body::GenEvent(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn peeked_frames_are_put_back() {
-        let mut generation = Generation::test(vec![started(), token()]);
-        wait_for_first_frame(&mut generation, 1).await.unwrap();
-        for _ in 0..2 {
-            assert!(matches!(
-                generation.next().await.unwrap().body,
-                Some(worker_message::Body::GenEvent(_))
-            ));
-        }
-        assert!(generation.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn recorder_persists_a_partial_reply_once() {
-        let sessions = Arc::new(SessionStore::open_in_memory().await.unwrap());
-        let mut recorder = TurnRecorder::new(
-            sessions.clone(),
-            "s1".into(),
-            "m".into(),
-            "phone-1".into(),
-            Some("hi".into()),
-        );
-        assert!(recorder.begin().await.is_some());
-        let id = recorder
-            .finish("Hel", MessageStatus::Partial, "cancelled", None, None)
-            .await;
-        assert!(id.is_some());
-
-        let messages = sessions.messages("s1").await.unwrap();
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[1].status, MessageStatus::Partial);
-        assert_eq!(messages[1].device_id.as_deref(), Some("phone-1"));
-
-        // A later terminal event for the same turn is ignored.
-        recorder
-            .finish("Hello", MessageStatus::Complete, "stop", None, None)
-            .await;
-        assert_eq!(sessions.messages("s1").await.unwrap().len(), 2);
-    }
-}

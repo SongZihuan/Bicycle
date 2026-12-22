@@ -11,8 +11,8 @@
 
 pub mod chat_template;
 
-mod calibration;
-mod tuning;
+pub mod calibration;
+pub mod tuning;
 
 pub use calibration::ThreadCalibration;
 
@@ -298,17 +298,17 @@ pub struct LoadTuning {
 
 /// Values actually used by the last successful load, after auto resolution.
 #[derive(Debug, Clone, Copy)]
-struct ResolvedTuning {
-    auto: bool,
-    n_ctx: u32,
-    kv_type: KvCacheType,
-    load_mode: ModelLoadMode,
-    n_gpu_layers: i32,
-    n_threads: i32,
-    n_threads_batch: i32,
-    n_batch: u32,
-    n_ubatch: u32,
-    budget_bytes: u64,
+pub struct ResolvedTuning {
+    pub auto: bool,
+    pub n_ctx: u32,
+    pub kv_type: KvCacheType,
+    pub load_mode: ModelLoadMode,
+    pub n_gpu_layers: i32,
+    pub n_threads: i32,
+    pub n_threads_batch: i32,
+    pub n_batch: u32,
+    pub n_ubatch: u32,
+    pub budget_bytes: u64,
 }
 
 /// llama.cpp engine backed by a model directory.
@@ -321,7 +321,7 @@ pub struct LlamaEngine {
     model: *mut sys::llama_model,
     ctx: *mut sys::llama_context,
     vocab: *const sys::llama_vocab,
-    active: Option<String>,
+    pub active: Option<String>,
     n_ctx: u32,
     /// Tokens whose KV entries are present in the context, in order.
     cached_tokens: Vec<sys::llama_token>,
@@ -337,7 +337,7 @@ pub struct LlamaEngine {
     n_batch: u32,
     n_ubatch: u32,
     /// Parameters resolved by the last successful load (for logs/status).
-    resolved: Option<ResolvedTuning>,
+    pub resolved: Option<ResolvedTuning>,
 }
 
 // SAFETY: the engine is moved to the runner thread once and only used there;
@@ -1068,7 +1068,7 @@ impl Engine for LlamaEngine {
 ///
 /// Leaves at least one token to decode: the sampler needs logits from the
 /// last prompt token, which only a forward pass produces.
-pub(crate) fn reusable_prefix(prompt: &[sys::llama_token], cached: &[sys::llama_token]) -> usize {
+pub fn reusable_prefix(prompt: &[sys::llama_token], cached: &[sys::llama_token]) -> usize {
     let mut reuse = 0usize;
     while reuse < prompt.len() && reuse < cached.len() && prompt[reuse] == cached[reuse] {
         reuse += 1;
@@ -1083,7 +1083,7 @@ pub(crate) fn reusable_prefix(prompt: &[sys::llama_token], cached: &[sys::llama_
 ///
 /// # Safety
 /// `ctx` must be a valid context owned by the caller.
-pub(crate) unsafe fn llama_clear(ctx: *mut sys::llama_context) {
+pub unsafe fn llama_clear(ctx: *mut sys::llama_context) {
     let memory = sys::llama_get_memory(ctx);
     if !memory.is_null() {
         sys::llama_memory_clear(memory, true);
@@ -1095,7 +1095,7 @@ pub(crate) unsafe fn llama_clear(ctx: *mut sys::llama_context) {
 ///
 /// # Safety
 /// `ctx` must be a valid context owned by the caller.
-unsafe fn process_tokens(
+pub unsafe fn process_tokens(
     ctx: *mut sys::llama_context,
     tokens: &[sys::llama_token],
     start_pos: i32,
@@ -1226,7 +1226,7 @@ pub(crate) unsafe fn render_prompt(
 }
 
 /// Compile `template` once and reuse it while the text stays the same.
-fn cached_template<'a>(
+pub fn cached_template<'a>(
     cache: &'a mut Option<(String, crate::chat_template::ChatTemplate)>,
     template: &str,
 ) -> Result<&'a crate::chat_template::ChatTemplate, crate::chat_template::TemplateError> {
@@ -1458,12 +1458,12 @@ extern "C" fn abort_callback(data: *mut c_void) -> bool {
 
 /// Buffers token bytes so that only complete UTF-8 text reaches the stream.
 #[derive(Default)]
-pub(crate) struct Utf8Buffer {
+pub struct Utf8Buffer {
     pending: Vec<u8>,
 }
 
 impl Utf8Buffer {
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> String {
+    pub fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
         let mut out = String::new();
         loop {
@@ -1495,89 +1495,3 @@ impl Utf8Buffer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn utf8_buffer_joins_split_sequences() {
-        let mut buffer = Utf8Buffer::default();
-        // "你" = E4 BD A0, split across three tokens.
-        assert_eq!(buffer.push(&[0xE4]), "");
-        assert_eq!(buffer.push(&[0xBD]), "");
-        assert_eq!(buffer.push(&[0xA0]), "你");
-        assert_eq!(buffer.push(b" ok"), " ok");
-    }
-
-    #[test]
-    fn utf8_buffer_skips_invalid_bytes() {
-        let mut buffer = Utf8Buffer::default();
-        assert_eq!(buffer.push(&[0xFF, b'a']), "a");
-    }
-
-    #[test]
-    fn chat_templates_are_cached_by_text() {
-        let mut cache = None;
-        cached_template(&mut cache, "{{ bos_token }}").unwrap();
-        assert_eq!(cache.as_ref().unwrap().0, "{{ bos_token }}");
-        cached_template(&mut cache, "{{ eos_token }}").unwrap();
-        assert_eq!(cache.as_ref().unwrap().0, "{{ eos_token }}");
-        // A template that does not compile never replaces the good one.
-        assert!(cached_template(&mut cache, "{% for %}").is_err());
-        assert_eq!(cache.as_ref().unwrap().0, "{{ eos_token }}");
-    }
-
-    #[test]
-    fn resolved_tuning_is_reported_as_json() {
-        let mut engine = LlamaEngine::new("/nonexistent");
-        engine.active = Some("test-model".into());
-        engine.resolved = Some(ResolvedTuning {
-            auto: true,
-            n_ctx: 4096,
-            kv_type: KvCacheType::Q4_0,
-            load_mode: ModelLoadMode::Mlock,
-            n_gpu_layers: 0,
-            n_threads: 4,
-            n_threads_batch: 7,
-            n_batch: 1024,
-            n_ubatch: 256,
-            budget_bytes: 6 * 1024 * 1024 * 1024,
-        });
-
-        let json: serde_json::Value =
-            serde_json::from_str(&engine.resolved_tuning_json()).expect("valid JSON");
-        assert_eq!(json["model_id"], "test-model");
-        assert_eq!(json["auto"], true);
-        assert_eq!(json["n_ctx"], 4096);
-        assert_eq!(json["kv_type"], "q4_0");
-        assert_eq!(json["load_mode"], "mlock");
-        assert_eq!(json["n_threads"], 4);
-        assert_eq!(json["n_threads_batch"], 7);
-        assert_eq!(json["n_batch"], 1024);
-        assert_eq!(json["n_ubatch"], 256);
-        assert_eq!(json["budget_bytes"], 6u64 * 1024 * 1024 * 1024);
-    }
-
-    #[test]
-    fn resolved_tuning_is_empty_before_load() {
-        let engine = LlamaEngine::new("/nonexistent");
-        assert!(engine.resolved_tuning_json().is_empty());
-    }
-
-    #[test]
-    fn reusable_prefix_keeps_one_token_to_decode() {
-        assert_eq!(reusable_prefix(&[1, 2, 3], &[]), 0, "cold cache");
-        assert_eq!(reusable_prefix(&[1, 2, 3], &[1, 2]), 2, "cache is a prefix");
-        assert_eq!(
-            reusable_prefix(&[1, 9], &[1, 2, 3]),
-            1,
-            "stops at a mismatch"
-        );
-        assert_eq!(
-            reusable_prefix(&[1, 2, 3], &[1, 2, 3, 4]),
-            2,
-            "full match still decodes the last token"
-        );
-        assert_eq!(reusable_prefix(&[7], &[7]), 0, "single token");
-    }
-}

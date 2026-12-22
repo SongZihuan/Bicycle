@@ -107,7 +107,7 @@ fn pairing_view(state: &AppState) -> PairingView {
         pair_url,
         secret,
         expires_unix,
-        now_unix: crate::control::access::pairing::now_unix(),
+        now_unix: bicycle_protocol::time::now_unix(),
     }
 }
 
@@ -144,32 +144,3 @@ fn qr_svg(text: &str) -> String {
     svg
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bicycle_protocol::{pairing::PairingPayload, version::PROTOCOL_VERSION};
-
-    #[test]
-    fn qr_svg_renders_modules() {
-        let svg = qr_svg(r#"{"hello":"world"}"#);
-        assert!(svg.starts_with("<svg"));
-        assert!(svg.ends_with("</svg>"));
-        assert!(svg.contains("<rect"));
-    }
-
-    #[test]
-    fn pairing_payload_roundtrips_through_the_scanner() {
-        let payload = PairingPayload {
-            v: PROTOCOL_VERSION,
-            router_id: "id".into(),
-            router_name: "PC".into(),
-            host: "192.168.1.10".into(),
-            port: 8444,
-            token: "a".repeat(64),
-            fingerprint: None,
-        };
-        let qr = payload.to_qr_string();
-        assert_eq!(PairingPayload::from_qr_string(&qr).unwrap(), payload);
-        assert!(qr_svg(&qr).len() > 100);
-    }
-}

@@ -15,4 +15,4 @@ pub use access::{api_keys, pairing};
 pub use models::{downloader, repo};
 #[cfg(feature = "local-worker")]
 pub use nodes::local_worker;
-pub use nodes::{discovery, registry, scheduler, worker_link};
+pub use nodes::{discovery, model_pull, registry, scheduler, worker_link};

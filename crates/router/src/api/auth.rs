@@ -93,7 +93,7 @@ fn provided_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.to_str().ok())
 }
 
-pub(crate) fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), RouterError> {
+pub fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), RouterError> {
     let expected = &state.pairing.identity().token;
     let provided = headers
         .get(header::AUTHORIZATION)

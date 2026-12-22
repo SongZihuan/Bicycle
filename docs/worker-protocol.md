@@ -80,7 +80,7 @@
 | W1 | **worker 主动拨号，router 是服务端** | 二维码/Token/注册表都在 PC；手机处于 NAT 与休眠下不适合监听入站 |
 | W2 | **单条双向流 `Connect` 多路复用所有请求** | router 需要主动下发，worker 需要主动上报；重连只需一次握手 |
 | W3 | tonic gRPC over HTTP/2 + rustls TLS；UI 侧继续 axum + SSE | 二进制流式、强类型、与现有 axum 共存 |
-| W4 | **router 生成 `request_id`**（128-bit 随机 hex），所有帧携带 | 幂等、取消、去重、日志关联 |
+| W4 | **router 生成 `request_id`**（UUID v4 字符串），所有帧携带 | 幂等、取消、去重、日志关联 |
 | W5 | **分词与聊天模板在 worker** | tokenizer 在 GGUF 内；router 不引入 tokenizer 依赖 |
 | W6 | **router 持久化会话历史（SQLite），worker 只持有临时 KV** | 手机随时可能被杀；KV 只是缓存 |
 | W7 | **模型文件走独立 HTTPS Range 下载** | 断点续传复用现有文件服务，不把 GB 级数据塞进控制流 |

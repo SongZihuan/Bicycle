@@ -68,13 +68,7 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// Certificate fingerprint: `sha256:<64 lowercase hex>`.
 pub fn fingerprint(der: &[u8]) -> String {
     let digest = Sha256::digest(der);
-    let mut out = String::with_capacity(7 + digest.len() * 2);
-    out.push_str("sha256:");
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    format!("sha256:{}", hex::encode(digest))
 }
 
 /// Router certificate and key, generated on first run and then reused.
@@ -168,7 +162,7 @@ pub fn pinned_client_config(pinned: &str) -> Result<ClientConfig, TlsError> {
     Ok(config)
 }
 
-fn certs_from_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+pub fn certs_from_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
     Ok(CertificateDer::pem_slice_iter(pem.as_bytes()).collect::<Result<Vec<_>, _>>()?)
 }
 
@@ -259,63 +253,3 @@ pub enum TlsError {
     InvalidFingerprint(String),
 }
 
-#[cfg(test)]
-mod tests {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    use super::*;
-    use crate::pairing::is_valid_fingerprint;
-
-    fn temp_dir(name: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("bicycle-tls-{name}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn provider_is_installed() {
-        install_crypto_provider();
-        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
-    }
-
-    #[test]
-    fn identity_persists_and_fingerprint_is_stable() {
-        let dir = temp_dir("identity");
-        let first = TlsIdentity::load_or_create(&dir).unwrap();
-        assert!(is_valid_fingerprint(&first.fingerprint));
-        assert!(first.server_config().is_ok());
-
-        let second = TlsIdentity::load_or_create(&dir).unwrap();
-        assert_eq!(first.fingerprint, second.fingerprint);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn pinned_verifier_accepts_only_the_matching_certificate() {
-        let identity = TlsIdentity::generate().unwrap();
-        let cert = certs_from_pem(&identity.cert_pem).unwrap().remove(0);
-        let name = ServerName::try_from("bicycle-router").unwrap();
-        let now = UnixTime::since_unix_epoch(Duration::from_secs(0));
-
-        let good = FingerprintVerifier::new(&identity.fingerprint).unwrap();
-        good.verify_server_cert(&cert, &[], &name, &[], now)
-            .unwrap();
-
-        let other = TlsIdentity::generate().unwrap();
-        let bad = FingerprintVerifier::new(&other.fingerprint).unwrap();
-        assert!(bad.verify_server_cert(&cert, &[], &name, &[], now).is_err());
-    }
-
-    #[test]
-    fn rejects_malformed_fingerprint() {
-        assert!(matches!(
-            FingerprintVerifier::new("md5:00"),
-            Err(TlsError::InvalidFingerprint(_))
-        ));
-    }
-}

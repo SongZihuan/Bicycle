@@ -35,27 +35,3 @@ pub fn key(logo: Option<&str>, family: Option<&str>) -> &'static str {
     }
     "generic"
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_mark_is_an_svg() {
-        for key in KEYS.iter().copied().chain(["generic", "unknown"]) {
-            let svg = builtin(key);
-            assert!(svg.starts_with("<svg"), "{key}");
-            assert!(svg.contains("viewBox"), "{key}");
-        }
-    }
-
-    #[test]
-    fn family_selects_a_mark() {
-        assert_eq!(key(None, Some("qwen2.5")), "qwen");
-        assert_eq!(key(None, Some("llama3.2")), "llama");
-        assert_eq!(key(None, Some("embeddinggemma")), "gemma");
-        assert_eq!(key(None, Some("nomic-embed")), "nomic");
-        assert_eq!(key(Some("bge"), None), "bge");
-        assert_eq!(key(None, None), "generic");
-    }
-}

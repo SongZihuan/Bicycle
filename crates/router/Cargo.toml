@@ -36,6 +36,7 @@ toml = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
 hyper-util = { workspace = true, features = ["server-auto", "service"] }
+hex = { workspace = true }
 tokio-rustls = { workspace = true }
 tonic = { workspace = true, features = ["tls-ring"] }
 tracing = { workspace = true }

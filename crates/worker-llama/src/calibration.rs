@@ -33,11 +33,11 @@ pub struct ThreadCalibration {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Measurement {
-    threads: i32,
-    batch: i32,
-    decode_tps: f64,
-    prefill_tps: f64,
+pub struct Measurement {
+    pub threads: i32,
+    pub batch: i32,
+    pub decode_tps: f64,
+    pub prefill_tps: f64,
 }
 
 impl LlamaEngine {
@@ -174,7 +174,7 @@ impl LlamaEngine {
     }
 }
 
-fn rate(tokens: usize, secs: f64) -> f64 {
+pub fn rate(tokens: usize, secs: f64) -> f64 {
     if secs > 0.0 {
         tokens as f64 / secs
     } else {
@@ -183,7 +183,7 @@ fn rate(tokens: usize, secs: f64) -> f64 {
 }
 
 /// Thread counts worth timing for decoding.
-fn thread_candidates(cores: usize, big: usize) -> Vec<i32> {
+pub fn thread_candidates(cores: usize, big: usize) -> Vec<i32> {
     let cores = cores.max(1);
     let big = big.clamp(1, cores);
     let mut values = vec![
@@ -216,7 +216,7 @@ fn batch_candidates(cores: usize, big: usize) -> Vec<i32> {
         .collect()
 }
 
-fn candidates(mut values: Vec<i32>, current: i32) -> Vec<i32> {
+pub fn candidates(mut values: Vec<i32>, current: i32) -> Vec<i32> {
     if current >= 1 && !values.contains(&current) {
         values.push(current);
         values.sort_unstable();
@@ -224,7 +224,7 @@ fn candidates(mut values: Vec<i32>, current: i32) -> Vec<i32> {
     values
 }
 
-fn pick_decode(candidates: &[Measurement], baseline: i32) -> Option<Measurement> {
+pub fn pick_decode(candidates: &[Measurement], baseline: i32) -> Option<Measurement> {
     pick_best(
         candidates,
         baseline,
@@ -234,7 +234,7 @@ fn pick_decode(candidates: &[Measurement], baseline: i32) -> Option<Measurement>
     )
 }
 
-fn pick_batch(candidates: &[Measurement], baseline: i32) -> Option<Measurement> {
+pub fn pick_batch(candidates: &[Measurement], baseline: i32) -> Option<Measurement> {
     pick_best(
         candidates,
         baseline,
@@ -264,47 +264,3 @@ fn pick_best(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn measurement(threads: i32, batch: i32, decode: f64, prefill: f64) -> Measurement {
-        Measurement {
-            threads,
-            batch,
-            decode_tps: decode,
-            prefill_tps: prefill,
-        }
-    }
-
-    #[test]
-    fn candidates_include_the_current_value_and_stay_in_range() {
-        let values = candidates(thread_candidates(8, 4), 2);
-        assert_eq!(values, vec![2, 3, 4, 5, 7, 8]);
-        assert!(values.iter().all(|n| (1..=8).contains(n)));
-    }
-
-    #[test]
-    fn decode_keeps_the_baseline_without_a_meaningful_gain() {
-        let values = [measurement(4, 7, 10.0, 50.0), measurement(5, 7, 10.2, 50.0)];
-        assert_eq!(pick_decode(&values, 4).expect("baseline").threads, 4);
-    }
-
-    #[test]
-    fn decode_takes_a_clear_improvement() {
-        let values = [measurement(4, 7, 10.0, 50.0), measurement(5, 7, 11.0, 50.0)];
-        assert_eq!(pick_decode(&values, 4).expect("improved").threads, 5);
-    }
-
-    #[test]
-    fn batch_chooses_by_prefill_speed() {
-        let values = [measurement(4, 7, 11.0, 50.0), measurement(4, 6, 10.0, 60.0)];
-        assert_eq!(pick_batch(&values, 7).expect("improved").batch, 6);
-    }
-
-    #[test]
-    fn zero_timings_do_not_divide_by_zero() {
-        assert_eq!(rate(8, 0.0), 0.0);
-        assert_eq!(rate(8, 2.0), 4.0);
-    }
-}

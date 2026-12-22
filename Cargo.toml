@@ -23,6 +23,7 @@ anyhow = "1"
 async-openai = { version = "0.43.0", default-features = false }
 axum = "0.8"
 base64 = "0.22"
+hex = "0.4.3"
 jiff = "1"
 bicycle-protocol = { path = "crates/protocol" }
 bicycle-router = { path = "crates/router" }
@@ -31,8 +32,9 @@ rand = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "time", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "1.2.3"

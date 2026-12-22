@@ -15,10 +15,7 @@ use crate::{
     control::repo::ModelRepository,
     control::scheduler::Scheduler,
     control::worker_link::ConnectionManager,
-    conversations::{
-        service::ConversationContext,
-        store::{SessionRuntimes, SessionStore},
-    },
+    conversations::{service::ConversationContext, service::SessionRuntimes, store::SessionStore},
     inference::InferenceContext,
     kb::{KbStore, service::KbContext},
 };
