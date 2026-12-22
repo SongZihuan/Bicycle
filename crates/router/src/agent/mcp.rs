@@ -37,6 +37,8 @@ pub const TOOL_PREFIX: &str = "mcp";
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper bound on `tools/list` pages so a looping `nextCursor` cannot hang startup.
+const MAX_LIST_PAGES: usize = 16;
 
 type Pending = BTreeMap<u64, oneshot::Sender<Result<Value, McpError>>>;
 
@@ -213,10 +215,15 @@ impl McpServer {
         let stderr = child.stderr.take().ok_or(McpError::MissingPipe("stderr"))?;
 
         let pending: Arc<Mutex<Pending>> = Arc::new(Mutex::new(BTreeMap::new()));
-        let reader = tokio::spawn(read_loop(BufReader::new(stdout), pending.clone()));
+        let stdin = Arc::new(Mutex::new(stdin));
+        let reader = tokio::spawn(read_loop(
+            BufReader::new(stdout),
+            stdin.clone(),
+            pending.clone(),
+        ));
         let stderr = tokio::spawn(stderr_loop(name.to_owned(), BufReader::new(stderr)));
         let connection = Connection {
-            stdin: Mutex::new(stdin),
+            stdin,
             pending,
             next_id: AtomicU64::new(1),
         };
@@ -239,36 +246,50 @@ impl McpServer {
             .notify("notifications/initialized", json!({}))
             .await?;
 
-        let listed = connection
-            .request("tools/list", json!({}), INIT_TIMEOUT)
-            .await?;
-        let tools = listed
-            .get("tools")
-            .and_then(Value::as_array)
-            .map(|tools| {
-                tools
-                    .iter()
-                    .filter_map(|tool| {
-                        let tool_name = tool.get("name").and_then(Value::as_str)?;
-                        Some((
-                            ToolSpec {
-                                name: format!("{TOOL_PREFIX}__{name}__{tool_name}"),
-                                description: tool
-                                    .get("description")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
-                                parameters: tool
-                                    .get("inputSchema")
-                                    .cloned()
-                                    .unwrap_or_else(|| json!({ "type": "object" })),
-                            },
-                            tool_name.to_owned(),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut tools: Vec<(ToolSpec, String)> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_LIST_PAGES {
+            let params = match &cursor {
+                Some(cursor) => json!({ "cursor": cursor }),
+                None => json!({}),
+            };
+            let listed = connection
+                .request("tools/list", params, INIT_TIMEOUT)
+                .await?;
+            if let Some(items) = listed.get("tools").and_then(Value::as_array) {
+                for tool in items {
+                    let Some(tool_name) = tool
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                    else {
+                        continue;
+                    };
+                    let spec = ToolSpec {
+                        name: format!("{TOOL_PREFIX}__{name}__{tool_name}"),
+                        description: tool
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        parameters: tool
+                            .get("inputSchema")
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "type": "object" })),
+                    };
+                    if !tools.iter().any(|(existing, _)| existing.name == spec.name) {
+                        tools.push((spec, tool_name.to_owned()));
+                    }
+                }
+            }
+            cursor = listed
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
 
         Ok(Self {
             name: name.to_owned(),
@@ -284,7 +305,7 @@ impl McpServer {
 /// JSON-RPC channel of one server.
 #[derive(Debug)]
 struct Connection {
-    stdin: Mutex<ChildStdin>,
+    stdin: SharedStdin,
     pending: Arc<Mutex<Pending>>,
     next_id: AtomicU64,
 }
@@ -328,13 +349,20 @@ impl Connection {
     }
 
     async fn send(&self, message: &Value) -> Result<(), McpError> {
-        let mut line = message.to_string();
-        line.push('\n');
-        let mut stdin = self.stdin.lock().await;
-        stdin.write_all(line.as_bytes()).await?;
-        stdin.flush().await?;
-        Ok(())
+        write_json(&self.stdin, message).await
     }
+}
+
+type SharedStdin = Arc<Mutex<ChildStdin>>;
+
+/// Serialize and write one JSON-RPC line under the stdin lock.
+async fn write_json(stdin: &SharedStdin, message: &Value) -> Result<(), McpError> {
+    let mut line = message.to_string();
+    line.push('\n');
+    let mut writer = stdin.lock().await;
+    writer.write_all(line.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 /// Convert a JSON-RPC error object into a structured error.
@@ -349,14 +377,40 @@ fn rpc_error(value: &Value) -> McpError {
 }
 
 /// Resolve responses by id until the server's stdout closes.
-async fn read_loop(stdout: BufReader<ChildStdout>, pending: Arc<Mutex<Pending>>) {
+///
+/// Server-initiated `ping` requests are answered and other unsupported
+/// server requests get `-32601` (never ignored, or the server blocks waiting
+/// for a reply); notifications need no response.
+async fn read_loop(
+    stdout: BufReader<ChildStdout>,
+    stdin: SharedStdin,
+    pending: Arc<Mutex<Pending>>,
+) {
     let mut lines = stdout.lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        // Server-initiated requests and notifications are ignored in this
-        // version; only responses carry an id we are waiting on.
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            if let Some(id) = message.get("id").filter(|id| !id.is_null()) {
+                let response = if method == "ping" {
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("unsupported method {method:?}"),
+                        },
+                    })
+                };
+                if write_json(&stdin, &response).await.is_err() {
+                    break;
+                }
+            }
+            continue;
+        }
         let Some(id) = message.get("id").and_then(Value::as_u64) else {
             continue;
         };
@@ -404,8 +458,7 @@ mod tests {
     use super::content_text;
     use super::rpc_error;
     use super::*;
-    use crate::config::McpConfig;
-    use crate::config::McpServerConfig;
+    use crate::config::{McpConfig, McpServerConfig};
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -441,30 +494,39 @@ mod tests {
         assert!(manager.call("mcp__fake__echo", &json!({})).await.is_none());
     }
 
-    /// A throwaway stdio MCP server: `initialize`, `tools/list`, `tools/call`.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn stdio_server_tools_are_registered_and_called() {
+    fn fake_server_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "bicycle-mcp-{}-{}",
+            "bicycle-mcp-{tag}-{}-{}",
             std::process::id(),
             bicycle_protocol::session::new_request_id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_server_tools_are_registered_and_called() {
+        let dir = fake_server_dir("basic");
         let script = dir.join("fake-mcp.sh");
         std::fs::write(
-                &script,
-                r#"#!/bin/sh
+            &script,
+            r#"#!/bin/sh
+id_of() { echo "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
 while IFS= read -r line; do
+  id=$(id_of "$line")
   case "$line" in
-    *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}' ;;
-    *'"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"echo back","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}' ;;
-    *'"tools/call"'*) echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"echo: hi"}],"isError":false}}' ;;
+    *'"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}" ;;
+    *'"tools/list"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo back\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}}" ;;
+    *'"tools/call"'*)
+      val=$(echo "$line" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"echo: $val\"}],\"isError\":false}}" ;;
   esac
 done
 "#,
-            )
-            .unwrap();
+        )
+        .unwrap();
 
         let manager = McpManager::connect(&config("sh", &[script.to_str().unwrap()])).await;
         let specs = manager.tool_specs();
@@ -478,6 +540,168 @@ done
             .expect("tool is registered");
         assert_eq!(result.unwrap(), "echo: hi");
 
+        drop(manager);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn server_pagination_and_incoming_requests_are_handled() {
+        let dir = fake_server_dir("pages");
+        let script = dir.join("fake-mcp.sh");
+        let log = dir.join("replies.log");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+id_of() { echo "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":'*)
+      id=$(id_of "$line")
+      case "$line" in
+        *'"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}" ;;
+        *'"notifications/initialized"'*)
+          printf '%s\n' '{"jsonrpc":"2.0","id":999,"method":"ping"}' '{"jsonrpc":"2.0","id":1000,"method":"roots/list"}' ;;
+        *'"tools/list"'*)
+          case "$line" in
+            *'"cursor":"page-2"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"beta\",\"description\":\"b\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"\",\"description\":\"empty\"},{\"name\":\"alpha\",\"description\":\"dup\"}]}}" ;;
+            *) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"alpha\",\"description\":\"a\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"page-2\"}}" ;;
+          esac ;;
+      esac ;;
+    *)
+      printf '%s\n' "$line" >> "$FAKE_LOG" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = config("sh", &[script.to_str().unwrap()]);
+        cfg.servers
+            .get_mut("fake")
+            .unwrap()
+            .env
+            .insert("FAKE_LOG".into(), log.to_str().unwrap().to_owned());
+
+        let manager = McpManager::connect(&cfg).await;
+        let specs = manager.tool_specs();
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["mcp__fake__alpha", "mcp__fake__beta"],
+            "{specs:?}"
+        );
+
+        let mut replies = String::new();
+        for _ in 0..50 {
+            replies = std::fs::read_to_string(&log).unwrap_or_default();
+            if replies.contains("\"id\":999") && replies.contains("-32601") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let parsed: Vec<Value> = replies
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let pong = parsed.iter().find(|v| v.get("id") == Some(&json!(999)));
+        assert_eq!(
+            pong.and_then(|v| v.get("result")),
+            Some(&json!({})),
+            "{replies}"
+        );
+        let rejected = parsed.iter().find(|v| v.get("id") == Some(&json!(1000)));
+        assert_eq!(
+            rejected
+                .and_then(|v| v.get("error"))
+                .and_then(|e| e.get("code")),
+            Some(&json!(-32601)),
+            "{replies}"
+        );
+
+        drop(manager);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_calls_errors_and_disconnects_are_isolated() {
+        let dir = fake_server_dir("concurrent");
+        let script = dir.join("fake-mcp.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+id_of() { echo "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+first_id=""
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      id=$(id_of "$line")
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}" ;;
+    *'"tools/list"'*)
+      id=$(id_of "$line")
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"e\",\"inputSchema\":{\"type\":\"object\"}}]}}" ;;
+    *'"tools/call"'*)
+      id=$(id_of "$line")
+      val=$(echo "$line" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
+      case "$val" in
+        close) exit 0 ;;
+        tool_fail) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"权限不足\"}],\"isError\":true}}" ;;
+        rpc_fail) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32001,\"message\":\"bad input\"}}" ;;
+        alpha) first_id="$id" ;;
+        beta)
+          echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"got:beta\"}]}}"
+          if [ -n "$first_id" ]; then
+            echo "{\"jsonrpc\":\"2.0\",\"id\":$first_id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"got:alpha\"}]}}"
+            first_id=""
+          fi ;;
+        *) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"got:$val\"}]}}" ;;
+      esac ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+
+        let manager = McpManager::connect(&config("sh", &[script.to_str().unwrap()])).await;
+        let arg_a = json!({ "text": "alpha" });
+        let arg_b = json!({ "text": "beta" });
+        let (a, b) = tokio::join!(
+            manager.call("mcp__fake__echo", &arg_a),
+            manager.call("mcp__fake__echo", &arg_b),
+        );
+        assert_eq!(a.unwrap().unwrap(), "got:alpha");
+        assert_eq!(b.unwrap().unwrap(), "got:beta");
+
+        let tool_err = manager
+            .call("mcp__fake__echo", &json!({ "text": "tool_fail" }))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(tool_err, McpError::ToolFailed(ref text) if text == "权限不足"));
+
+        let rpc_err = manager
+            .call("mcp__fake__echo", &json!({ "text": "rpc_fail" }))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            rpc_err,
+            McpError::Rpc { code: -32001, ref message } if message == "bad input"
+        ));
+
+        let closed = timeout(Duration::from_secs(5), async {
+            manager
+                .call("mcp__fake__echo", &json!({ "text": "close" }))
+                .await
+        })
+        .await
+        .expect("must not hang until CALL_TIMEOUT")
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(closed, McpError::Closed));
+
+        drop(manager);
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -21,6 +21,17 @@ pub enum AuditError {
     Migrate(#[from] sqlx::migrate::MigrateError),
 }
 
+/// New execution to append to the log.
+#[derive(Debug, Clone, Copy)]
+pub struct NewAuditEntry<'a> {
+    pub tool: &'a str,
+    pub arguments: &'a str,
+    pub ok: bool,
+    pub outcome: &'a str,
+    pub elapsed_ms: i64,
+    pub session_id: Option<&'a str>,
+}
+
 /// One recorded tool execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct AuditEntry {
@@ -55,27 +66,18 @@ impl AuditLog {
     }
 
     /// Append one execution; returns its row id.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn record(
-        &self,
-        tool: &str,
-        arguments: &str,
-        ok: bool,
-        outcome: &str,
-        elapsed_ms: i64,
-        session_id: Option<&str>,
-    ) -> Result<i64, AuditError> {
+    pub async fn record(&self, entry: &NewAuditEntry<'_>) -> Result<i64, AuditError> {
         let inserted = sqlx::query(
             "INSERT INTO tool_audit
                  (tool, arguments, ok, outcome, elapsed_ms, session_id, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
-        .bind(tool)
-        .bind(truncate(arguments, MAX_OUTCOME_CHARS))
-        .bind(ok as i64)
-        .bind(truncate(outcome, MAX_OUTCOME_CHARS))
-        .bind(elapsed_ms)
-        .bind(session_id)
+        .bind(entry.tool)
+        .bind(truncate(entry.arguments, MAX_OUTCOME_CHARS))
+        .bind(entry.ok as i64)
+        .bind(truncate(entry.outcome, MAX_OUTCOME_CHARS))
+        .bind(entry.elapsed_ms)
+        .bind(entry.session_id)
         .bind(bicycle_protocol::time::now_unix_ms())
         .execute(&self.pool)
         .await?;
@@ -96,40 +98,75 @@ impl AuditLog {
 }
 
 fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
+    match text.char_indices().nth(max) {
+        None => text.to_owned(),
+        Some((byte_end, _)) => {
+            let mut out = String::with_capacity(byte_end + '…'.len_utf8());
+            out.push_str(&text[..byte_end]);
+            out.push('…');
+            out
+        }
     }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn entry<'a>(
+        tool: &'a str,
+        arguments: &'a str,
+        ok: bool,
+        outcome: &'a str,
+        session_id: Option<&'a str>,
+    ) -> NewAuditEntry<'a> {
+        NewAuditEntry {
+            tool,
+            arguments,
+            ok,
+            outcome,
+            elapsed_ms: 12,
+            session_id,
+        }
+    }
+
     #[tokio::test]
     async fn entries_are_recorded_newest_first_and_truncated() {
         let log = AuditLog::open_in_memory().await.unwrap();
         let long = "字".repeat(MAX_OUTCOME_CHARS + 10);
-        log.record("read_file", r#"{"path":"a"}"#, true, "内容", 12, Some("s1"))
-            .await
-            .unwrap();
-        log.record("kb_search", "{}", false, &long, 34, None)
+        log.record(&entry(
+            "read_file",
+            r#"{"path":"a"}"#,
+            true,
+            "内容",
+            Some("s1"),
+        ))
+        .await
+        .unwrap();
+        log.record(&entry("kb_search", &long, false, &long, None))
             .await
             .unwrap();
 
         let entries = log.list(10, 0).await.unwrap();
         assert_eq!(entries.len(), 2);
-        // Newest first.
         assert_eq!(entries[0].tool, "kb_search");
         assert!(!entries[0].ok);
         assert_eq!(entries[0].outcome.chars().count(), MAX_OUTCOME_CHARS + 1);
+        assert_eq!(
+            entries[0].arguments.chars().count(),
+            MAX_OUTCOME_CHARS + 1,
+            "arguments are capped too"
+        );
         assert_eq!(entries[1].tool, "read_file");
         assert!(entries[1].ok);
         assert_eq!(entries[1].session_id.as_deref(), Some("s1"));
 
         assert_eq!(log.list(1, 1).await.unwrap()[0].tool, "read_file");
+        assert_eq!(
+            log.list(0, 0).await.unwrap().len(),
+            1,
+            "limit clamps to at least 1"
+        );
     }
 
     #[tokio::test]
@@ -138,7 +175,7 @@ mod tests {
             .await
             .unwrap();
         let log = AuditLog::from_pool(store.pool());
-        log.record("read_file", "{}", true, "ok", 3, Some("s1"))
+        log.record(&entry("read_file", "{}", true, "ok", Some("s1")))
             .await
             .unwrap();
         let session = store.create("m", "t").await.unwrap();

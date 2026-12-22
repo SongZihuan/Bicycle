@@ -50,3 +50,47 @@ pub fn prepend_protocol(messages: &mut Vec<bicycle_protocol::v1::ChatMessage>, s
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bicycle_protocol::v1::ChatMessage;
+    use serde_json::json;
+
+    fn spec(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.to_owned(),
+            description: "desc".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    #[test]
+    fn prepend_protocol_merges_leading_system_or_inserts_one() {
+        let specs = vec![spec("read_file")];
+        let mut with_system = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "原有规则".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            },
+        ];
+        prepend_protocol(&mut with_system, &specs);
+        assert_eq!(with_system.len(), 2);
+        assert!(with_system[0].content.starts_with("【工具调用协议】"));
+        assert!(with_system[0].content.contains("read_file"));
+        assert!(with_system[0].content.ends_with("原有规则"));
+
+        let mut without_system = vec![ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+        prepend_protocol(&mut without_system, &specs);
+        assert_eq!(without_system.len(), 2);
+        assert_eq!(without_system[0].role, "system");
+        assert_eq!(without_system[1].content, "hi");
+    }
+}

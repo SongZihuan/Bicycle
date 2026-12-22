@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{install_repo_model, wait_for};
+use common::{ScriptedEngine, install_repo_model, wait_for};
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -27,7 +27,7 @@ use bicycle_router::{
     http::{AppState, build_router},
 };
 use bicycle_worker_core::{
-    engine::MockEngine,
+    engine::{Engine, MockEngine},
     session::{Session, SessionConfig},
 };
 use serde_json::{Value, json};
@@ -96,6 +96,10 @@ struct Fixture {
 
 /// Boot a router with one loopback worker whose engine replays `reply`.
 async fn fixture(name: &str, reply: &[&str]) -> Fixture {
+    fixture_with_engine(name, MockEngine::new(reply.iter().copied())).await
+}
+
+async fn fixture_with_engine(name: &str, engine: impl Engine + 'static) -> Fixture {
     let dir = temp_dir(name);
     let repo_root = dir.join("repo");
     install_repo_model(&repo_root, MODEL);
@@ -123,10 +127,7 @@ async fn fixture(name: &str, reply: &[&str]) -> Fixture {
     let mut session_config = SessionConfig::new(format!("http://{addr}"), "phone-1", "", "Pixel");
     session_config.pairing_secret = pairing_secret;
     session_config.installed_models = vec![MODEL.into()];
-    let session = Session::new(
-        session_config,
-        Box::new(MockEngine::new(reply.iter().copied())),
-    );
+    let session = Session::new(session_config, Box::new(engine));
     let _worker = tokio::spawn(session.run());
 
     wait_for(|| async { connections.is_online("phone-1").await }).await;
@@ -343,11 +344,12 @@ async fn auto_execute_hands_back_the_last_tool_call() {
         "read_file"
     );
 
-    // Every executed round is in the durable audit trail.
+    // Rounds 0..3 executed and are audited; the 4th call is handed back
+    // unexecuted so the client never repeats a tool the router already ran.
     let (status, entries) = get_control(&app, "/control/audit", &control_token).await;
     assert_eq!(status, StatusCode::OK, "{entries}");
     let entries = entries.as_array().unwrap();
-    assert_eq!(entries.len(), 4, "{entries:?}");
+    assert_eq!(entries.len(), 3, "{entries:?}");
     assert!(
         entries
             .iter()
@@ -355,8 +357,8 @@ async fn auto_execute_hands_back_the_last_tool_call() {
     );
     assert!(entries[0]["outcome"].as_str().unwrap().contains("年假"));
 
-    // Streaming is not supported with router-side execution.
-    let (status, _) = post(
+    // Streaming replays the handed-back last call as buffered SSE too.
+    let (status, body) = post(
         &app,
         "/v1/chat/completions",
         json!({
@@ -368,7 +370,120 @@ async fn auto_execute_hands_back_the_last_tool_call() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(r#""tool_calls""#), "{body}");
+    assert!(body.contains(r#""finish_reason":"tool_calls""#), "{body}");
+    assert!(body.trim_end().ends_with("[DONE]"), "{body}");
+    let chunks = parse_sse_chunks(&body);
+    assert_eq!(chunks.len(), 3, "role + tool_calls + finish: {body}");
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Parse SSE `data:` payloads into OpenAI chunks and assert `[DONE]` terminates.
+fn parse_sse_chunks(body: &str) -> Vec<bicycle_protocol::openai::ChatCompletionChunk> {
+    let mut chunks = Vec::new();
+    let mut done = false;
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            done = true;
+        } else {
+            assert!(!done, "chunk after [DONE]: {data}");
+            chunks.push(serde_json::from_str(data).expect("valid ChatCompletionChunk JSON"));
+        }
+    }
+    assert!(done, "stream must end with [DONE]: {body}");
+    chunks
+}
+
+#[tokio::test]
+async fn auto_execute_stream_replays_final_answer_with_usage() {
+    let Fixture {
+        app,
+        dir,
+        control_token,
+    } = fixture_with_engine(
+        "auto-stream-final",
+        ScriptedEngine::new(&[
+            r#"{"action":"tool","name":"read_file","arguments":{"path":"notes.txt"}}"#,
+            r#"{"action":"final","content":"读完了，年假 10 天。"}"#,
+        ]),
+    )
+    .await;
+    std::fs::create_dir_all(dir.join("workspace")).unwrap();
+    std::fs::write(dir.join("workspace").join("notes.txt"), "年假 10 天").unwrap();
+
+    let (status, body) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "读一下 notes.txt" }],
+            "tools": read_file_tool(),
+            "auto_execute_tools": true,
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let chunks = parse_sse_chunks(&body);
+    assert_eq!(chunks.len(), 4, "role + content + finish + usage: {body}");
+    assert_eq!(
+        chunks[0].choices[0].delta.role,
+        Some(bicycle_protocol::openai::Role::Assistant)
+    );
+    assert_eq!(
+        chunks[1].choices[0].delta.content.as_deref(),
+        Some("读完了，年假 10 天。")
+    );
+    assert_eq!(
+        chunks[2].choices[0].finish_reason,
+        Some(bicycle_protocol::openai::FinishReason::Stop)
+    );
+    assert!(chunks[3].choices.is_empty());
+    let usage = chunks[3].usage.expect("final usage chunk");
+    assert!(usage.prompt_tokens > 0 && usage.completion_tokens > 0);
+    assert_eq!(
+        usage.total_tokens,
+        usage.prompt_tokens + usage.completion_tokens
+    );
+
+    // The envelope JSON never leaks, and only the tool round is audited.
+    assert!(!body.contains(r#""action""#), "{body}");
+    let (status, entries) = get_control(&app, "/control/audit", &control_token).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn auto_execute_stream_returns_http_error_when_loop_fails() {
+    let engine = MockEngine::new(["unused"]).failing("worker exploded");
+    let Fixture { app, dir, .. } = fixture_with_engine("auto-stream-fail", engine).await;
+
+    let (status, body) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": read_file_tool(),
+            "auto_execute_tools": true,
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let error: Value = serde_json::from_str(&body).expect("JSON error body, not SSE");
+    assert!(error["error"]["message"].is_string(), "{error}");
+    assert!(!body.contains("data:"), "{body}");
 
     std::fs::remove_dir_all(dir).ok();
 }

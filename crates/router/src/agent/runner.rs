@@ -1,38 +1,87 @@
-//! Router-side agent loop.
+//! Router-side agent loop, decoupled from router state via [`AgentHost`].
 //!
 //! When a client asks the router to execute tools itself
-//! (`auto_execute_tools: true`), the router generates one envelope at a time,
-//! runs the requested tool, feeds the result back and repeats until the model
-//! answers (or the round budget is spent). Every execution is audited under
-//! the `bicycle::audit` tracing target.
+//! (`auto_execute_tools: true`), the loop generates one envelope at a time,
+//! checks [`ToolPolicy`], executes known tools through the host, feeds the
+//! result back and repeats until the model answers (or the round budget is
+//! spent). On the last allowed round a requested tool call is handed back to
+//! the caller **unexecuted** so a side-effecting tool never runs twice.
 //!
-//! Router-side tools are deliberately small and sandboxed:
-//!
-//! - `read_file`: reads inside `<data_dir>/workspace` only;
-//! - `kb_search`: embeds the query on a worker and searches a KB collection.
+//! Every attempted execution (including refused and unknown tools) is passed
+//! to [`AgentHost::audit`]; a failing audit sink never fails the run.
 
 use std::{
+    future::{Future, ready},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use bicycle_protocol::{
-    openai::{FinishReason, ToolCall, Usage},
+    openai::{FinishReason, Stop, ToolCall, Usage},
     v1::{ChatMessage, GenerateRequest},
 };
 use serde_json::Value;
 
 use crate::{
     agent::{
-        mcp::McpError,
-        tools::{self, Envelope, ToolSpec},
-        workspace::WorkspaceError,
+        policy::ToolPolicy,
+        tools::{self, Envelope, ToolChoice, ToolSpec},
     },
-    inference::chat::{self, AggregateError, ChatError},
-    inference::{InferenceContext, routing},
-    kb::{DEFAULT_TOP_K, KbError, MAX_TOP_K, service::KbServiceError},
-    state::AppState,
+    inference::{
+        chat::{Aggregated, ChatError},
+        grammar,
+    },
 };
+
+/// Capability surface the agent loop needs from the surrounding router.
+///
+/// Implementations live outside this module (router adapter in
+/// `crate::agent::host`, mocks in tests). `execute` assumes the loop has
+/// already enforced [`ToolPolicy`] and tool-name membership.
+pub trait AgentHost {
+    /// Run one model turn for `request` and aggregate it.
+    fn run_turn(
+        &self,
+        request: &GenerateRequest,
+        stop: Option<&Stop>,
+        preferred_device: Option<&str>,
+    ) -> impl Future<Output = Result<Aggregated, ChatError>> + Send;
+
+    /// Optional SLM pre-step suggesting the first tool of an `auto` turn.
+    /// `None` (the default) disables the cascade.
+    fn select_tool(
+        &self,
+        session_id: &str,
+        messages: &[ChatMessage],
+        specs: &[ToolSpec],
+    ) -> impl Future<Output = Option<(String, Envelope)>> + Send {
+        let _ = (session_id, messages, specs);
+        ready(None)
+    }
+
+    /// Execute one already-authorized, known router-side tool.
+    fn execute(
+        &self,
+        workspace: &Path,
+        name: &str,
+        arguments: &Value,
+    ) -> impl Future<Output = Result<String, ToolError>> + Send;
+
+    /// Observe one tool attempt. Called after `execute` (or after refusing
+    /// without calling `execute`) and never allowed to fail the loop.
+    fn audit(&self, record: ToolAudit<'_>) -> impl Future<Output = ()> + Send;
+}
+
+/// Borrowed view of one tool execution outcome for auditing.
+#[derive(Debug)]
+pub struct ToolAudit<'a> {
+    pub session_id: &'a str,
+    pub name: &'a str,
+    pub arguments: &'a Value,
+    pub result: &'a Result<String, ToolError>,
+    pub elapsed: Duration,
+}
+
 /// Why a router-side tool execution failed.
 ///
 /// Display text is fed back to the model and persisted in the audit log.
@@ -45,13 +94,40 @@ pub enum ToolError {
     #[error("{field} is required")]
     MissingArgument { field: &'static str },
     #[error(transparent)]
-    Workspace(#[from] WorkspaceError),
+    Workspace(#[from] crate::agent::workspace::WorkspaceError),
     #[error(transparent)]
-    Kb(#[from] KbError),
+    Kb(#[from] crate::kb::KbError),
     #[error(transparent)]
-    KbQuery(#[from] KbServiceError),
+    KbQuery(#[from] crate::kb::service::KbServiceError),
     #[error(transparent)]
-    Mcp(#[from] McpError),
+    Mcp(#[from] crate::agent::mcp::McpError),
+}
+
+/// Per-run parameters for [`run_agent_loop`].
+#[derive(Debug, Clone)]
+pub struct AgentOptions {
+    /// Tool rounds per request before the last call is handed back.
+    pub max_rounds: usize,
+    /// Sandboxed workspace root resolved for this session.
+    pub workspace: PathBuf,
+    /// Client `tool_choice`; SLM pre-execution only runs for [`ToolChoice::Auto`].
+    pub tool_choice: ToolChoice,
+    /// Stop sequences applied to every model turn, same as non-tool turns.
+    pub stop: Option<Stop>,
+    /// Permission policy checked before every execution.
+    pub policy: ToolPolicy,
+}
+
+impl Default for AgentOptions {
+    fn default() -> Self {
+        Self {
+            max_rounds: 4,
+            workspace: PathBuf::new(),
+            tool_choice: ToolChoice::Auto,
+            stop: None,
+            policy: ToolPolicy::default(),
+        }
+    }
 }
 
 /// What one agent run ended with.
@@ -65,33 +141,34 @@ pub struct AgentOutcome {
 
 /// Generate, execute tools, repeat until the model answers.
 ///
-/// `request.messages` grows with each executed tool round; the caller owns it
-/// and may persist it. On the last allowed round the tool call is returned to
-/// the caller instead of being executed again.
-pub async fn run_agent_loop(
-    state: &AppState,
-    session_id: &str,
+/// `request.messages` grows with each executed tool round, and when the
+/// request carries a grammar it is relaxed to allow `final` once a tool has
+/// run (so `tool_choice: required`/`function` does not force calls forever).
+/// The caller owns `request`. On the last allowed round the model's tool call
+/// is returned **without** being executed or appended to `request.messages`,
+/// so handing it to a client cannot double-execute it.
+pub async fn run_agent_loop<H: AgentHost>(
+    host: &H,
     request: &mut GenerateRequest,
     specs: &[ToolSpec],
-    max_rounds: usize,
+    options: &AgentOptions,
     preferred_device: Option<&str>,
 ) -> Result<AgentOutcome, ChatError> {
-    let inference = InferenceContext::from(state);
-    let ttft = Duration::from_secs(state.config.api.ttft_timeout_secs);
-    let token_timeout = Duration::from_secs(state.config.api.token_timeout_secs);
-    let max_rounds = max_rounds.max(1);
+    let max_rounds = options.max_rounds.max(1);
     let mut prompt_tokens = 0u32;
     let mut completion_tokens = 0u32;
-    // The session's workspace subdirectory scopes every router-side file tool.
-    let workspace = session_workspace(state, session_id).await;
+    let session_id = request.session_id.clone();
+    let mut tool_satisfied = false;
 
-    // Cascade: when a tool-selector SLM is configured, it picks the first
-    // tool and runs it before the executor starts, so the executor answers
-    // with the result already in context. A declined or failed selection
-    // falls through to the normal loop.
-    if state.config.routing.enabled
-        && let Some((text, Envelope::ToolCall { name, arguments })) =
-            routing::select_tool(&inference, session_id, &request.messages, specs).await
+    // Cascade: an SLM picks the first tool before the executor starts, so the
+    // executor answers with the result already in context. Only runs for
+    // `tool_choice: auto` and never overrides policy or tool membership; a
+    // declined or failed selection falls through to the normal loop.
+    if options.tool_choice == ToolChoice::Auto
+        && let Some((text, Envelope::ToolCall { name, arguments })) = host
+            .select_tool(&session_id, &request.messages, specs)
+            .await
+        && options.policy.permits(&name)
         && specs.iter().any(|spec| spec.name == name)
     {
         tracing::info!(
@@ -99,32 +176,30 @@ pub async fn run_agent_loop(
             tool = %name,
             "SLM selected the first tool"
         );
-        let _ = execute_tool_round(
-            state,
-            session_id,
+        run_tool_step(
+            host,
+            &session_id,
             &mut request.messages,
-            &workspace,
-            &text,
-            &name,
-            &arguments,
-            true,
+            options,
+            specs,
+            EnvelopeCall {
+                text: &text,
+                name: &name,
+                arguments: &arguments,
+            },
         )
         .await;
+        tool_satisfied = true;
     }
 
     for round in 0..max_rounds {
-        let dispatched =
-            chat::dispatch_chat_with(&inference, session_id, request, preferred_device).await?;
-        let mut generation = dispatched.generation;
-        let aggregated = match chat::aggregate(&mut generation, None, ttft, token_timeout).await {
-            Ok(aggregated) => aggregated,
-            Err(AggregateError::Worker { code, message, .. }) => {
-                return Err(ChatError::Worker { code, message });
-            }
-            Err(AggregateError::Timeout { .. }) => return Err(ChatError::Timeout),
-            Err(AggregateError::Disconnected { .. }) => return Err(ChatError::Disconnected),
-        };
-        if let Some(usage) = aggregated.usage {
+        if tool_satisfied && !request.grammar_gbnf.is_empty() {
+            request.grammar_gbnf = grammar::tool_followup_grammar(specs, &options.tool_choice);
+        }
+        let turn = host
+            .run_turn(request, options.stop.as_ref(), preferred_device)
+            .await?;
+        if let Some(usage) = turn.usage {
             prompt_tokens = prompt_tokens.saturating_add(usage.prompt_tokens);
             completion_tokens = completion_tokens.saturating_add(usage.completion_tokens);
         }
@@ -133,7 +208,7 @@ pub async fn run_agent_loop(
                 .then(|| Usage::new(prompt_tokens, completion_tokens))
         };
 
-        match tools::parse_envelope(&aggregated.text) {
+        match tools::parse_envelope(&turn.text) {
             Some(Envelope::Final(content)) => {
                 return Ok(AgentOutcome {
                     text: content,
@@ -143,34 +218,35 @@ pub async fn run_agent_loop(
                 });
             }
             Some(Envelope::ToolCall { name, arguments }) => {
-                let call = tools::tool_call(&name, &arguments);
-                let known = specs.iter().any(|spec| spec.name == name);
-                let _ = execute_tool_round(
-                    state,
-                    session_id,
-                    &mut request.messages,
-                    &workspace,
-                    &aggregated.text,
-                    &name,
-                    &arguments,
-                    known,
-                )
-                .await;
                 if round + 1 == max_rounds {
                     return Ok(AgentOutcome {
                         text: String::new(),
-                        tool_calls: Some(vec![call]),
+                        tool_calls: Some(vec![tools::tool_call(&name, &arguments)]),
                         usage: usage(),
                         finish: FinishReason::ToolCalls,
                     });
                 }
+                run_tool_step(
+                    host,
+                    &session_id,
+                    &mut request.messages,
+                    options,
+                    specs,
+                    EnvelopeCall {
+                        text: &turn.text,
+                        name: &name,
+                        arguments: &arguments,
+                    },
+                )
+                .await;
+                tool_satisfied = true;
             }
             None => {
                 return Ok(AgentOutcome {
-                    text: aggregated.text,
+                    text: turn.text,
                     tool_calls: None,
                     usage: usage(),
-                    finish: aggregated.finish,
+                    finish: turn.finish,
                 });
             }
         }
@@ -178,257 +254,438 @@ pub async fn run_agent_loop(
     unreachable!("the loop returns on its last round")
 }
 
-/// Execute one envelope tool call, audit it, and append the exchange to the
-/// conversation. Shared by the agent loop and the SLM cascade so permissions,
-/// auditing and result formatting stay identical.
-#[allow(clippy::too_many_arguments)]
-async fn execute_tool_round(
-    state: &AppState,
+/// One parsed tool envelope borrowed from a model reply.
+struct EnvelopeCall<'a> {
+    text: &'a str,
+    name: &'a str,
+    arguments: &'a Value,
+}
+
+/// Run (or refuse) one envelope tool call, audit it, and append the exchange
+/// to `messages`. Shared by the agent loop and the SLM cascade.
+async fn run_tool_step<H: AgentHost>(
+    host: &H,
     session_id: &str,
     messages: &mut Vec<ChatMessage>,
-    workspace: &Path,
-    envelope_text: &str,
-    name: &str,
-    arguments: &Value,
-    known: bool,
-) -> Result<String, ToolError> {
+    options: &AgentOptions,
+    specs: &[ToolSpec],
+    call: EnvelopeCall<'_>,
+) {
     let started = Instant::now();
-    let result = if known {
-        execute_tool(state, name, arguments, workspace).await
-    } else {
-        Err(ToolError::UnknownTool {
-            name: name.to_owned(),
+    let result = if !options.policy.permits(call.name) {
+        Err(ToolError::NotPermitted {
+            name: call.name.to_owned(),
         })
+    } else if !specs.iter().any(|spec| spec.name == call.name) {
+        Err(ToolError::UnknownTool {
+            name: call.name.to_owned(),
+        })
+    } else {
+        host.execute(&options.workspace, call.name, call.arguments)
+            .await
     };
-    audit(
-        state,
+    let elapsed = started.elapsed();
+    host.audit(ToolAudit {
         session_id,
-        name,
-        arguments,
-        &result,
-        started.elapsed(),
-    )
+        name: call.name,
+        arguments: call.arguments,
+        result: &result,
+        elapsed,
+    })
     .await;
+
     let output = match &result {
         Ok(output) => output.clone(),
         Err(error) => format!("工具执行失败：{error}"),
     };
     messages.push(ChatMessage {
         role: "assistant".to_owned(),
-        content: envelope_text.to_owned(),
+        content: call.text.to_owned(),
     });
     messages.push(ChatMessage {
         role: "user".to_owned(),
-        content: format!("【工具结果：{name}】\n{output}"),
+        content: format!("【工具结果：{}】\n{output}", call.name),
     });
-    result.map(|_| output)
-}
-
-/// Execute one router-side tool by name.
-///
-/// `[agent]` permissions are enforced here, so every caller goes through the
-/// same policy, and each execution is audited (log line + SQLite row).
-pub async fn execute_tool(
-    state: &AppState,
-    name: &str,
-    arguments: &Value,
-    workspace: &Path,
-) -> Result<String, ToolError> {
-    if !state.config.agent.permits(name) {
-        return Err(ToolError::NotPermitted {
-            name: name.to_owned(),
-        });
-    }
-    match name {
-        "read_file" => read_file(workspace, arguments),
-        "kb_search" => kb_search(state, arguments).await,
-        other => match state.mcp.call(other, arguments).await {
-            Some(result) => result.map_err(ToolError::Mcp),
-            None => Err(ToolError::UnknownTool {
-                name: other.to_owned(),
-            }),
-        },
-    }
-}
-
-fn workspace_root(state: &AppState) -> PathBuf {
-    state.config.data_dir.join("workspace")
-}
-
-/// Workspace root for a session: its metadata subdirectory inside the router
-/// workspace, falling back to the root when unset or invalid.
-async fn session_workspace(state: &AppState, session_id: &str) -> PathBuf {
-    let root = workspace_root(state);
-    let relative = state
-        .sessions
-        .metadata(session_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|metadata| {
-            metadata
-                .get("workspace")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
-    crate::agent::workspace::resolve_workspace(
-        &root,
-        &state.config.agent.workspace_roots,
-        &relative,
-    )
-    .unwrap_or_else(|err| {
-        tracing::warn!(session_id, %err, "cannot resolve session workspace; using default root");
-        root
-    })
-}
-
-/// Read a UTF-8-ish file confined to `root`.
-fn read_file(root: &Path, arguments: &Value) -> Result<String, ToolError> {
-    let path = arguments
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or(ToolError::MissingArgument { field: "`path`" })?;
-    Ok(crate::agent::workspace::read_text(root, path)?.content)
-}
-
-/// Embed the query on a worker and search one collection.
-async fn kb_search(state: &AppState, arguments: &Value) -> Result<String, ToolError> {
-    let collection_id = arguments
-        .get("collection_id")
-        .and_then(Value::as_str)
-        .ok_or(ToolError::MissingArgument {
-            field: "`collection_id`",
-        })?;
-    let query = arguments
-        .get("query")
-        .and_then(Value::as_str)
-        .filter(|query| !query.trim().is_empty())
-        .ok_or(ToolError::MissingArgument { field: "`query`" })?;
-    let top_k = arguments
-        .get("top_k")
-        .and_then(Value::as_u64)
-        .map_or(DEFAULT_TOP_K, |value| value as usize)
-        .clamp(1, MAX_TOP_K);
-
-    let collection = state
-        .kb
-        .get_collection(collection_id)
-        .await?
-        .ok_or_else(|| ToolError::Kb(KbError::CollectionNotFound(collection_id.to_owned())))?;
-    let kb_ctx = crate::kb::service::KbContext::from(state);
-    let hits = crate::kb::service::retrieve(&kb_ctx, &collection, query, top_k).await?;
-    if hits.is_empty() {
-        return Ok("（没有检索到相关内容）".to_owned());
-    }
-    Ok(hits
-        .iter()
-        .enumerate()
-        .map(|(index, hit)| {
-            format!(
-                "[{}] {}（片段 {}，score {:.3}）\n{}",
-                index + 1,
-                hit.document_name,
-                hit.chunk_index,
-                hit.score,
-                hit.text
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n"))
-}
-
-/// Audit one tool execution: a structured log line for live debugging and a
-/// durable row for the `/control/audit` trail.
-async fn audit(
-    state: &AppState,
-    session_id: &str,
-    name: &str,
-    arguments: &Value,
-    result: &Result<String, ToolError>,
-    elapsed: Duration,
-) {
-    match result {
-        Ok(output) => tracing::info!(
-            target: "bicycle::audit",
-            tool = name,
-            arguments = %arguments,
-            ok = true,
-            result_chars = output.chars().count(),
-            elapsed_ms = elapsed.as_millis() as u64,
-            "tool executed"
-        ),
-        Err(error) => tracing::warn!(
-            target: "bicycle::audit",
-            tool = name,
-            arguments = %arguments,
-            ok = false,
-            error = %error,
-            elapsed_ms = elapsed.as_millis() as u64,
-            "tool failed"
-        ),
-    }
-    let (ok, outcome) = match result {
-        Ok(output) => (true, output.clone()),
-        Err(error) => (false, error.to_string()),
-    };
-    if let Err(err) = state
-        .audit
-        .record(
-            name,
-            &arguments.to_string(),
-            ok,
-            &outcome,
-            elapsed.as_millis() as i64,
-            Some(session_id),
-        )
-        .await
-    {
-        tracing::warn!(%err, "cannot write the tool audit entry");
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::read_file;
     use super::*;
-    use crate::agent::{mcp::McpError, workspace::WorkspaceError};
-    use std::path::PathBuf;
+    use crate::agent::workspace::WorkspaceError;
+    use bicycle_protocol::openai::Usage;
+    use serde_json::json;
+    use std::{collections::VecDeque, path::Path, sync::Mutex};
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "bicycle-agent-{name}-{}-{}",
-            std::process::id(),
-            bicycle_protocol::session::new_request_id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    struct MockHost {
+        replies: Mutex<VecDeque<Result<Aggregated, ChatError>>>,
+        selection: Option<(String, Envelope)>,
+        tool_result: Result<String, String>,
+        calls: Mutex<Vec<(String, Value)>>,
+        audits: Mutex<Vec<(String, bool)>>,
+        stops_seen: Mutex<Vec<bool>>,
+        grammars_seen: Mutex<Vec<String>>,
     }
 
-    #[test]
-    fn read_file_stays_inside_the_workspace() {
-        let root = temp_dir("read");
-        std::fs::write(root.join("notes.txt"), "年假 10 天").unwrap();
-        let outside = root.parent().unwrap().join(format!(
-            "outside-{}.txt",
-            bicycle_protocol::session::new_request_id()
-        ));
-        std::fs::write(&outside, "secret").unwrap();
+    impl MockHost {
+        fn with_replies(replies: &[&str]) -> Self {
+            Self {
+                replies: Mutex::new(
+                    replies
+                        .iter()
+                        .copied()
+                        .map(|text| {
+                            Ok(Aggregated {
+                                text: text.to_owned(),
+                                usage: Some(Usage::new(10, 5)),
+                                finish: FinishReason::Stop,
+                            })
+                        })
+                        .collect(),
+                ),
+                selection: None,
+                tool_result: Ok("文件内容".to_owned()),
+                calls: Mutex::new(Vec::new()),
+                audits: Mutex::new(Vec::new()),
+                stops_seen: Mutex::new(Vec::new()),
+                grammars_seen: Mutex::new(Vec::new()),
+            }
+        }
 
-        let text = read_file(&root, &serde_json::json!({ "path": "notes.txt" })).unwrap();
-        assert_eq!(text, "年假 10 天");
+        fn calls(&self) -> Vec<(String, Value)> {
+            self.calls.lock().unwrap().clone()
+        }
 
-        let escaped = read_file(
-            &root,
-            &serde_json::json!({ "path": format!("../{}", outside.file_name().unwrap().to_string_lossy()) }),
+        fn audit_summary(&self) -> Vec<(String, bool)> {
+            self.audits.lock().unwrap().clone()
+        }
+    }
+
+    impl AgentHost for MockHost {
+        async fn run_turn(
+            &self,
+            request: &GenerateRequest,
+            stop: Option<&Stop>,
+            _preferred_device: Option<&str>,
+        ) -> Result<Aggregated, ChatError> {
+            self.stops_seen.lock().unwrap().push(stop.is_some());
+            self.grammars_seen
+                .lock()
+                .unwrap()
+                .push(request.grammar_gbnf.clone());
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("a scripted reply for every round")
+        }
+
+        async fn select_tool(
+            &self,
+            _session_id: &str,
+            _messages: &[ChatMessage],
+            _specs: &[ToolSpec],
+        ) -> Option<(String, Envelope)> {
+            self.selection.clone()
+        }
+
+        async fn execute(
+            &self,
+            _workspace: &Path,
+            name: &str,
+            arguments: &Value,
+        ) -> Result<String, ToolError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((name.to_owned(), arguments.clone()));
+            match &self.tool_result {
+                Ok(text) => Ok(text.clone()),
+                Err(message) => Err(ToolError::Workspace(WorkspaceError::NotAFile {
+                    path: format!("{message}:{name}"),
+                })),
+            }
+        }
+
+        async fn audit(&self, record: ToolAudit<'_>) {
+            assert_eq!(record.session_id, "sess-1");
+            self.audits
+                .lock()
+                .unwrap()
+                .push((record.name.to_owned(), record.result.is_ok()));
+        }
+    }
+
+    fn specs() -> Vec<ToolSpec> {
+        vec![
+            ToolSpec {
+                name: "read_file".into(),
+                description: String::new(),
+                parameters: json!({ "type": "object" }),
+            },
+            ToolSpec {
+                name: "kb_search".into(),
+                description: String::new(),
+                parameters: json!({ "type": "object" }),
+            },
+        ]
+    }
+
+    fn request() -> GenerateRequest {
+        GenerateRequest {
+            session_id: "sess-1".into(),
+            model_id: "m".into(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            sampling: None,
+            grammar_gbnf: String::new(),
+            chat_template_override: String::new(),
+        }
+    }
+
+    fn options() -> AgentOptions {
+        AgentOptions {
+            workspace: PathBuf::from("/sandbox"),
+            ..AgentOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_text_reply_passes_through_finish_and_skips_zero_usage() {
+        let mut host = MockHost::with_replies(&["just an answer"]);
+        host.replies.get_mut().unwrap()[0].as_mut().unwrap().usage = None;
+        host.replies.get_mut().unwrap()[0].as_mut().unwrap().finish = FinishReason::Length;
+
+        let outcome = run_agent_loop(&host, &mut request(), &specs(), &options(), None)
+            .await
+            .unwrap();
+        assert_eq!(outcome.text, "just an answer");
+        assert_eq!(outcome.finish, FinishReason::Length);
+        assert_eq!(outcome.usage, None);
+        assert!(outcome.tool_calls.is_none());
+        assert!(host.audit_summary().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_round_executes_feeds_back_and_accumulates_usage() {
+        let host = MockHost::with_replies(&[
+            r#"{"action":"tool","name":"read_file","arguments":{"path":"a.txt"}}"#,
+            r#"{"action":"final","content":"读完了"}"#,
+        ]);
+        let mut req = request();
+        let outcome = run_agent_loop(&host, &mut req, &specs(), &options(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.text, "读完了");
+        assert_eq!(outcome.finish, FinishReason::Stop);
+        let usage = outcome.usage.unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (20, 10));
+        assert_eq!(
+            host.calls(),
+            vec![("read_file".to_owned(), json!({ "path": "a.txt" }))]
         );
-        assert!(escaped.unwrap_err().to_string().contains("escapes"));
+        assert_eq!(host.audit_summary(), vec![("read_file".to_owned(), true)]);
+        assert_eq!(req.messages.len(), 3);
+        assert_eq!(req.messages[1].role, "assistant");
+        assert_eq!(req.messages[2].role, "user");
+        assert!(req.messages[2].content.contains("文件内容"));
+    }
 
-        let missing = read_file(&root, &serde_json::json!({ "path": "nope.txt" }));
-        assert!(missing.is_err());
+    #[tokio::test]
+    async fn max_rounds_clamps_to_one_and_last_call_is_not_executed() {
+        let host = MockHost::with_replies(&[
+            r#"{"action":"tool","name":"read_file","arguments":{"path":"a.txt"}}"#,
+        ]);
+        let mut opts = options();
+        opts.max_rounds = 0;
+        let mut req = request();
+        let outcome = run_agent_loop(&host, &mut req, &specs(), &opts, None)
+            .await
+            .unwrap();
 
-        std::fs::remove_dir_all(root).ok();
-        std::fs::remove_file(outside).ok();
+        assert_eq!(outcome.finish, FinishReason::ToolCalls);
+        let calls = outcome.tool_calls.unwrap();
+        assert_eq!(calls[0].function.name, "read_file");
+        assert!(
+            host.calls().is_empty(),
+            "last call must not run on the host"
+        );
+        assert!(host.audit_summary().is_empty());
+        assert_eq!(req.messages.len(), 1, "unexecuted call is not appended");
+    }
+
+    #[tokio::test]
+    async fn unknown_and_denied_tools_skip_handler_but_continue_and_audit() {
+        let host = MockHost::with_replies(&[
+            r#"{"action":"tool","name":"missing","arguments":{}}"#,
+            r#"{"action":"tool","name":"kb_search","arguments":{}}"#,
+            r#"{"action":"final","content":"done"}"#,
+        ]);
+        let mut opts = options();
+        opts.policy = ToolPolicy::new(Vec::new(), vec!["kb_search".into()]);
+        let mut req = request();
+        let outcome = run_agent_loop(&host, &mut req, &specs(), &opts, None)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.text, "done");
+        assert!(
+            host.calls().is_empty(),
+            "neither tool may reach the handler"
+        );
+        assert_eq!(
+            host.audit_summary(),
+            vec![
+                ("missing".to_owned(), false),
+                ("kb_search".to_owned(), false)
+            ]
+        );
+        assert!(req.messages[2].content.contains("unknown tool"));
+        assert!(req.messages[4].content.contains("not permitted"));
+    }
+
+    #[tokio::test]
+    async fn handler_failure_is_formatted_for_the_model() {
+        let mut host = MockHost::with_replies(&[
+            r#"{"action":"tool","name":"read_file","arguments":{}}"#,
+            r#"{"action":"final","content":"handled"}"#,
+        ]);
+        host.tool_result = Err("not-a-file".into());
+        let mut req = request();
+        let outcome = run_agent_loop(&host, &mut req, &specs(), &options(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.text, "handled");
+        assert_eq!(host.audit_summary(), vec![("read_file".to_owned(), false)]);
+        assert!(req.messages[2].content.contains("工具执行失败："));
+    }
+
+    #[tokio::test]
+    async fn cascade_only_runs_for_auto_and_permitted_known_tools() {
+        let mut host = MockHost::with_replies(&[r#"{"action":"final","content":"ok"}"#]);
+        host.selection = Some((
+            "env".into(),
+            Envelope::ToolCall {
+                name: "read_file".into(),
+                arguments: json!({ "path": "a" }),
+            },
+        ));
+        let mut req = request();
+        run_agent_loop(&host, &mut req, &specs(), &options(), None)
+            .await
+            .unwrap();
+        assert_eq!(host.calls().len(), 1);
+        assert_eq!(req.messages.len(), 3);
+
+        // Skipped for forced Function choice, unknown selection, and Final.
+        for (choice, selection) in [
+            (
+                ToolChoice::Function("kb_search".into()),
+                host.selection.clone(),
+            ),
+            (
+                ToolChoice::Auto,
+                Some((
+                    "env".into(),
+                    Envelope::ToolCall {
+                        name: "nope".into(),
+                        arguments: json!({}),
+                    },
+                )),
+            ),
+            (
+                ToolChoice::Auto,
+                Some(("env".into(), Envelope::Final("ignore me".into()))),
+            ),
+        ] {
+            let mut host = MockHost::with_replies(&[r#"{"action":"final","content":"ok"}"#]);
+            host.selection = selection;
+            let mut opts = options();
+            opts.tool_choice = choice;
+            let mut req = request();
+            run_agent_loop(&host, &mut req, &specs(), &opts, None)
+                .await
+                .unwrap();
+            assert!(host.calls().is_empty());
+            assert_eq!(req.messages.len(), 1);
+        }
+
+        // Denied by policy: never executes even when selector picks a known tool.
+        let mut host = MockHost::with_replies(&[r#"{"action":"final","content":"ok"}"#]);
+        host.selection = Some((
+            "env".into(),
+            Envelope::ToolCall {
+                name: "read_file".into(),
+                arguments: json!({}),
+            },
+        ));
+        let mut opts = options();
+        opts.policy = ToolPolicy::new(Vec::new(), vec!["read_file".into()]);
+        let mut req = request();
+        run_agent_loop(&host, &mut req, &specs(), &opts, None)
+            .await
+            .unwrap();
+        assert!(host.calls().is_empty());
+        assert_eq!(req.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stop_sequences_are_forwarded_and_chat_errors_propagate() {
+        let host = MockHost::with_replies(&[r#"{"action":"final","content":"ok"}"#]);
+        let mut opts = options();
+        opts.stop = Some(Stop::Many(vec!["\n\n".into()]));
+        let mut req = request();
+        run_agent_loop(&host, &mut req, &specs(), &opts, None)
+            .await
+            .unwrap();
+        assert_eq!(*host.stops_seen.lock().unwrap(), vec![true]);
+
+        let failing = MockHost::with_replies(&[]);
+        failing
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Err(ChatError::Timeout));
+        let err = run_agent_loop(&failing, &mut request(), &specs(), &options(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ChatError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn required_tool_choice_grammar_relaxes_after_first_tool_round() {
+        let specs = specs();
+        for choice in [
+            ToolChoice::Required,
+            ToolChoice::Function("read_file".into()),
+        ] {
+            let host = MockHost::with_replies(&[
+                r#"{"action":"tool","name":"read_file","arguments":{"path":"a"}}"#,
+                r#"{"action":"final","content":"done"}"#,
+            ]);
+            let mut opts = options();
+            opts.tool_choice = choice.clone();
+            let mut req = request();
+            req.grammar_gbnf = grammar::tool_envelope_grammar(&specs, &choice);
+
+            let outcome = run_agent_loop(&host, &mut req, &specs, &opts, None)
+                .await
+                .unwrap();
+            assert_eq!(outcome.text, "done");
+            let grammars = host.grammars_seen.lock().unwrap();
+            assert!(grammars[0].contains("root ::= tool-call"));
+            assert!(grammars[1].contains("root ::= final | tool-call"));
+            if let ToolChoice::Function(name) = &choice {
+                assert!(
+                    !grammars[1].contains("kb_search"),
+                    "forced name stays restricted"
+                );
+                assert!(grammars[1].contains(name));
+            }
+        }
     }
 
     #[test]
@@ -446,7 +703,7 @@ mod tests {
             Some(std::io::ErrorKind::PermissionDenied)
         );
 
-        let mcp: ToolError = McpError::Closed.into();
+        let mcp: ToolError = crate::agent::mcp::McpError::Closed.into();
         assert_eq!(mcp.to_string(), "MCP server closed the connection");
     }
 }

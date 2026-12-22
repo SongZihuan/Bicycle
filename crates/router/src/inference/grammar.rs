@@ -70,6 +70,20 @@ pub fn json_schema_grammar(schema: &Value) -> Result<String, GrammarError> {
 /// `tool_choice` narrows the grammar: `required`/`function` forbid a final
 /// answer, so the model must call a tool.
 pub fn tool_envelope_grammar(tools: &[ToolSpec], choice: &ToolChoice) -> String {
+    let allow_final = matches!(choice, ToolChoice::Auto | ToolChoice::None);
+    envelope_grammar(tools, choice, allow_final)
+}
+
+/// Envelope grammar for turns *after* at least one tool has already run.
+///
+/// `required` and `function` have been satisfied once, so `final` is allowed
+/// (otherwise `auto_execute_tools` could never stop calling tools). A forced
+/// `function` choice still restricts any further tool calls to that name.
+pub fn tool_followup_grammar(tools: &[ToolSpec], choice: &ToolChoice) -> String {
+    envelope_grammar(tools, choice, true)
+}
+
+fn envelope_grammar(tools: &[ToolSpec], choice: &ToolChoice, allow_final: bool) -> String {
     let names: Vec<&str> = match choice {
         ToolChoice::Function(name) => vec![name.as_str()],
         _ => tools.iter().map(|tool| tool.name.as_str()).collect(),
@@ -84,9 +98,10 @@ pub fn tool_envelope_grammar(tools: &[ToolSpec], choice: &ToolChoice) -> String 
     let tool_rule = format!(
         r#""{{\"action\":\"tool\",\"name\":" ({name_rule}) ",\"arguments\":" json-value "}}""#
     );
-    let root = match choice {
-        ToolChoice::Required | ToolChoice::Function(_) => "tool-call",
-        _ => "final | tool-call",
+    let root = if allow_final {
+        "final | tool-call"
+    } else {
+        "tool-call"
     };
     format!("{JSON_RULES}\nroot ::= {root}\nfinal ::= {final_rule}\ntool-call ::= {tool_rule}\n")
 }
@@ -272,6 +287,19 @@ mod tests {
 
         let named = tool_envelope_grammar(&tools, &ToolChoice::Function("read_file".into()));
         assert!(named.contains("root ::= tool-call"));
+        assert!(!named.contains("kb_search"));
+    }
+
+    #[test]
+    fn followup_grammar_allows_final_after_tool_choice_is_met() {
+        let tools = [tool("read_file"), tool("kb_search")];
+        let required = tool_followup_grammar(&tools, &ToolChoice::Required);
+        assert!(required.contains("root ::= final | tool-call"));
+        assert!(required.contains("kb_search"));
+
+        let named = tool_followup_grammar(&tools, &ToolChoice::Function("read_file".into()));
+        assert!(named.contains("root ::= final | tool-call"));
+        assert!(named.contains("read_file"));
         assert!(!named.contains("kb_search"));
     }
 }

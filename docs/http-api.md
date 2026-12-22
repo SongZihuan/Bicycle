@@ -164,9 +164,9 @@
 - worker 协议没有原生工具通道，路由端用紧凑 JSON 信封约束输出：`{"action":"tool","name":...,"arguments":{...}}` 或 `{"action":"final","content":"..."}`，由 GBNF 语法保证格式；
 - 带 `tools` 的请求是缓冲式流式（先生成完整信封，再回放 SSE）；不带 tools 时保持逐 token 流式；
 - `response_format` 单独使用时支持 `{"type":"json_object"}` 与 `{"type":"json_schema","json_schema":{"schema":{...}}}`（JSON Schema 子集：object/array/string/number/integer/boolean/null、properties/required、items、enum、const、anyOf/oneOf），同样通过 GBNF 约束；与 `tools` 互斥；
-- Bicycle 扩展 `auto_execute_tools: true`：路由端自己执行工具并继续生成，直到模型给出最终回答（每个请求最多 4 轮）；轮数用尽时把最后一次工具调用以 `tool_calls` 返回。目前仅支持非流式；
+- Bicycle 扩展 `auto_execute_tools: true`：路由端自己执行工具并继续生成，直到模型给出最终回答（每个请求最多 4 轮）；轮数用尽时把最后一次工具调用**不再执行、直接以 `tool_calls` 交还客户端**。支持 `stream: true`（缓冲式流式：先跑完整个工具循环，再把最终回答或交还的 `tool_calls` 作为标准 SSE chunk 回放并发送 `[DONE]`，`stream_options.include_usage` 同样支持；循环中途失败在 SSE 开始前直接返回对应非 200 错误 JSON）；
 - 每次执行都写入审计：`bicycle::audit` 日志 + `sessions.db` 中的 `tool_audit` 表持久化记录，可通过 `GET /control/audit` 查询（工具名、参数、结果摘要、耗时、会话）；
-- 工具权限由 `[agent]` 配置：`allowed_tools`（空 = 全部）、`denied_tools`（优先于 allow，支持 `"*"`）、`max_tool_rounds`；未授权的工具会以工具错误回填给模型，而不是执行；
+- 工具权限由 `[agent]` 配置：`allowed_tools`（空 = 全部）、`denied_tools`（优先于 allow，支持 `"*"`）、`max_tool_rounds`；未授权的工具会以工具错误回填给模型，而不是执行；工具循环最后一轮的工具调用不再执行、直接交还客户端；`tool_choice` 为 `required` / 指定函数时第一轮强制调用工具，已有工具执行后放宽为允许最终回答；
 - MCP：配置 `[mcp.servers.<name>]`（stdio，`command` / `args` / `env` / `cwd`）后，`auto_execute_tools` 请求会自动把外部工具 `mcp__<server>__<tool>` 并入工具表，由路由端转发 `tools/call`；连接失败的服务器会被跳过，不影响路由端启动；
 - `/v1/messages` 同样支持 tools：请求中的 `tool_use` / `tool_result` 内容块会回放给模型，回复映射为 `tool_use` 内容块与 `stop_reason: "tool_use"`；带 tools 的流式请求同样是缓冲式（`content_block_start` → `input_json_delta` → `content_block_stop`）。
 

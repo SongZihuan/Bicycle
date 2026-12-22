@@ -125,9 +125,14 @@ pub async fn chat_completions(
             );
         }
     };
-    // Router-side execution also offers the tools of connected MCP servers.
+    // Router-side execution also offers the tools of connected MCP servers
+    // (client-declared tools win on a name collision).
     if req.auto_execute_tools.unwrap_or(false) {
-        tool_specs.extend(state.mcp.tool_specs());
+        for spec in state.mcp.tool_specs() {
+            if !tool_specs.iter().any(|existing| existing.name == spec.name) {
+                tool_specs.push(spec);
+            }
+        }
     }
     let tool_choice = match tools::parse_tool_choice(req.tool_choice.as_ref(), &tool_specs) {
         Ok(choice) => choice,
@@ -268,23 +273,22 @@ pub async fn chat_completions(
     );
 
     // Bicycle extension: run the tools here and keep generating until the
-    // model answers. Streaming stays in the client-executed mode above.
+    // model answers. With `stream: true` the loop finishes first, then its
+    // result is replayed as buffered SSE (like other tool-enabled streams).
     if tools_enabled && req.auto_execute_tools.unwrap_or(false) {
-        if streaming {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "`auto_execute_tools` does not support streaming yet.",
-                Some("auto_execute_tools"),
-                Some("unsupported_parameter"),
-            );
-        }
+        let options = agent::AgentOptions {
+            max_rounds: state.config.agent.max_tool_rounds,
+            workspace: agent::session_workspace(&state, &session_id).await,
+            tool_choice: tool_choice.clone(),
+            stop: stop.clone(),
+            policy: agent::ToolPolicy::from(&state.config.agent),
+        };
+        let host = agent::RouterAgentHost::new(&state);
         let outcome = match agent::run_agent_loop(
-            &state,
-            &session_id,
+            &host,
             &mut worker_request,
             &tool_specs,
-            state.config.agent.max_tool_rounds,
+            &options,
             preferred_device.as_deref(),
         )
         .await
@@ -312,11 +316,26 @@ pub async fn chat_completions(
                 None,
             )
             .await;
-        let mut response = ChatCompletionResponse::new(
-            format!("chatcmpl-{}", bicycle_protocol::session::new_request_id()),
-            model,
-            bicycle_protocol::time::now_unix(),
-        );
+        let id = format!("chatcmpl-{}", bicycle_protocol::session::new_request_id());
+        let created = bicycle_protocol::time::now_unix();
+        if streaming {
+            // Buffered SSE: the loop already finished (and errors returned
+            // above as non-200 responses), so only final chunks are replayed.
+            let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
+            let reply = StreamReply {
+                text: outcome.text,
+                tool_calls: outcome.tool_calls,
+                finish: outcome.finish,
+                usage: outcome.usage,
+            };
+            for event in reply_events(&id, &model, created, reply, include_usage) {
+                let _ = tx.send(Ok(event)).await;
+            }
+            return Sse::new(ReceiverStream::new(rx))
+                .keep_alive(KeepAlive::default())
+                .into_response();
+        }
+        let mut response = ChatCompletionResponse::new(id, model, created);
         response.choices.push(ChatChoice {
             index: 0,
             message: AssistantMessage {
@@ -599,46 +618,16 @@ fn stream_tool_response(
                         None,
                     )
                     .await;
-                let _ = tx
-                    .send(Ok(sse_json(&role_chunk(
-                        &id,
-                        &model,
-                        created,
-                        include_usage,
-                    ))))
-                    .await;
-                if let Some(calls) = tool_calls {
-                    let mut chunk = ChatCompletionChunk::new(&id, &model, created)
-                        .with_include_usage(include_usage);
-                    chunk.choices.push(ChunkChoice {
-                        index: 0,
-                        delta: Delta {
-                            tool_calls: Some(calls),
-                            ..Delta::default()
-                        },
-                        finish_reason: None,
-                    });
-                    let _ = tx.send(Ok(sse_json(&chunk))).await;
-                } else if !text.is_empty() {
-                    let _ = tx
-                        .send(Ok(sse_json(
-                            &ChatCompletionChunk::content(&id, &model, created, text)
-                                .with_include_usage(include_usage),
-                        )))
-                        .await;
-                }
-                let _ = tx
-                    .send(Ok(sse_json(
-                        &ChatCompletionChunk::finish(&id, &model, created, finish)
-                            .with_include_usage(include_usage),
-                    )))
-                    .await;
-                if include_usage && let Some(usage) = completion.usage {
-                    let _ = tx
-                        .send(Ok(sse_json(&ChatCompletionChunk::usage(
-                            &id, &model, created, usage,
-                        ))))
-                        .await;
+                let reply = StreamReply {
+                    text,
+                    tool_calls,
+                    finish,
+                    usage: completion.usage,
+                };
+                for event in reply_events(&id, &model, created, reply, include_usage) {
+                    if tx.send(Ok(event)).await.is_err() {
+                        break;
+                    }
                 }
             }
             Err(err) => {
@@ -646,12 +635,65 @@ fn stream_tool_response(
                 let _ = tx.send(Ok(sse_json(&aggregate_error_body(&err)))).await;
             }
         }
-        let _ = tx.send(Ok(Event::default().data(SSE_DONE))).await;
     });
 
     Sse::new(ReceiverStream::new(rx))
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// Buffered SSE chunks for a completed assistant turn, ending with `[DONE]`:
+/// role delta, content or `tool_calls` delta, finish reason, optional usage.
+struct StreamReply {
+    text: String,
+    tool_calls: Option<Vec<bicycle_protocol::openai::ToolCall>>,
+    finish: OpenAiFinish,
+    usage: Option<bicycle_protocol::openai::Usage>,
+}
+
+fn reply_events(
+    id: &str,
+    model: &str,
+    created: u64,
+    reply: StreamReply,
+    include_usage: bool,
+) -> Vec<Event> {
+    let StreamReply {
+        text,
+        tool_calls,
+        finish,
+        usage,
+    } = reply;
+    let mut events = Vec::with_capacity(5);
+    events.push(sse_json(&role_chunk(id, model, created, include_usage)));
+    if let Some(calls) = tool_calls {
+        let mut chunk =
+            ChatCompletionChunk::new(id, model, created).with_include_usage(include_usage);
+        chunk.choices.push(ChunkChoice {
+            index: 0,
+            delta: Delta {
+                tool_calls: Some(calls),
+                ..Delta::default()
+            },
+            finish_reason: None,
+        });
+        events.push(sse_json(&chunk));
+    } else if !text.is_empty() {
+        events.push(sse_json(
+            &ChatCompletionChunk::content(id, model, created, text)
+                .with_include_usage(include_usage),
+        ));
+    }
+    events.push(sse_json(
+        &ChatCompletionChunk::finish(id, model, created, finish).with_include_usage(include_usage),
+    ));
+    if include_usage && let Some(usage) = usage {
+        events.push(sse_json(&ChatCompletionChunk::usage(
+            id, model, created, usage,
+        )));
+    }
+    events.push(Event::default().data(SSE_DONE));
+    events
 }
 
 /// Forward worker tokens as OpenAI SSE chunks.

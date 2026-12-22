@@ -6,7 +6,7 @@
 //! never reach the rest of the disk.
 
 use std::{
-    io,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
 };
 
@@ -201,14 +201,17 @@ pub fn list_dirs(root: &Path, limit: usize) -> Result<Vec<String>, WorkspaceErro
     let limit = limit.clamp(1, 500);
     let mut dirs = vec![String::new()];
     let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
+    'walk: while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(_) => continue,
         };
-        for entry in entries.flatten() {
+        let mut entries: Vec<_> = entries.flatten().collect();
+        // Sort per directory so hitting `limit` truncates deterministically.
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
             if dirs.len() >= limit {
-                break;
+                break 'walk;
             }
             let name = entry.file_name();
             if name.to_string_lossy().starts_with('.') {
@@ -234,19 +237,24 @@ pub fn list_dirs(root: &Path, limit: usize) -> Result<Vec<String>, WorkspaceErro
 /// Read one workspace file as (lossy) UTF-8, truncated to [`MAX_FILE_BYTES`].
 pub fn read_text(root: &Path, path: &str) -> Result<WorkspaceFileContent, WorkspaceError> {
     let target = resolve_file(root, path)?;
-    let bytes = std::fs::read(&target).map_err(|source| WorkspaceError::ReadFile {
+    // Read at most MAX_FILE_BYTES + 1 bytes so multi-GB files cannot exhaust memory.
+    let file = std::fs::File::open(&target).map_err(|source| WorkspaceError::OpenPath {
         path: path.to_owned(),
         source,
     })?;
+    let mut bytes = Vec::with_capacity(MAX_FILE_BYTES.min(64 * 1024));
+    file.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| WorkspaceError::ReadFile {
+            path: path.to_owned(),
+            source,
+        })?;
     let truncated = bytes.len() > MAX_FILE_BYTES;
-    let cut = if truncated {
-        let mut cut = MAX_FILE_BYTES;
-        while cut > 0 && std::str::from_utf8(&bytes[..cut]).is_err() {
-            cut -= 1;
-        }
-        cut
-    } else {
-        bytes.len()
+    let prefix = &bytes[..bytes.len().min(MAX_FILE_BYTES)];
+    let cut = match std::str::from_utf8(prefix) {
+        Ok(_) => prefix.len(),
+        // Cut at the exact end of the last complete UTF-8 code point.
+        Err(err) => err.valid_up_to(),
     };
     let mut content = String::from_utf8_lossy(&bytes[..cut]).into_owned();
     if truncated {
@@ -267,15 +275,17 @@ pub fn list(root: &Path, limit: usize) -> Result<Vec<WorkspaceFile>, WorkspaceEr
     let limit = limit.clamp(1, MAX_LISTED_FILES);
     let mut files = Vec::new();
     let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
+    'walk: while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             // An unreadable subdirectory is skipped, not fatal.
             Err(_) => continue,
         };
-        for entry in entries.flatten() {
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
             if files.len() >= limit {
-                break;
+                break 'walk;
             }
             let name = entry.file_name();
             if name.to_string_lossy().starts_with('.') {
@@ -341,6 +351,24 @@ mod tests {
     }
 
     #[test]
+    fn read_text_truncates_large_files_on_utf8_boundaries() {
+        let root = temp_dir("truncate");
+        let mut text = "a".repeat(MAX_FILE_BYTES - 2);
+        text.push('好');
+        text.push_str(&"b".repeat(100));
+        std::fs::write(root.join("big.txt"), &text).unwrap();
+
+        let got = read_text(&root, "big.txt").unwrap();
+        assert!(got.truncated);
+        assert!(got.content.ends_with("\n…（已截断）"));
+        // The 3-byte character straddling the cut is dropped rather than mangled.
+        let body = got.content.strip_suffix("\n…（已截断）").unwrap();
+        assert_eq!(body, "a".repeat(MAX_FILE_BYTES - 2));
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn lists_files_recursively_without_hidden_entries() {
         let root = temp_dir("list");
         std::fs::create_dir_all(root.join("docs")).unwrap();
@@ -357,6 +385,11 @@ mod tests {
             vec![("a.txt", 1), ("docs/b.md", 2)]
         );
         assert_eq!(list(&root, 1).unwrap().len(), 1);
+        assert_eq!(
+            list(&root, 1).unwrap()[0].path,
+            "a.txt",
+            "cutoff is deterministic"
+        );
 
         std::fs::remove_dir_all(root).ok();
     }
@@ -417,6 +450,31 @@ mod tests {
         for dir in [root, project, outside] {
             std::fs::remove_dir_all(dir).ok();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_pointing_outside_the_workspace_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("symlink");
+        let outside = temp_dir("symlink-outside");
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        symlink(outside.join("secret.txt"), root.join("leak.txt")).unwrap();
+        symlink(&outside, root.join("leak-dir")).unwrap();
+
+        assert!(matches!(
+            resolve_file(&root, "leak.txt"),
+            Err(WorkspaceError::PathEscape { .. })
+        ));
+        assert!(matches!(
+            resolve_dir(&root, "leak-dir"),
+            Err(WorkspaceError::PathEscape { .. })
+        ));
+        assert!(list(&root, 100).unwrap().is_empty());
+
+        std::fs::remove_dir_all(root).ok();
+        std::fs::remove_dir_all(outside).ok();
     }
 
     #[test]

@@ -3,11 +3,20 @@
 #![allow(dead_code)]
 
 use std::{
+    collections::VecDeque,
     path::Path,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
+use bicycle_protocol::{
+    config::LoadConfig,
+    manifest::{ModelManifest, ModelSource, SourceKind},
+};
+use bicycle_worker_core::engine::{
+    EmbedInput, EmbedStats, Engine, EngineError, EngineToken, GenStart, GenStats, GenerateInput,
+    MockEngine,
+};
 
 pub fn temp_dir(tag: &str) -> std::path::PathBuf {
     let nanos = SystemTime::now()
@@ -65,4 +74,82 @@ pub fn install_repo_model(repo_root: &Path, model: &str) {
         serde_json::to_string(&manifest).unwrap(),
     )
     .unwrap();
+}
+
+/// Engine that replays one scripted reply per generation (repeating the last
+/// one once exhausted), delegating loads/embeddings to `MockEngine` and
+/// recording every prompt it saw.
+pub struct ScriptedEngine {
+    replies: VecDeque<String>,
+    fallback: String,
+    prompts: Arc<StdMutex<Vec<String>>>,
+    inner: MockEngine,
+}
+
+impl ScriptedEngine {
+    pub fn new(replies: &[&str]) -> Self {
+        let fallback = replies.last().copied().unwrap_or("plain answer").to_owned();
+        Self {
+            replies: replies.iter().map(|reply| (*reply).to_owned()).collect(),
+            fallback,
+            prompts: Arc::new(StdMutex::new(Vec::new())),
+            inner: MockEngine::default(),
+        }
+    }
+
+    pub fn prompts(&self) -> Arc<StdMutex<Vec<String>>> {
+        self.prompts.clone()
+    }
+}
+
+impl Engine for ScriptedEngine {
+    fn load(&mut self, model_id: &str, config: &LoadConfig) -> Result<(), EngineError> {
+        self.inner.load(model_id, config)
+    }
+
+    fn unload(&mut self) {
+        self.inner.unload();
+    }
+
+    fn warmup(&mut self) -> Result<(), EngineError> {
+        self.inner.warmup()
+    }
+
+    fn generate(
+        &mut self,
+        input: GenerateInput<'_>,
+        abort: &std::sync::atomic::AtomicBool,
+        on_start: &mut dyn FnMut(GenStart),
+        on_token: &mut dyn FnMut(EngineToken) -> bool,
+    ) -> Result<GenStats, EngineError> {
+        let prompt = input
+            .messages
+            .iter()
+            .map(|message| format!("[{}] {}", message.role, message.content))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.prompts.lock().unwrap().push(prompt);
+        self.inner.reply = vec![
+            self.replies
+                .pop_front()
+                .unwrap_or_else(|| self.fallback.clone()),
+        ];
+        self.inner.generate(input, abort, on_start, on_token)
+    }
+
+    fn embed(
+        &mut self,
+        input: EmbedInput<'_>,
+        abort: &std::sync::atomic::AtomicBool,
+    ) -> Result<EmbedStats, EngineError> {
+        self.inner.embed(input, abort)
+    }
+
+    fn supports_embed(&self) -> bool {
+        self.inner.supports_embed()
+    }
+
+    fn active_model(&self) -> Option<&str> {
+        self.inner.active_model()
+    }
 }
