@@ -31,15 +31,8 @@ pub struct WorkspaceFileContent {
     pub truncated: bool,
 }
 
-/// Resolve `path` inside `root`, creating the root when needed.
-///
-/// Rejects absolute paths, `..`, and anything that canonicalizes outside the
-/// root (symlinks included), as well as non-files.
-pub fn resolve_file(root: &Path, path: &str) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(root).map_err(|err| format!("cannot create workspace: {err}"))?;
-    let root = root
-        .canonicalize()
-        .map_err(|err| format!("cannot open workspace: {err}"))?;
+/// Validate a workspace-relative path: no absolute prefix, drive or `..`.
+pub fn validate_relative(path: &str) -> Result<(), String> {
     let relative = Path::new(path);
     if relative.is_absolute()
         || relative
@@ -48,8 +41,24 @@ pub fn resolve_file(root: &Path, path: &str) -> Result<PathBuf, String> {
     {
         return Err(format!("path {path:?} escapes the workspace"));
     }
+    Ok(())
+}
+
+fn canonical_root(root: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(root).map_err(|err| format!("cannot create workspace: {err}"))?;
+    root.canonicalize()
+        .map_err(|err| format!("cannot open workspace: {err}"))
+}
+
+/// Resolve `path` inside `root`, creating the root when needed.
+///
+/// Rejects absolute paths, `..`, and anything that canonicalizes outside the
+/// root (symlinks included), as well as non-files.
+pub fn resolve_file(root: &Path, path: &str) -> Result<PathBuf, String> {
+    validate_relative(path)?;
+    let root = canonical_root(root)?;
     let target = root
-        .join(relative)
+        .join(path)
         .canonicalize()
         .map_err(|err| format!("cannot open {path:?}: {err}"))?;
     if !target.starts_with(&root) {
@@ -59,6 +68,63 @@ pub fn resolve_file(root: &Path, path: &str) -> Result<PathBuf, String> {
         return Err(format!("{path:?} is not a file"));
     }
     Ok(target)
+}
+
+/// Resolve a subdirectory of `root`, creating it (and parents) when missing.
+///
+/// The returned path is canonical and always inside `root`, so callers can use
+/// it as the sandbox root for a session-scoped workspace.
+pub fn resolve_dir(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    validate_relative(relative)?;
+    let root = canonical_root(root)?;
+    let target = root.join(relative);
+    std::fs::create_dir_all(&target).map_err(|err| format!("cannot create {relative:?}: {err}"))?;
+    let target = target
+        .canonicalize()
+        .map_err(|err| format!("cannot open {relative:?}: {err}"))?;
+    if !target.starts_with(&root) {
+        return Err(format!("path {relative:?} escapes the workspace"));
+    }
+    if !target.is_dir() {
+        return Err(format!("{relative:?} is not a directory"));
+    }
+    Ok(target)
+}
+
+/// Recursively list directories under `root`; the root itself is `""`.
+pub fn list_dirs(root: &Path, limit: usize) -> Result<Vec<String>, String> {
+    let root = canonical_root(root)?;
+    let limit = limit.clamp(1, 500);
+    let mut dirs = vec![String::new()];
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            if dirs.len() >= limit {
+                break;
+            }
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(relative) = path.strip_prefix(&root) {
+                dirs.push(relative.to_string_lossy().replace('\\', "/"));
+            }
+            stack.push(path);
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
 }
 
 /// Read one workspace file as (lossy) UTF-8, truncated to [`MAX_FILE_BYTES`].
@@ -186,6 +252,31 @@ mod tests {
             vec![("a.txt", 1), ("docs/b.md", 2)]
         );
         assert_eq!(list(&root, 1).unwrap().len(), 1);
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn resolves_and_lists_subdirectories() {
+        let root = temp_dir("dirs");
+        std::fs::create_dir_all(root.join("docs").join("legal")).unwrap();
+        std::fs::write(root.join("docs").join("a.md"), "a").unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+
+        let docs = resolve_dir(&root, "docs").unwrap();
+        assert!(docs.ends_with("docs"));
+        assert!(docs.is_dir());
+        // Missing directories are created on demand.
+        let fresh = resolve_dir(&root, "project/src").unwrap();
+        assert!(fresh.is_dir());
+
+        let dirs = list_dirs(&root, 100).unwrap();
+        assert_eq!(
+            dirs,
+            vec!["", "docs", "docs/legal", "project", "project/src"]
+        );
+        assert!(resolve_dir(&root, "../outside").is_err());
+        assert!(list_dirs(&root, 1).unwrap().len() <= 1);
 
         std::fs::remove_dir_all(root).ok();
     }

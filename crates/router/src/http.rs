@@ -277,6 +277,10 @@ fn ui_routes() -> Router<AppState> {
         // Workspace files shared with router-side tools.
         .route("/control/workspace", get(workspace_api::list))
         .route("/control/workspace/file", get(workspace_api::file))
+        .route(
+            "/control/workspace/dirs",
+            get(workspace_api::dirs).post(workspace_api::create_dir),
+        )
         // Durable tool-execution audit trail.
         .route("/control/audit", get(crate::audit::list_audit))
         // MCP servers connected at startup.

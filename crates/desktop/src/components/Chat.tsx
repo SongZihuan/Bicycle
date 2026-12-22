@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   createSession,
+  createWorkspaceDir,
   deleteSession,
   fetchSession,
   fetchSessions,
+  fetchWorkspaceDirs,
   fetchWorkspaceFile,
   fetchWorkspaceFiles,
   streamSessionMessage,
@@ -124,6 +126,9 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   const [mentionLoading, setMentionLoading] = useState(false);
   /** Files locked to this composer; their content is added on send. */
   const [attachments, setAttachments] = useState<WorkspaceFile[]>([]);
+  /** Selectable workspace subdirectories and the draft session's choice. */
+  const [workspaceDirs, setWorkspaceDirs] = useState<string[]>([]);
+  const [draftWorkspace, setDraftWorkspace] = useState("");
 
   const abortRef = useRef<AbortController | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -151,6 +156,10 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   // -------------------------------------------------------------- derived
 
   const onlineWorkers = useMemo(() => workers.filter((w) => w.online), [workers]);
+
+  /** Workspace subdirectory of the open session (or of the draft). */
+  const workspace =
+    sessions.find((session) => session.id === selected)?.workspace ?? draftWorkspace;
 
   /**
    * Every model the user can reach right now, folded across online devices:
@@ -324,6 +333,18 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     el.style.height = `${Math.min(200, el.scrollHeight)}px`;
   }, [input]);
 
+  useEffect(() => {
+    fetchWorkspaceDirs()
+      .then((value) => setWorkspaceDirs(value.directories))
+      .catch((err) => setError(errorText(err)));
+  }, []);
+
+  // Changing the workspace invalidates the cached @ file list.
+  useEffect(() => {
+    setWorkspaceFiles(null);
+    workspaceLoaded.current = false;
+  }, [workspace]);
+
   useEffect(
     () => () => {
       if (copiedTimer.current) window.clearTimeout(copiedTimer.current);
@@ -333,10 +354,39 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
 
   // -------------------------------------------------------------- actions
 
+  async function changeWorkspace(next: string) {
+    if (!selected) {
+      setDraftWorkspace(next);
+      return;
+    }
+    try {
+      const updated = await updateSession(selected, { workspace: next });
+      setSessions((prev) =>
+        prev.map((session) => (session.id === updated.id ? updated : session)),
+      );
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  async function newWorkspaceDir() {
+    const name = window.prompt("新子目录名（相对当前工作区）");
+    if (!name?.trim()) return;
+    const path = workspace ? `${workspace}/${name.trim()}` : name.trim();
+    try {
+      const created = await createWorkspaceDir(path);
+      const dirs = await fetchWorkspaceDirs();
+      setWorkspaceDirs(dirs.directories);
+      await changeWorkspace(created.created);
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
   async function loadWorkspaceFiles() {
     setMentionLoading(true);
     try {
-      const listing = await fetchWorkspaceFiles();
+      const listing = await fetchWorkspaceFiles(undefined, workspace);
       setWorkspaceFiles(listing.files);
     } catch (err) {
       setError(errorText(err));
@@ -391,7 +441,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     if (files.length === 0) return text;
     const blocks = await Promise.all(
       files.map(async (file) => {
-        const loaded = await fetchWorkspaceFile(file.path);
+        const loaded = await fetchWorkspaceFile(file.path, workspace);
         return `【文件：${file.path}】\n\`\`\`\n${loaded.content}\n\`\`\`\n`;
       }),
     );
@@ -420,7 +470,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       attachmentDrafts.current.set(selected, attachments);
     }
     try {
-      const session = await createSession(model);
+      const session = await createSession(model, undefined, workspace);
       setSessions((prev) => [session, ...prev]);
       setSelected(session.id);
       setMessages([]);
@@ -500,7 +550,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     let sessionId = selected;
     if (!sessionId) {
       try {
-        const session = await createSession(model, text || files[0]?.path);
+        const session = await createSession(model, text || files[0]?.path, workspace);
         setSessions((prev) => [session, ...prev]);
         setSelected(session.id);
         sessionId = session.id;
@@ -966,6 +1016,39 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                 )}
               </select>
               </label>
+              <label
+                className="composer-model composer-workspace"
+                title="工作区目录：@ 文件与 read_file 工具都限定在这里"
+              >
+                <Icon name="file" size={12} />
+                <select
+                  value={workspace}
+                  onChange={(event) => void changeWorkspace(event.target.value)}
+                  onFocus={() => {
+                    void fetchWorkspaceDirs()
+                      .then((value) => setWorkspaceDirs(value.directories))
+                      .catch((err) => setError(errorText(err)));
+                  }}
+                  disabled={streaming}
+                >
+                  {workspaceDirs.map((dir) => (
+                    <option key={dir} value={dir}>
+                      {dir ? `/${dir}` : "/（根目录）"}
+                    </option>
+                  ))}
+                  {workspace && !workspaceDirs.includes(workspace) && (
+                    <option value={workspace}>/{workspace}</option>
+                  )}
+                </select>
+              </label>
+              <button
+                className="icon-btn"
+                title="新建工作区子目录"
+                onClick={() => void newWorkspaceDir()}
+                disabled={streaming}
+              >
+                <Icon name="plus" size={12} />
+              </button>
               <button
                 className={`ghost small composer-settings ${Object.keys(generation).length > 0 ? "on" : ""}`}
                 onClick={() => setShowGeneration((value) => !value)}

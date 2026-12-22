@@ -177,6 +177,8 @@ export interface SessionSummary {
   id: string;
   title: string;
   model_id: string;
+  /** Workspace subdirectory for `@` files and tools ("" = root). */
+  workspace: string;
   created_at: number;
   updated_at: number;
   message_count: number;

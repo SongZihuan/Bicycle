@@ -279,10 +279,10 @@ export const fetchSessions = (limit = 50, cursor?: string | null, q?: string) =>
   return controlFetch<SessionPage>(`/control/sessions?${params}`);
 };
 
-export const createSession = (modelId: string, title?: string) =>
+export const createSession = (modelId: string, title?: string, workspace?: string) =>
   controlFetch<SessionSummary>("/control/sessions", {
     method: "POST",
-    body: JSON.stringify({ model_id: modelId, title }),
+    body: JSON.stringify({ model_id: modelId, title, workspace }),
   });
 
 export const fetchSession = (id: string, before?: number | null, limit = 100) => {
@@ -295,7 +295,7 @@ export const fetchSession = (id: string, before?: number | null, limit = 100) =>
 
 export const updateSession = (
   id: string,
-  body: { title?: string; model_id?: string },
+  body: { title?: string; model_id?: string; workspace?: string },
 ) =>
   controlFetch<SessionSummary>(`/control/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
@@ -478,19 +478,32 @@ export const searchKb = (collectionId: string, query: string, topK = 4) =>
 
 // --------------------------------------------------------------- workspace
 
-export const fetchWorkspaceFiles = (q?: string) => {
+export const fetchWorkspaceFiles = (q?: string, root?: string) => {
   const params = new URLSearchParams();
   if (q) params.set("q", q);
+  if (root) params.set("root", root);
   const suffix = params.toString();
   return controlFetch<WorkspaceListing>(
     `/control/workspace${suffix ? `?${suffix}` : ""}`,
   );
 };
 
-export const fetchWorkspaceFile = (path: string) =>
-  controlFetch<WorkspaceFileContent>(
-    `/control/workspace/file?path=${encodeURIComponent(path)}`,
+export const fetchWorkspaceFile = (path: string, root?: string) => {
+  const params = new URLSearchParams({ path });
+  if (root) params.set("root", root);
+  return controlFetch<WorkspaceFileContent>(
+    `/control/workspace/file?${params}`,
   );
+};
+
+export const fetchWorkspaceDirs = () =>
+  controlFetch<{ directories: string[] }>("/control/workspace/dirs");
+
+export const createWorkspaceDir = (path: string) =>
+  controlFetch<{ created: string }>("/control/workspace/dirs", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
 
 export const fetchKbChunks = (documentId: string, limit = 200, offset = 0) =>
   controlFetch<KbChunk[]>(

@@ -64,6 +64,9 @@ pub struct CreateBody {
     pub model_id: String,
     #[serde(default)]
     pub title: Option<String>,
+    /// Workspace subdirectory for tools and `@` selection ("" = root).
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -72,6 +75,8 @@ pub struct UpdateBody {
     pub title: Option<String>,
     #[serde(default)]
     pub model_id: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 
 /// One conversation with a page of its messages.
@@ -108,11 +113,27 @@ pub async fn create_session(
         return Err(bad_request("model_id is required"));
     }
     let title = body.title.as_deref().unwrap_or_default();
-    let session = state
+    let mut session = state
         .sessions
         .create(&body.model_id, title)
         .await
         .map_err(internal)?;
+    if let Some(workspace) = body.workspace.as_deref().map(str::trim)
+        && !workspace.is_empty()
+    {
+        crate::workspace::validate_relative(workspace).map_err(|err| bad_request(&err))?;
+        state
+            .sessions
+            .set_workspace(&session.id, workspace)
+            .await
+            .map_err(internal)?;
+        session = state
+            .sessions
+            .get(&session.id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| not_found(&session.id))?;
+    }
     Ok((StatusCode::CREATED, Json(session)))
 }
 
@@ -167,6 +188,18 @@ pub async fn update_session(
         }
         // The old placement (and its KV) no longer belongs to this session.
         state.scheduler.lock().await.release_session(&id);
+    }
+    if let Some(workspace) = body.workspace {
+        let workspace = workspace.trim();
+        crate::workspace::validate_relative(workspace).map_err(|err| bad_request(&err))?;
+        if !state
+            .sessions
+            .set_workspace(&id, workspace)
+            .await
+            .map_err(internal)?
+        {
+            return Err(not_found(&id));
+        }
     }
 
     let session = state

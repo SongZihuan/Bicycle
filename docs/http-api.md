@@ -128,17 +128,20 @@
 | POST | `/control/models/{model_id}/sources/probe` | 并行检测该模型各下载源在当前网络是否可达（1 字节 Range 请求） |
 | DELETE | `/control/models/{model_id}` | 删除本机缓存的模型文件（保留 `catalog.json` 与 `manifest.json`，可重新下载） |
 | GET/POST | `/control/sessions` | 会话列表 / 创建 |
-| GET/PATCH/DELETE | `/control/sessions/{id}` | 会话详情 / 改名换模型 / 删除 |
+| GET/PATCH/DELETE | `/control/sessions/{id}` | 会话详情 / 改名、换模型、换工作区 / 删除 |
 | POST | `/control/sessions/{id}/messages` | 发送消息（SSE，原生事件） |
 | GET/POST | `/control/api-keys` | 列出 / 创建 API key |
 | GET/PATCH/DELETE | `/control/api-keys/{id}` | 查看 / 修改 / 删除 key |
 | POST | `/control/api-keys/{id}/rotate` | 轮换 key secret |
 | GET | `/control/audit` | 工具执行审计（`limit` / `offset`，最新优先） |
 | GET | `/control/mcp` | 已连接 MCP 服务器及其工具（命名空间名、原始名、描述） |
-| GET | `/control/workspace` | 工作区文件列表（`q` 过滤、`limit` 截断；相对路径 + 大小） |
-| GET | `/control/workspace/file?path=…` | 读取工作区内的文本文件（最多 256 KiB，超出截断） |
+| GET | `/control/workspace` | 工作区文件列表（`root` 子目录、`q` 过滤、`limit` 截断；相对路径 + 大小） |
+| GET | `/control/workspace/file?path=…` | 读取工作区内的文本文件（`root` 子目录；最多 256 KiB，超出截断） |
+| GET/POST | `/control/workspace/dirs` | 列出可选的子目录 / 新建子目录（`{ "path": "project-a" }`） |
 
-`/control/workspace` 与路由端工具共用 `<data_dir>/workspace` 沙箱：绝对路径、`..` 和指向沙箱外的符号链接都会被拒绝。桌面端聊天输入框的 `@` 文件选择就调用这两个接口：选中的文件以标签形式锁定在输入框（按会话保存草稿，可点 × 移除），发送时才读取内容并以 `【文件：路径】` 代码块加入消息。
+`/control/workspace` 与路由端工具共用 `<data_dir>/workspace` 沙箱：绝对路径、`..` 和指向沙箱外的符号链接都会被拒绝。桌面端聊天输入框的 `@` 文件选择就调用这些接口：选中的文件以标签形式锁定在输入框（按会话保存草稿，可点 × 移除），发送时才读取内容并以 `【文件：路径】` 代码块加入消息。
+
+会话可以选定一个工作区子目录（`PATCH /control/sessions/{id}` 的 `workspace` 字段，存于会话 metadata）：`@` 文件选择、文件读取和 `read_file` 工具都以它为根，未设置时为工作区根目录。
 
 `/control/sessions` 是桌面端的富界面；`/v1/conversations` 是同一份 SQLite 历史的 OpenAI 兼容视图，两者读写同一份数据。
 

@@ -81,6 +81,8 @@ pub struct SessionSummary {
     pub id: String,
     pub title: String,
     pub model_id: String,
+    /// Workspace subdirectory tools and `@` selection use ("" = root).
+    pub workspace: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub message_count: i64,
@@ -269,7 +271,8 @@ impl SessionStore {
     pub async fn get(&self, id: &str) -> Result<Option<SessionSummary>, SessionError> {
         let row = sqlx::query(
             "SELECT s.id, s.title, s.model_id, s.created_at, s.updated_at,
-                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
+                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
+                    s.metadata
              FROM sessions s
              WHERE s.id = ?1",
         )
@@ -283,7 +286,8 @@ impl SessionStore {
     pub async fn list(&self) -> Result<Vec<SessionSummary>, SessionError> {
         let rows = sqlx::query(
             "SELECT s.id, s.title, s.model_id, s.created_at, s.updated_at,
-                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
+                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
+                    s.metadata
              FROM sessions s
              ORDER BY s.updated_at DESC, s.id",
         )
@@ -476,6 +480,26 @@ impl SessionStore {
         Ok(changed > 0)
     }
 
+    /// Set the session's workspace subdirectory ("" = the workspace root).
+    ///
+    /// Stored in the metadata JSON, so no schema migration is needed.
+    pub async fn set_workspace(&self, id: &str, workspace: &str) -> Result<bool, SessionError> {
+        let Some(mut metadata) = self.metadata(id).await? else {
+            return Ok(false);
+        };
+        if !metadata.is_object() {
+            metadata = serde_json::json!({});
+        }
+        if workspace.is_empty() {
+            if let Some(object) = metadata.as_object_mut() {
+                object.remove("workspace");
+            }
+        } else {
+            metadata["workspace"] = serde_json::json!(workspace);
+        }
+        self.set_metadata(id, &metadata).await
+    }
+
     /// Change the model a session is bound to.
     pub async fn set_model(&self, id: &str, model_id: &str) -> Result<bool, SessionError> {
         let changed =
@@ -542,7 +566,8 @@ impl SessionStore {
         };
         let rows = sqlx::query(&format!(
             "SELECT s.id, s.title, s.model_id, s.created_at, s.updated_at,
-                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
+                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
+                    s.metadata
              FROM sessions s
              WHERE (?1 = '' OR instr(s.title, ?1) > 0)
                AND (?2 IS NULL OR {walk})
@@ -677,10 +702,16 @@ impl SessionStore {
 }
 
 fn row_to_summary(row: &SqliteRow) -> Result<SessionSummary, sqlx::Error> {
+    let metadata: String = row.try_get(6)?;
+    let workspace = serde_json::from_str::<serde_json::Value>(&metadata)
+        .ok()
+        .and_then(|value| value.get("workspace")?.as_str().map(str::to_owned))
+        .unwrap_or_default();
     Ok(SessionSummary {
         id: row.try_get(0)?,
         title: row.try_get(1)?,
         model_id: row.try_get(2)?,
+        workspace,
         created_at: row.try_get(3)?,
         updated_at: row.try_get(4)?,
         message_count: row.try_get(5)?,
@@ -867,6 +898,25 @@ mod tests {
         let title = truncate_title(&long);
         assert_eq!(title.chars().count(), TITLE_MAX_CHARS + 1);
         assert!(title.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn workspace_lives_in_session_metadata() {
+        let store = SessionStore::open_in_memory().await.unwrap();
+        let session = store.create("m", "对话").await.unwrap();
+        assert_eq!(session.workspace, "");
+
+        assert!(store.set_workspace(&session.id, "project-a").await.unwrap());
+        assert_eq!(
+            store.get(&session.id).await.unwrap().unwrap().workspace,
+            "project-a"
+        );
+        assert_eq!(store.list().await.unwrap()[0].workspace, "project-a");
+
+        // Clearing removes the key again.
+        assert!(store.set_workspace(&session.id, "").await.unwrap());
+        assert_eq!(store.get(&session.id).await.unwrap().unwrap().workspace, "");
+        assert!(!store.set_workspace("missing", "x").await.unwrap());
     }
 
     #[test]

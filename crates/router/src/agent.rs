@@ -58,6 +58,8 @@ pub async fn run_agent_loop(
     let max_rounds = max_rounds.max(1);
     let mut prompt_tokens = 0u32;
     let mut completion_tokens = 0u32;
+    // The session's workspace subdirectory scopes every router-side file tool.
+    let workspace = session_workspace(state, session_id).await;
 
     // Cascade: when a tool-selector SLM is configured, it picks the first
     // tool and runs it before the executor starts, so the executor answers
@@ -77,6 +79,7 @@ pub async fn run_agent_loop(
             state,
             session_id,
             &mut request.messages,
+            &workspace,
             &text,
             &name,
             &arguments,
@@ -122,6 +125,7 @@ pub async fn run_agent_loop(
                     state,
                     session_id,
                     &mut request.messages,
+                    &workspace,
                     &aggregated.text,
                     &name,
                     &arguments,
@@ -158,6 +162,7 @@ async fn execute_tool_round(
     state: &AppState,
     session_id: &str,
     messages: &mut Vec<ChatMessage>,
+    workspace: &Path,
     envelope_text: &str,
     name: &str,
     arguments: &Value,
@@ -165,7 +170,7 @@ async fn execute_tool_round(
 ) -> Result<String, String> {
     let started = Instant::now();
     let result = if known {
-        execute_tool(state, name, arguments).await
+        execute_tool(state, name, arguments, workspace).await
     } else {
         Err(format!("unknown tool {name:?}"))
     };
@@ -201,6 +206,7 @@ pub async fn execute_tool(
     state: &AppState,
     name: &str,
     arguments: &Value,
+    workspace: &Path,
 ) -> Result<String, String> {
     if !state.config.agent.permits(name) {
         return Err(format!(
@@ -208,7 +214,7 @@ pub async fn execute_tool(
         ));
     }
     match name {
-        "read_file" => read_file(&workspace_root(state), arguments),
+        "read_file" => read_file(workspace, arguments),
         "kb_search" => kb_search(state, arguments).await,
         other => match state.mcp.call(other, arguments).await {
             Some(result) => result,
@@ -219,6 +225,26 @@ pub async fn execute_tool(
 
 fn workspace_root(state: &AppState) -> PathBuf {
     state.config.data_dir.join("workspace")
+}
+
+/// Workspace root for a session: its metadata subdirectory inside the router
+/// workspace, falling back to the root when unset or invalid.
+async fn session_workspace(state: &AppState, session_id: &str) -> PathBuf {
+    let root = workspace_root(state);
+    let relative = state
+        .sessions
+        .metadata(session_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|metadata| {
+            metadata
+                .get("workspace")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    crate::workspace::resolve_dir(&root, &relative).unwrap_or(root)
 }
 
 /// Read a UTF-8-ish file confined to `root`.

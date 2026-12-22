@@ -41,13 +41,30 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>) -> (StatusCode, Value) {
+    call_with_body(app, method, uri, token, None).await
+}
+
+async fn call_with_body(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let mut request = Request::builder().method(method).uri(uri);
     if let Some(token) = token {
         request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
     }
+    let body = match body {
+        Some(value) => {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_vec(&value).unwrap())
+        }
+        None => Body::empty(),
+    };
     let response = app
         .clone()
-        .oneshot(request.body(Body::empty()).unwrap())
+        .oneshot(request.body(body).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -137,6 +154,40 @@ async fn workspace_files_are_listed_and_read_inside_the_sandbox() {
     assert_eq!(status, StatusCode::OK, "{file}");
     assert_eq!(file["content"], "年假 10 天");
     assert_eq!(file["truncated"], false);
+
+    // Session-scoped subdirectories: list, create, then browse one.
+    let (status, dirs) = call(&app, "GET", "/control/workspace/dirs", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{dirs}");
+    assert_eq!(dirs["directories"], serde_json::json!(["", "docs"]));
+
+    let (status, created) = call_with_body(
+        &app,
+        "POST",
+        "/control/workspace/dirs",
+        Some(&token),
+        Some(serde_json::json!({ "path": "project/src" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["created"], "project/src");
+    assert!(dir.join("workspace/project/src").is_dir());
+
+    let (status, docs) = call(&app, "GET", "/control/workspace?root=docs", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{docs}");
+    assert_eq!(docs["files"][0]["path"], "policy.md");
+
+    let (status, file) = call(
+        &app,
+        "GET",
+        "/control/workspace/file?root=docs&path=policy.md",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{file}");
+    assert_eq!(file["content"], "# 制度");
+
+    let (status, _) = call(&app, "GET", "/control/workspace?root=..%2F..", Some(&token)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Escapes and missing files are rejected without touching the disk.
     for path in ["..%2Fpairing.json", "%2Fetc%2Fhosts", "missing.txt"] {
