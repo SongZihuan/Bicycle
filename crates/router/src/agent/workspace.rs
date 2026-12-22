@@ -22,8 +22,14 @@ pub const MAX_LISTED_FILES: usize = 2000;
 pub enum WorkspaceError {
     #[error("path {path:?} escapes the workspace")]
     PathEscape { path: String },
-    #[error("workspace {path:?} is outside the allowed roots (add it to [agent] workspace_roots)")]
+    #[error(
+        "workspace {path:?} is outside the allowed roots (select it with + in the console or add it to [agent] workspace_roots)"
+    )]
     OutsideAllowedRoots { path: String },
+    #[error(
+        "workspace root {path:?} must be an existing absolute directory other than the filesystem root"
+    )]
+    InvalidExternalRoot { path: String },
     #[error("{path:?} is not a file")]
     NotAFile { path: String },
     #[error("{path:?} is not a directory")]
@@ -193,6 +199,30 @@ pub fn resolve_workspace(
     Err(WorkspaceError::OutsideAllowedRoots {
         path: selector.to_owned(),
     })
+}
+
+/// Validate and canonicalize an external directory to authorize as a
+/// workspace root. Relative paths, missing directories and the bare
+/// filesystem root are rejected.
+pub fn authorize_external_root(path: &str) -> Result<PathBuf, WorkspaceError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).is_absolute() {
+        return Err(WorkspaceError::InvalidExternalRoot {
+            path: trimmed.to_owned(),
+        });
+    }
+    let target = Path::new(trimmed)
+        .canonicalize()
+        .map_err(|source| WorkspaceError::OpenPath {
+            path: trimmed.to_owned(),
+            source,
+        })?;
+    if !target.is_dir() || target.parent().is_none() {
+        return Err(WorkspaceError::InvalidExternalRoot {
+            path: trimmed.to_owned(),
+        });
+    }
+    Ok(target)
 }
 
 /// Recursively list directories under `root`; the root itself is `""`.
@@ -450,6 +480,24 @@ mod tests {
         for dir in [root, project, outside] {
             std::fs::remove_dir_all(dir).ok();
         }
+    }
+
+    #[test]
+    fn external_roots_must_be_existing_absolute_directories() {
+        let project = temp_dir("auth-root");
+        std::fs::write(project.join("a.txt"), "a").unwrap();
+
+        assert_eq!(
+            authorize_external_root(project.to_str().unwrap()).unwrap(),
+            project.canonicalize().unwrap()
+        );
+        assert!(authorize_external_root("").is_err());
+        assert!(authorize_external_root("relative/path").is_err());
+        assert!(authorize_external_root("/definitely/missing/bicycle").is_err());
+        assert!(authorize_external_root("/").is_err());
+        assert!(authorize_external_root(project.join("a.txt").to_str().unwrap()).is_err());
+
+        std::fs::remove_dir_all(project).ok();
     }
 
     #[cfg(unix)]

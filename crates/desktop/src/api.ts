@@ -506,6 +506,12 @@ export const createWorkspaceDir = (path: string) =>
     body: JSON.stringify({ path }),
   });
 
+export const addWorkspaceRoot = (path: string) =>
+  controlFetch<{ root: string; directories: WorkspaceDir[] }>(
+    "/control/workspace/roots",
+    { method: "POST", body: JSON.stringify({ path }) },
+  );
+
 export const fetchKbChunks = (documentId: string, limit = 200, offset = 0) =>
   controlFetch<KbChunk[]>(
     `/control/kb/documents/${encodeURIComponent(documentId)}/chunks?limit=${limit}&offset=${offset}`,

@@ -162,12 +162,7 @@ pub async fn session_workspace(state: &AppState, session_id: &str) -> PathBuf {
                 .map(str::to_owned)
         })
         .unwrap_or_default();
-    workspace::resolve_workspace(
-        &root,
-        &state.config.agent.workspace_roots,
-        &relative,
-    )
-    .unwrap_or_else(|err| {
+    workspace::resolve_workspace(&root, &state.workspace_roots().await, &relative).unwrap_or_else(|err| {
         tracing::warn!(session_id, %err, "cannot resolve session workspace; using default root");
         root
     })

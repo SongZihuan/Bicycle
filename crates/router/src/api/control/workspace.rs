@@ -1,9 +1,9 @@
 //! `/control/workspace`: browse and read the sandboxed workspace that
-//! router-side tools and the desktop console share.
-//!
-//! Paths are confined to `<data_dir>/workspace` by [`crate::agent::workspace`], so the
-//! console can preview files without gaining access to the rest of the disk.
-
+/// router-side tools and the desktop console share.
+///
+/// Paths are confined to `<data_dir>/workspace` (or an authorized external
+/// root) by [`crate::agent::workspace`], so the console can preview files
+/// without gaining access to the rest of the disk.
 use std::path::PathBuf;
 
 use axum::{
@@ -51,6 +51,20 @@ pub struct CreateDirRequest {
     pub path: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AddRootRequest {
+    /// Absolute path of an existing directory to authorize as a workspace root.
+    pub path: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AddRootResponse {
+    /// Canonical path stored in session `workspace` values.
+    pub root: String,
+    /// Updated picker listing, including the newly added root.
+    pub directories: Vec<WorkspaceDir>,
+}
+
 /// One selectable workspace entry for the desktop picker.
 #[derive(Debug, Serialize)]
 pub struct WorkspaceDir {
@@ -73,7 +87,7 @@ pub async fn list(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<WorkspaceListing>, RouterError> {
     authorize(&state, &headers)?;
-    let root = workspace_root(&state, query.root.as_deref())?;
+    let root = workspace_root(&state, query.root.as_deref()).await?;
     let limit = query
         .limit
         .unwrap_or(MAX_LISTED_FILES)
@@ -99,20 +113,46 @@ pub async fn file(
     Query(query): Query<FileQuery>,
 ) -> Result<Json<WorkspaceFileContent>, RouterError> {
     authorize(&state, &headers)?;
-    let root = workspace_root(&state, query.root.as_deref())?;
+    let root = workspace_root(&state, query.root.as_deref()).await?;
     Ok(Json(workspace::read_text(&root, &query.path)?))
 }
 
 /// `GET /control/workspace/dirs`: selectable workspace directories.
 ///
-/// The default workspace (and its subdirectories) first, then every
-/// `[agent] workspace_roots` entry that exists.
+/// The default workspace (and its subdirectories) first, then every allowed
+/// external root (`[agent] workspace_roots` and roots added via `add_root`).
 pub async fn dirs(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<DirsResponse>, RouterError> {
     authorize(&state, &headers)?;
-    let root = state.config.data_dir.join("workspace");
+    Ok(Json(DirsResponse {
+        directories: build_dirs(&state).await?,
+    }))
+}
+
+/// `POST /control/workspace/roots` with `{ "path": "/abs/dir" }`.
+///
+/// Authorizes an external directory for sessions and future tool calls, and
+/// persists it in `sessions.db` so it stays selectable across restarts.
+pub async fn add_root(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AddRootRequest>,
+) -> Result<Json<AddRootResponse>, RouterError> {
+    authorize(&state, &headers)?;
+    let canonical = workspace::authorize_external_root(&request.path)?;
+    state.sessions.add_workspace_root(&canonical).await?;
+    let root = canonical.to_string_lossy().into_owned();
+    Ok(Json(AddRootResponse {
+        root,
+        directories: build_dirs(&state).await?,
+    }))
+}
+
+async fn build_dirs(state: &AppState) -> Result<Vec<WorkspaceDir>, RouterError> {
+    let root = workspace::resolve_dir(&state.config.data_dir.join("workspace"), "")?;
+    let default_canonical = root.canonicalize().ok();
     let mut directories = Vec::new();
     for sub in workspace::list_dirs(&root, 400)? {
         directories.push(WorkspaceDir {
@@ -125,11 +165,8 @@ pub async fn dirs(
             group: "本机工作区".to_owned(),
         });
     }
-    for extra in &state.config.agent.workspace_roots {
-        let Ok(path) = extra.canonicalize() else {
-            continue;
-        };
-        if !path.is_dir() {
+    for path in state.workspace_roots().await {
+        if default_canonical.as_ref() == Some(&path) {
             continue;
         }
         let value = path.to_string_lossy().into_owned();
@@ -139,7 +176,7 @@ pub async fn dirs(
             group: "外部目录".to_owned(),
         });
     }
-    Ok(Json(DirsResponse { directories }))
+    Ok(directories)
 }
 
 /// `POST /control/workspace/dirs` with `{ "path": "project-a" }`.
@@ -167,10 +204,10 @@ pub async fn create_dir(
 
 /// The selected workspace: the sandbox root, one of its subdirectories, or an
 /// authorized external directory.
-fn workspace_root(state: &AppState, root: Option<&str>) -> Result<PathBuf, RouterError> {
+async fn workspace_root(state: &AppState, root: Option<&str>) -> Result<PathBuf, RouterError> {
     Ok(workspace::resolve_workspace(
         &state.config.data_dir.join("workspace"),
-        &state.config.agent.workspace_roots,
+        &state.workspace_roots().await,
         root.unwrap_or(""),
     )?)
 }

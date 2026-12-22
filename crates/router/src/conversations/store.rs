@@ -4,7 +4,7 @@
 //! throwaway KV cache. Schema mirrors docs/worker-protocol.md appendix B.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicI64, Ordering},
 };
 
@@ -416,6 +416,25 @@ impl SessionStore {
             metadata["workspace"] = serde_json::json!(workspace);
         }
         self.set_metadata(id, &metadata).await
+    }
+
+    /// External workspace roots authorized from the console, in add order.
+    pub async fn list_workspace_roots(&self) -> Result<Vec<PathBuf>, SessionError> {
+        let paths: Vec<String> =
+            sqlx::query_scalar("SELECT path FROM workspace_roots ORDER BY rowid")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(paths.into_iter().map(PathBuf::from).collect())
+    }
+
+    /// Authorize an external workspace root (idempotent; `path` must be canonical).
+    pub async fn add_workspace_root(&self, path: &Path) -> Result<(), SessionError> {
+        sqlx::query("INSERT OR IGNORE INTO workspace_roots (path, created_at) VALUES (?1, ?2)")
+            .bind(path.to_string_lossy().as_ref())
+            .bind(now_unix_ms())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Change the model a session is bound to.

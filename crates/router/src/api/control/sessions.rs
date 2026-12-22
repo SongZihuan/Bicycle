@@ -108,7 +108,7 @@ pub async fn create_session(
     {
         crate::agent::workspace::resolve_workspace(
             &state.config.data_dir.join("workspace"),
-            &state.config.agent.workspace_roots,
+            &state.workspace_roots().await,
             workspace,
         )?;
         state.sessions.set_workspace(&session.id, workspace).await?;
@@ -170,7 +170,7 @@ pub async fn update_session(
         let workspace = workspace.trim();
         crate::agent::workspace::resolve_workspace(
             &state.config.data_dir.join("workspace"),
-            &state.config.agent.workspace_roots,
+            &state.workspace_roots().await,
             workspace,
         )?;
         if !state.sessions.set_workspace(&id, workspace).await? {

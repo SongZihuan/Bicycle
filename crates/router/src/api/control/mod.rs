@@ -122,6 +122,7 @@ pub fn routes(_state: &AppState) -> Router<AppState> {
             "/control/workspace/dirs",
             get(workspace::dirs).post(workspace::create_dir),
         )
+        .route("/control/workspace/roots", post(workspace::add_root))
         .route("/control/audit", get(audit::list_audit))
         .route("/control/mcp", get(mcp::status))
 }

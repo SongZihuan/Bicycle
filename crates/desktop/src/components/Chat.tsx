@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 
 import {
+  addWorkspaceRoot,
   createSession,
   createWorkspaceDir,
   deleteSession,
@@ -130,6 +132,10 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   /** Selectable workspace directories and the draft session's choice. */
   const [workspaceDirs, setWorkspaceDirs] = useState<WorkspaceDir[]>([]);
   const [draftWorkspace, setDraftWorkspace] = useState("");
+  const [workspaceMenu, setWorkspaceMenu] = useState(false);
+  const [pickingWorkspace, setPickingWorkspace] = useState(false);
+
+  const workspaceAddRef = useRef<HTMLDivElement>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -376,6 +382,25 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     [],
   );
 
+  // Close the workspace `+` menu on outside click or Escape.
+  useEffect(() => {
+    if (!workspaceMenu) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (!workspaceAddRef.current?.contains(event.target as Node)) {
+        setWorkspaceMenu(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setWorkspaceMenu(false);
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [workspaceMenu]);
+
   // -------------------------------------------------------------- actions
 
   async function changeWorkspace(next: string) {
@@ -394,6 +419,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   }
 
   async function newWorkspaceDir() {
+    setWorkspaceMenu(false);
     if (workspace.startsWith("/")) return;
     const name = window.prompt("新子目录名（相对当前工作区）");
     if (!name?.trim()) return;
@@ -405,6 +431,31 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       await changeWorkspace(created.created);
     } catch (err) {
       setError(errorText(err));
+    }
+  }
+
+  /** Pick a local folder (native dialog in Tauri), authorize it and select it. */
+  async function pickWorkspaceDir() {
+    setWorkspaceMenu(false);
+    if (streaming || pickingWorkspace) return;
+    setPickingWorkspace(true);
+    setError(null);
+    try {
+      let picked: string | null = null;
+      if ("__TAURI_INTERNALS__" in window) {
+        picked = await invoke<string | null>("pick_directory");
+      } else {
+        // Plain browser dev session without the Tauri shell.
+        picked = window.prompt("输入本机工作目录的绝对路径");
+      }
+      if (!picked?.trim()) return;
+      const added = await addWorkspaceRoot(picked.trim());
+      setWorkspaceDirs(added.directories);
+      await changeWorkspace(added.root);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setPickingWorkspace(false);
     }
   }
 
@@ -1049,7 +1100,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                 className="composer-model composer-workspace"
                 title="工作区目录：@ 文件与 read_file 工具都限定在这里"
               >
-                <Icon name="file" size={12} />
+                <Icon name="folder" size={12} />
                 <select
                   value={workspace}
                   onChange={(event) => void changeWorkspace(event.target.value)}
@@ -1075,18 +1126,43 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                     )}
                 </select>
               </label>
-              <button
-                className="icon-btn"
-                title={
-                  workspace.startsWith("/")
-                    ? "外部目录的子目录请在文件系统中管理"
-                    : "新建工作区子目录"
-                }
-                onClick={() => void newWorkspaceDir()}
-                disabled={streaming || workspace.startsWith("/")}
-              >
-                <Icon name="plus" size={12} />
-              </button>
+              <div className="workspace-add" ref={workspaceAddRef}>
+                <button
+                  className={`icon-btn ${workspaceMenu ? "on" : ""}`}
+                  title="添加工作目录"
+                  onClick={() => setWorkspaceMenu((open) => !open)}
+                  disabled={streaming || pickingWorkspace}
+                >
+                  <Icon name="plus" size={12} />
+                </button>
+                {workspaceMenu && (
+                  <div className="workspace-menu">
+                    <button
+                      type="button"
+                      className="workspace-menu-item"
+                      onClick={() => void pickWorkspaceDir()}
+                      disabled={pickingWorkspace}
+                    >
+                      <Icon name="folder" size={13} />
+                      <span>{pickingWorkspace ? "选择中…" : "选择工作目录…"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="workspace-menu-item"
+                      onClick={() => void newWorkspaceDir()}
+                      disabled={workspace.startsWith("/")}
+                      title={
+                        workspace.startsWith("/")
+                          ? "外部目录的子目录请在文件系统中管理"
+                          : "在当前工作区下新建子目录"
+                      }
+                    >
+                      <Icon name="plus" size={13} />
+                      <span>新建子目录</span>
+                    </button>
+                  </div>
+                )}
+              </div>
               <button
                 className={`ghost small composer-settings ${Object.keys(generation).length > 0 ? "on" : ""}`}
                 onClick={() => setShowGeneration((value) => !value)}
