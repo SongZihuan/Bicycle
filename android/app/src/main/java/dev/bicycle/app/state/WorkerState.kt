@@ -85,6 +85,14 @@ data class WorkerStatus(
     /** Milliseconds until the next automatic reconnect (0 = none). */
     val retryInMs: Long = 0,
     val activeModel: String = "",
+    /** Load parameters resolved by the `:llm` engine (JSON); empty when unloaded. */
+    val engineConfig: String = "",
+    /** CPU calibration running in this process. */
+    val calibrating: Boolean = false,
+    /** Last calibration result (JSON); empty when none. */
+    val calibrationResult: String = "",
+    /** Why the last calibration failed; empty on success. */
+    val calibrationError: String = "",
     val sync: SyncStatus? = null,
     val syncFailed: Boolean = false,
     /** PC model repository, after the page asked the router for it. */
@@ -169,6 +177,26 @@ object WorkerState {
                 ramFreeBytes = DeviceInfo.availableMemoryBytes(context),
                 ramTotalBytes = DeviceInfo.totalMemoryBytes(context),
                 cpuCores = DeviceInfo.cpuCores(),
+            )
+        }
+    }
+
+    /** Publishes the parameters the `:llm` engine resolved for the resident model. */
+    fun publishEngineConfig(json: String) {
+        publish { it.copy(engineConfig = json) }
+    }
+
+    /** Publishes CPU calibration progress, result or error. */
+    fun publishCalibration(
+        running: Boolean = false,
+        resultJson: String = "",
+        error: String = "",
+    ) {
+        publish {
+            it.copy(
+                calibrating = running,
+                calibrationResult = resultJson,
+                calibrationError = error,
             )
         }
     }

@@ -111,6 +111,7 @@ class LlmBridge(context: Context) {
     /** Handles a lost binding: drop cached state and optionally rebind. */
     private fun lost(rebind: Boolean) {
         forgetLoaded()
+        WorkerState.publishEngineConfig("")
         synchronized(lock) {
             service = null
             connected = false
@@ -221,9 +222,16 @@ class LlmBridge(context: Context) {
         }
         // Persisted app-side tuning is applied on every load, so a restarted
         // service always runs with the saved settings.
-        svc.load(modelId, nCtx, EnginePrefs(app).optionsJson())
+        svc.load(modelId, nCtx, EnginePrefs(app).optionsJson(modelId))
+        publishResolvedConfig(svc)
         if (nCtx > 0) EnginePrefs(app).lastNCtx = nCtx
         remember(modelId, nCtx)
+    }
+
+    /** Mirrors the engine's resolved parameters into the UI state. */
+    private fun publishResolvedConfig(svc: ILlmService) {
+        val json = runCatching { svc.resolvedConfig() }.getOrDefault("")
+        WorkerState.publishEngineConfig(json)
     }
 
     /** Records the resident model and keeps it as the reload target. */
@@ -287,6 +295,9 @@ class LlmBridge(context: Context) {
         awaitService().warmup()
     }
 
+    /** Measures CPU thread throughput on the resident model. */
+    fun calibrate(): String = awaitService().calibrate()
+
     fun unload() {
         synchronized(this) {
             // Explicit unload: do not reload it behind the router's back.
@@ -294,6 +305,7 @@ class LlmBridge(context: Context) {
             desiredNCtx = 0
         }
         runCatching { awaitService().unload() }
+        WorkerState.publishEngineConfig("")
         forgetLoaded()
     }
 
@@ -320,7 +332,8 @@ class LlmBridge(context: Context) {
             if (desiredModel == model) desiredNCtx else 0
         }.takeIf { it > 0 } ?: EnginePrefs(app).lastNCtx
         AppLog.warn(TAG, "模型不在内存，任务到达时自动加载：$model")
-        svc.load(model, nCtx, EnginePrefs(app).optionsJson())
+        svc.load(model, nCtx, EnginePrefs(app).optionsJson(model))
+        publishResolvedConfig(svc)
         if (nCtx > 0) EnginePrefs(app).lastNCtx = nCtx
         remember(model, nCtx)
     }

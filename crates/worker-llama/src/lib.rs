@@ -11,6 +11,11 @@
 
 pub mod chat_template;
 
+mod calibration;
+mod tuning;
+
+pub use calibration::ThreadCalibration;
+
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     path::{Path, PathBuf},
@@ -39,6 +44,8 @@ const DEFAULT_N_CTX: u32 = 8192;
 const N_BATCH: u32 = 2048;
 /// Physical micro-batch.
 const N_UBATCH: u32 = 512;
+/// GPU layer request meaning "all layers"; llama.cpp clamps it to the model.
+const ALL_GPU_LAYERS: i32 = 999;
 /// Shortest common prefix worth keeping: below this a full prefill is cheaper
 /// than the KV bookkeeping.
 const MIN_KV_REUSE_TOKENS: usize = 32;
@@ -103,6 +110,14 @@ impl KvCacheType {
             Self::Q4_0 => sys::ggml_type_GGML_TYPE_Q4_0,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+            Self::Q4_0 => "q4_0",
+        }
+    }
 }
 
 /// How the model file is loaded into memory.
@@ -125,6 +140,15 @@ impl ModelLoadMode {
             Self::Mmap => sys::llama_load_mode_LLAMA_LOAD_MODE_MMAP,
             Self::Mlock => sys::llama_load_mode_LLAMA_LOAD_MODE_MLOCK,
             Self::MmapMlock => sys::llama_load_mode_LLAMA_LOAD_MODE_MMAP_MLOCK,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Mmap => "mmap",
+            Self::Mlock => "mlock",
+            Self::MmapMlock => "mmap_mlock",
         }
     }
 }
@@ -158,35 +182,133 @@ fn performance_cores() -> Option<usize> {
     None
 }
 
+/// Physical memory currently available to new work, when the platform
+/// exposes it.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn available_memory_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    meminfo.lines().find_map(|line| {
+        let rest = line.strip_prefix("MemAvailable:")?;
+        let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        Some(kib.saturating_mul(1024))
+    })
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+fn available_memory_bytes() -> Option<u64> {
+    None
+}
+
+/// Total GGUF bytes of the directory holding `path` (split shards included).
+fn model_file_bytes(path: &Path) -> u64 {
+    let fallback = || std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let Some(dir) = path.parent() else {
+        return fallback();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return fallback();
+    };
+    let total: u64 = entries
+        .flatten()
+        .filter(|entry| {
+            let path = entry.path();
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+                && !path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains("mmproj"))
+        })
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|meta| meta.len())
+        .sum();
+    if total == 0 { fallback() } else { total }
+}
+
+/// Memory-relevant metadata of a loaded model.
+///
+/// # Safety
+/// `model` must point to a valid loaded model.
+unsafe fn model_facts(model: *const sys::llama_model, file_bytes: u64) -> tuning::ModelFacts {
+    let as_u32 = |value: i32| u32::try_from(value.max(0)).unwrap_or(0);
+    // SAFETY: the caller guarantees a loaded model; every getter only reads
+    // metadata and the pointer is not retained.
+    unsafe {
+        tuning::ModelFacts {
+            // Some builds under-report split models; the files are the floor.
+            weights_bytes: sys::llama_model_size(model).max(file_bytes),
+            n_layer: as_u32(sys::llama_model_n_layer(model)),
+            n_head: as_u32(sys::llama_model_n_head(model)),
+            n_head_kv: as_u32(sys::llama_model_n_head_kv(model)),
+            n_embd: as_u32(sys::llama_model_n_embd(model)),
+            n_ctx_train: as_u32(sys::llama_model_n_ctx_train(model)),
+        }
+    }
+}
+
+/// Create a context with the given parameters.
+///
+/// # Safety
+/// `model` must be a valid loaded model owned by the caller.
+unsafe fn init_context(
+    model: *mut sys::llama_model,
+    n_ctx: u32,
+    n_batch: u32,
+    n_ubatch: u32,
+    n_threads: i32,
+    n_threads_batch: i32,
+    kv_type: KvCacheType,
+) -> *mut sys::llama_context {
+    // SAFETY: the caller guarantees `model` is loaded; all params are plain values.
+    unsafe {
+        let mut params = sys::llama_context_default_params();
+        params.n_ctx = n_ctx;
+        params.n_batch = n_batch;
+        params.n_ubatch = n_ubatch;
+        params.n_threads = n_threads;
+        params.n_threads_batch = n_threads_batch;
+        params.type_k = kv_type.to_sys();
+        params.type_v = kv_type.to_sys();
+        sys::llama_init_from_model(model, params)
+    }
+}
+
 /// App-side tuning applied on every model load.
 ///
 /// The Android UI persists these choices and hands them to the `:llm`
 /// process with each `load` call, so they survive app restarts.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct LoadTuning {
-    /// Decode threads; 0 = auto (performance cores on big.LITTLE, else cores - 1).
-    pub n_threads: u32,
-    /// Prompt-processing threads; 0 = auto (all cores - 1).
-    pub n_threads_batch: u32,
-    pub kv_type: KvCacheType,
-    /// Upper bound for the requested context; 0 = no cap.
-    pub n_ctx_cap: u32,
-    pub load_mode: ModelLoadMode,
-    /// Layers offloaded to the GPU; 0 = CPU only. Needs a GPU-enabled build.
-    pub n_gpu_layers: i32,
+    /// Derive every unset value from device memory and model metadata.
+    pub auto: bool,
+    /// Decode threads. `None` lets auto/calibration decide.
+    pub n_threads: Option<u32>,
+    /// Prompt-processing threads. `None` lets auto/calibration decide.
+    pub n_threads_batch: Option<u32>,
+    /// KV cache type. `None` lets auto decide.
+    pub kv_type: Option<KvCacheType>,
+    /// Upper bound for the requested context. `None` = no cap; still an upper
+    /// bound when auto is on.
+    pub n_ctx_cap: Option<u32>,
+    /// Weight load mode. `None` lets auto decide.
+    pub load_mode: Option<ModelLoadMode>,
+    /// Layers offloaded to the GPU. `None` lets auto decide; `Some(0)` forces
+    /// CPU only. Needs a GPU-enabled build.
+    pub n_gpu_layers: Option<i32>,
 }
 
-impl Default for LoadTuning {
-    fn default() -> Self {
-        Self {
-            n_threads: 0,
-            n_threads_batch: 0,
-            kv_type: KvCacheType::Q8_0,
-            n_ctx_cap: 0,
-            load_mode: ModelLoadMode::Auto,
-            n_gpu_layers: 0,
-        }
-    }
+/// Values actually used by the last successful load, after auto resolution.
+#[derive(Debug, Clone, Copy)]
+struct ResolvedTuning {
+    auto: bool,
+    n_ctx: u32,
+    kv_type: KvCacheType,
+    load_mode: ModelLoadMode,
+    n_gpu_layers: i32,
+    n_threads: i32,
+    n_threads_batch: i32,
+    n_batch: u32,
+    n_ubatch: u32,
+    budget_bytes: u64,
 }
 
 /// llama.cpp engine backed by a model directory.
@@ -211,6 +333,11 @@ pub struct LlamaEngine {
     template_cache: Option<(String, crate::chat_template::ChatTemplate)>,
     /// App-side load overrides (threads, KV type, load mode, context cap).
     tuning: LoadTuning,
+    /// Batch sizes actually used by the current context.
+    n_batch: u32,
+    n_ubatch: u32,
+    /// Parameters resolved by the last successful load (for logs/status).
+    resolved: Option<ResolvedTuning>,
 }
 
 // SAFETY: the engine is moved to the runner thread once and only used there;
@@ -232,6 +359,9 @@ impl LlamaEngine {
             cached_model: None,
             template_cache: None,
             tuning: LoadTuning::default(),
+            n_batch: N_BATCH,
+            n_ubatch: N_UBATCH,
+            resolved: None,
         }
     }
 
@@ -249,6 +379,29 @@ impl LlamaEngine {
     /// Actual context size of the loaded model (0 when unloaded).
     pub fn n_ctx(&self) -> u32 {
         self.n_ctx
+    }
+
+    /// Parameters resolved by the last successful load as a JSON object.
+    ///
+    /// Empty before the first load. The Android UI shows this after each load.
+    pub fn resolved_tuning_json(&self) -> String {
+        let Some(resolved) = self.resolved else {
+            return String::new();
+        };
+        serde_json::json!({
+            "model_id": self.active.as_deref().unwrap_or(""),
+            "auto": resolved.auto,
+            "n_ctx": resolved.n_ctx,
+            "kv_type": resolved.kv_type.as_str(),
+            "load_mode": resolved.load_mode.as_str(),
+            "n_gpu_layers": resolved.n_gpu_layers,
+            "n_threads": resolved.n_threads,
+            "n_threads_batch": resolved.n_threads_batch,
+            "n_batch": resolved.n_batch,
+            "n_ubatch": resolved.n_ubatch,
+            "budget_bytes": resolved.budget_bytes,
+        })
+        .to_string()
     }
 
     /// Locate the GGUF file of an installed model.
@@ -312,10 +465,10 @@ impl LlamaEngine {
             }
             // A non-causal encode batch must fit one micro-batch; report it
             // like a context overflow instead of failing inside llama.cpp.
-            if tokens.len() > N_UBATCH as usize {
+            if tokens.len() > self.n_ubatch as usize {
                 return Err(EngineError::ContextOverflow {
                     prompt_tokens: tokens.len() as u32,
-                    n_ctx: N_UBATCH,
+                    n_ctx: self.n_ubatch,
                 });
             }
             prompt_tokens += tokens.len() as u32;
@@ -393,38 +546,74 @@ impl Engine for LlamaEngine {
         let path = self.resolve_model(model_id)?;
         self.unload();
 
+        let file_bytes = model_file_bytes(&path);
+        let available = available_memory_bytes();
+        // Auto needs a memory reading; desktops without one keep the explicit
+        // app-side values instead of guessing.
+        let auto = self.tuning.auto && available.is_some();
+        // SAFETY: the backend is initialized and this only queries its
+        // compiled-in capabilities.
+        let gpu_offload = unsafe { sys::llama_supports_gpu_offload() };
+
         let path = CString::new(path.to_string_lossy().as_bytes())
             .map_err(|_| EngineError::Other("model path contains NUL".into()))?;
 
-        // Zero/false option values keep the app-side tuning.
+        // An explicit app value wins over auto; absent values keep the
+        // engine's own defaults.
         let gpu_layers = if config.n_gpu_layers > 0 {
             i32::try_from(config.n_gpu_layers).unwrap_or(i32::MAX)
-        } else if self.tuning.n_gpu_layers > 0 {
-            self.tuning.n_gpu_layers
+        } else if let Some(layers) = self.tuning.n_gpu_layers {
+            layers
+        } else if auto {
+            if gpu_offload {
+                // llama.cpp clamps this to the model's layer count.
+                ALL_GPU_LAYERS
+            } else {
+                0
+            }
         } else {
             self.n_gpu_layers
         };
-        let load_mode = if config.use_mlock {
+        // `Auto` means "let the engine decide", not "pin llama.cpp's auto".
+        let load_mode_override = self
+            .tuning
+            .load_mode
+            .filter(|mode| *mode != ModelLoadMode::Auto);
+        let requested_load_mode = if config.use_mlock {
             ModelLoadMode::MmapMlock
         } else if config.use_mmap {
             ModelLoadMode::Mmap
+        } else if let Some(mode) = load_mode_override {
+            mode
+        } else if auto {
+            tuning::initial_load_mode(file_bytes, available.unwrap_or(0))
         } else {
-            self.tuning.load_mode
+            ModelLoadMode::Auto
         };
 
-        // SAFETY: params are plain values; the path outlives the call.
-        let model = unsafe {
-            let mut params = sys::llama_model_default_params();
-            params.n_gpu_layers = gpu_layers;
-            params.load_mode = load_mode.to_sys();
-            sys::llama_model_load_from_file(path.as_ptr(), params)
+        let load_model = |mode: ModelLoadMode, layers: i32| {
+            // SAFETY: params are plain values; the path outlives the call.
+            unsafe {
+                let mut params = sys::llama_model_default_params();
+                params.n_gpu_layers = layers;
+                params.load_mode = mode.to_sys();
+                sys::llama_model_load_from_file(path.as_ptr(), params)
+            }
         };
+        let mut model = load_model(requested_load_mode, gpu_layers);
+        let mut load_mode = requested_load_mode;
+        if model.is_null() && matches!(load_mode, ModelLoadMode::Mlock | ModelLoadMode::MmapMlock) {
+            tracing::warn!(%model_id, ?load_mode, "locked model load failed; retrying with mmap");
+            load_mode = ModelLoadMode::Mmap;
+            model = load_model(load_mode, gpu_layers);
+        }
         if model.is_null() {
             return Err(EngineError::ModelMissing(model_id.to_owned()));
         }
 
         // SAFETY: `model` is a valid, owned pointer.
-        let vocab = unsafe { sys::llama_model_get_vocab(model) };
+        let mut vocab = unsafe { sys::llama_model_get_vocab(model) };
+        let facts = unsafe { model_facts(model, file_bytes) };
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
@@ -432,62 +621,137 @@ impl Engine for LlamaEngine {
         // phones. Prompt processing is compute-bound and uses every core.
         let threads = if config.n_threads > 0 {
             config.n_threads as i32
-        } else if self.tuning.n_threads > 0 {
-            self.tuning.n_threads as i32
+        } else if let Some(threads) = self.tuning.n_threads.filter(|threads| *threads > 0) {
+            threads as i32
         } else {
             performance_cores()
                 .unwrap_or(cores.saturating_sub(1).max(1))
                 .max(1) as i32
         };
-        let threads_batch = if self.tuning.n_threads_batch > 0 {
-            self.tuning.n_threads_batch as i32
-        } else {
-            cores.saturating_sub(1).max(1) as i32
-        };
-        let n_ctx = if config.n_ctx == 0 {
+        let threads_batch = self
+            .tuning
+            .n_threads_batch
+            .filter(|threads| *threads > 0)
+            .map_or_else(
+                || cores.saturating_sub(1).max(1) as i32,
+                |threads| threads as i32,
+            );
+
+        let requested_ctx = if config.n_ctx == 0 {
             DEFAULT_N_CTX
         } else {
             config.n_ctx
         };
-        let n_ctx = if self.tuning.n_ctx_cap > 0 {
-            n_ctx.min(self.tuning.n_ctx_cap)
-        } else {
-            n_ctx
+        let auto_plan =
+            auto.then(|| tuning::plan(requested_ctx, facts, available.unwrap_or(0), gpu_offload));
+        let ctx_cap = self.tuning.n_ctx_cap.filter(|cap| *cap > 0);
+        let n_ctx = match (auto_plan, ctx_cap) {
+            // A user cap is an upper bound, never a reason to exceed the plan.
+            (Some(plan), Some(cap)) => plan.n_ctx.min(cap),
+            (Some(plan), None) => plan.n_ctx,
+            (None, Some(cap)) => requested_ctx.min(cap),
+            (None, None) => requested_ctx,
         };
         let kv_type = match config.kv_type {
-            KvType::Unspecified => self.tuning.kv_type,
+            KvType::Unspecified => self
+                .tuning
+                .kv_type
+                .or(auto_plan.map(|plan| plan.kv_type))
+                .unwrap_or(KvCacheType::Q8_0),
             KvType::F16 => KvCacheType::F16,
             KvType::Q8_0 => KvCacheType::Q8_0,
             KvType::Q4_0 => KvCacheType::Q4_0,
         };
-        let kv_type = kv_type.to_sys();
-
-        // SAFETY: defaults come from llama.cpp itself; we override a few fields.
-        let ctx = unsafe {
-            let mut params = sys::llama_context_default_params();
-            params.n_ctx = n_ctx;
-            params.n_batch = N_BATCH;
-            params.n_ubatch = N_UBATCH;
-            params.n_threads = threads;
-            params.n_threads_batch = threads_batch;
-            params.type_k = kv_type;
-            params.type_v = kv_type;
-            let ctx = sys::llama_init_from_model(model, params);
-            if !ctx.is_null() {
-                ctx
+        let (n_batch, n_ubatch) =
+            auto_plan.map_or((N_BATCH, N_UBATCH), |plan| (plan.n_batch, plan.n_ubatch));
+        let mut applied_gpu_layers =
+            if self.tuning.n_gpu_layers.is_some() || config.n_gpu_layers > 0 {
+                gpu_layers
             } else {
-                // Some models (head size not a multiple of the block) cannot
-                // use quantized KV; retry with the f16 default.
-                tracing::warn!(%model_id, "quantized KV unsupported; retrying with f16");
-                let mut params = sys::llama_context_default_params();
-                params.n_ctx = n_ctx;
-                params.n_batch = N_BATCH;
-                params.n_ubatch = N_UBATCH;
-                params.n_threads = threads;
-                params.n_threads_batch = threads_batch;
-                sys::llama_init_from_model(model, params)
-            }
+                auto_plan.map_or(gpu_layers, |plan| plan.n_gpu_layers)
+            };
+
+        // SAFETY: `model` is loaded and owned here; params are plain values.
+        let mut ctx = unsafe {
+            init_context(
+                model,
+                n_ctx,
+                n_batch,
+                n_ubatch,
+                threads,
+                threads_batch,
+                kv_type,
+            )
         };
+        let mut effective_kv = kv_type;
+        if ctx.is_null() && kv_type != KvCacheType::F16 {
+            // Some models (head size not a multiple of the block) cannot use
+            // quantized KV; retry with the f16 default.
+            tracing::warn!(%model_id, "quantized KV unsupported; retrying with f16");
+            ctx = unsafe {
+                init_context(
+                    model,
+                    n_ctx,
+                    n_batch,
+                    n_ubatch,
+                    threads,
+                    threads_batch,
+                    KvCacheType::F16,
+                )
+            };
+            if !ctx.is_null() {
+                effective_kv = KvCacheType::F16;
+            }
+        }
+        if ctx.is_null() && applied_gpu_layers > 0 {
+            tracing::warn!(
+                %model_id,
+                "GPU context allocation failed; reloading the model on CPU"
+            );
+            // SAFETY: no context was created from this model, and the engine
+            // holds no other reference to it.
+            unsafe { sys::llama_model_free(model) };
+            applied_gpu_layers = 0;
+            model = load_model(load_mode, 0);
+            if model.is_null() {
+                return Err(EngineError::ModelMissing(model_id.to_owned()));
+            }
+            // SAFETY: `model` is valid and owned here.
+            vocab = unsafe { sys::llama_model_get_vocab(model) };
+            ctx = unsafe {
+                init_context(
+                    model,
+                    n_ctx,
+                    n_batch,
+                    n_ubatch,
+                    threads,
+                    threads_batch,
+                    effective_kv,
+                )
+            };
+        }
+        if ctx.is_null() && n_ctx > tuning::MIN_CTX {
+            let smaller = (n_ctx / 2).max(tuning::MIN_CTX);
+            tracing::warn!(
+                %model_id,
+                n_ctx = smaller,
+                "context allocation failed; retrying smaller with q4_0 KV"
+            );
+            ctx = unsafe {
+                init_context(
+                    model,
+                    smaller,
+                    n_batch,
+                    n_ubatch,
+                    threads,
+                    threads_batch,
+                    KvCacheType::Q4_0,
+                )
+            };
+            if !ctx.is_null() {
+                effective_kv = KvCacheType::Q4_0;
+            }
+        }
         if ctx.is_null() {
             // SAFETY: `model` is still owned here.
             unsafe { sys::llama_model_free(model) };
@@ -498,9 +762,39 @@ impl Engine for LlamaEngine {
         self.ctx = ctx;
         self.vocab = vocab;
         self.active = Some(model_id.to_owned());
+        self.n_batch = n_batch;
+        self.n_ubatch = n_ubatch;
         // SAFETY: `ctx` is valid.
         self.n_ctx = unsafe { sys::llama_n_ctx(ctx) };
-        tracing::info!(%model_id, n_ctx = self.n_ctx, threads, "llama model loaded");
+        let resolved = ResolvedTuning {
+            auto,
+            n_ctx: self.n_ctx,
+            kv_type: effective_kv,
+            load_mode,
+            n_gpu_layers: applied_gpu_layers,
+            n_threads: threads,
+            n_threads_batch: threads_batch,
+            n_batch,
+            n_ubatch,
+            budget_bytes: auto_plan.map_or(0, |plan| plan.budget_bytes),
+        };
+        self.resolved = Some(resolved);
+        tracing::info!(
+            %model_id,
+            auto = resolved.auto,
+            n_ctx = resolved.n_ctx,
+            kv = ?resolved.kv_type,
+            load_mode = ?resolved.load_mode,
+            gpu_layers = resolved.n_gpu_layers,
+            threads = resolved.n_threads,
+            threads_batch = resolved.n_threads_batch,
+            n_batch = resolved.n_batch,
+            n_ubatch = resolved.n_ubatch,
+            weights_mb = facts.weights_bytes / (1024 * 1024),
+            available_mb = available.unwrap_or(0) / (1024 * 1024),
+            budget_mb = auto_plan.map_or(0, |plan| plan.budget_bytes / (1024 * 1024)),
+            "llama model loaded"
+        );
         Ok(())
     }
 
@@ -520,6 +814,9 @@ impl Engine for LlamaEngine {
         self.vocab = ptr::null();
         self.active = None;
         self.n_ctx = 0;
+        self.n_batch = N_BATCH;
+        self.n_ubatch = N_UBATCH;
+        self.resolved = None;
         self.forget_cache();
     }
 
@@ -628,7 +925,7 @@ impl Engine for LlamaEngine {
         let sampler = unsafe { build_sampler(self.vocab, input.sampling, grammar.as_deref()) }?;
 
         let start = Instant::now();
-        let n_batch = (N_BATCH as usize).max(1);
+        let n_batch = (self.n_batch as usize).max(1);
         let mut processed = reuse;
         while processed < tokens.len() {
             let end = (processed + n_batch).min(tokens.len());
@@ -1222,6 +1519,43 @@ mod tests {
         // A template that does not compile never replaces the good one.
         assert!(cached_template(&mut cache, "{% for %}").is_err());
         assert_eq!(cache.as_ref().unwrap().0, "{{ eos_token }}");
+    }
+
+    #[test]
+    fn resolved_tuning_is_reported_as_json() {
+        let mut engine = LlamaEngine::new("/nonexistent");
+        engine.active = Some("test-model".into());
+        engine.resolved = Some(ResolvedTuning {
+            auto: true,
+            n_ctx: 4096,
+            kv_type: KvCacheType::Q4_0,
+            load_mode: ModelLoadMode::Mlock,
+            n_gpu_layers: 0,
+            n_threads: 4,
+            n_threads_batch: 7,
+            n_batch: 1024,
+            n_ubatch: 256,
+            budget_bytes: 6 * 1024 * 1024 * 1024,
+        });
+
+        let json: serde_json::Value =
+            serde_json::from_str(&engine.resolved_tuning_json()).expect("valid JSON");
+        assert_eq!(json["model_id"], "test-model");
+        assert_eq!(json["auto"], true);
+        assert_eq!(json["n_ctx"], 4096);
+        assert_eq!(json["kv_type"], "q4_0");
+        assert_eq!(json["load_mode"], "mlock");
+        assert_eq!(json["n_threads"], 4);
+        assert_eq!(json["n_threads_batch"], 7);
+        assert_eq!(json["n_batch"], 1024);
+        assert_eq!(json["n_ubatch"], 256);
+        assert_eq!(json["budget_bytes"], 6u64 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn resolved_tuning_is_empty_before_load() {
+        let engine = LlamaEngine::new("/nonexistent");
+        assert!(engine.resolved_tuning_json().is_empty());
     }
 
     #[test]

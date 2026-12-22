@@ -62,6 +62,7 @@ class WorkerService : Service() {
         const val ACTION_START = "dev.bicycle.app.action.START"
         const val ACTION_STOP = "dev.bicycle.app.action.STOP"
         const val ACTION_RESTART = "dev.bicycle.app.action.RESTART"
+        const val ACTION_CALIBRATE = "dev.bicycle.app.action.CALIBRATE"
 
         @Volatile
         var running: Boolean = false
@@ -76,6 +77,13 @@ class WorkerService : Service() {
             val intent = Intent(context, WorkerService::class.java).setAction(ACTION_START)
             if (fromBoot) intent.putExtra(EXTRA_FROM_BOOT, true)
             context.startForegroundService(intent)
+        }
+
+        /** Runs CPU thread calibration on the resident model. */
+        fun calibrate(context: Context) {
+            context.startService(
+                Intent(context, WorkerService::class.java).setAction(ACTION_CALIBRATE),
+            )
         }
 
         /** Tear the current session down and connect again (re-pairing). */
@@ -263,6 +271,11 @@ class WorkerService : Service() {
                 return START_STICKY
             }
 
+            ACTION_CALIBRATE -> {
+                calibrateThreads()
+                return START_NOT_STICKY
+            }
+
             else -> {
                 // A null intent means the system restarted the service after
                 // killing the process: reconnect with the stored pairing.
@@ -279,6 +292,40 @@ class WorkerService : Service() {
                 return START_STICKY
             }
         }
+    }
+
+    /**
+     * Benchmarks CPU thread counts on the resident model and stores the
+     * result.
+     *
+     * Runs on its own thread: the Binder call blocks and [LlmBridge] refuses
+     * to run on the main thread. [EnginePrefs] applies a calibration only to
+     * parameters the user has not pinned.
+     */
+    private fun calibrateThreads() {
+        val bridge = this.bridge
+        if (bridge == null) {
+            WorkerState.publishCalibration(error = "推理服务未运行")
+            return
+        }
+        if (WorkerState.status.value.generating) {
+            WorkerState.publishCalibration(error = "生成中，请稍后再校准")
+            return
+        }
+        WorkerState.publishCalibration(running = true)
+        Thread({
+            runCatching { bridge.calibrate() }
+                .onSuccess { json ->
+                    val model = runCatching { bridge.activeModel() }.getOrDefault("")
+                    EnginePrefs(this@WorkerService).saveCalibration(model, json)
+                    WorkerState.publishCalibration(resultJson = json)
+                    AppLog.info(TAG, "CPU 校准完成：$json")
+                }
+                .onFailure { err ->
+                    WorkerState.publishCalibration(error = err.message ?: "校准失败")
+                    AppLog.warn(TAG, "CPU 校准失败：${err.message}")
+                }
+        }, "thread-calibration").start()
     }
 
     /** Starts the worker session; returns false when it cannot start. */
@@ -387,6 +434,7 @@ class WorkerService : Service() {
         lastOnline = null
         lastSyncPhase = null
         lastModel = null
+        WorkerState.publishCalibration()
         WorkerState.publishStopped()
         if (hadSession) AppLog.info(TAG, "推理服务已停止")
     }

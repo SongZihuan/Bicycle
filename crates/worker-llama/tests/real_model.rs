@@ -66,6 +66,13 @@ fn loads_and_generates_with_a_real_model() {
 
     engine.warmup().expect("warmup");
 
+    let calibration = engine.calibrate_threads().expect("calibrate threads");
+    eprintln!("calibration: {calibration:?}");
+    assert!(calibration.n_threads >= 1);
+    assert!(calibration.n_threads_batch >= 1);
+    assert!(calibration.decode_tokens_per_sec > 0.0);
+    assert!(calibration.prefill_tokens_per_sec > 0.0);
+
     let messages = vec![ChatMessage {
         role: "user".into(),
         content: "Once upon a time".into(),
