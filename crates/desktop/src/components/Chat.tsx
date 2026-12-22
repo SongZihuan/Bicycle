@@ -657,7 +657,10 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
         return formatFileBlock(file.path, loaded.content);
       }),
     );
-    return blocks.join("\n") + (text.trim() ? `\n${text}` : "");
+    const blockPart = blocks.join("\n");
+    const trimmed = text.trim();
+    if (!blockPart) return trimmed;
+    return trimmed ? `${blockPart}\n${trimmed}` : blockPart;
   }
 
   function onListScroll() {
