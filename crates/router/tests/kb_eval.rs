@@ -278,6 +278,32 @@ impl Api {
     }
 }
 
+/// Newest audit row id, used to attribute entries to one eval case.
+async fn audit_max_id(api: &Api) -> Result<i64, String> {
+    let entries = api
+        .control(reqwest::Method::GET, "/control/audit?limit=1", None)
+        .await?;
+    Ok(entries
+        .as_array()
+        .and_then(|entries| entries.first())
+        .and_then(|entry| entry["id"].as_i64())
+        .unwrap_or(0))
+}
+
+/// Audit entries newer than `since`, newest first.
+async fn audit_since(api: &Api, since: i64) -> Result<Vec<Value>, String> {
+    let entries = api
+        .control(reqwest::Method::GET, "/control/audit?limit=100", None)
+        .await?;
+    Ok(entries
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry["id"].as_i64().unwrap_or(0) > since)
+        .collect())
+}
+
 // ============================================================================
 // Dataset
 // ============================================================================
@@ -327,6 +353,21 @@ struct ToolCase {
     expected_tool: Option<String>,
     #[serde(default)]
     expected_arguments: BTreeMap<String, String>,
+    /// Run tools for real (`auto_execute_tools`) and score the final answer.
+    #[serde(default)]
+    execute: bool,
+    /// Files written into `<data_dir>/workspace` (or `--workspace`) first.
+    #[serde(default)]
+    workspace: BTreeMap<String, String>,
+    /// The audit outcome of the executed tool must contain these terms.
+    #[serde(default)]
+    expected_tool_result_terms: Vec<Vec<String>>,
+    /// The final answer must contain one term of every group.
+    #[serde(default)]
+    expected_answer_terms: Vec<Vec<String>>,
+    /// The tool is expected to fail (missing file, denied permission, …).
+    #[serde(default)]
+    expect_tool_error: bool,
 }
 
 impl Dataset {
@@ -377,6 +418,25 @@ impl Dataset {
         for case in &self.tool {
             for tool in &case.tools {
                 tool_spec(tool)?;
+            }
+            if case.execute && case.expected_tool.is_none() {
+                return Err(format!(
+                    "case {:?}: execute cases need expected_tool",
+                    case.id
+                ));
+            }
+            for path in case.workspace.keys() {
+                let relative = Path::new(path);
+                if relative.is_absolute()
+                    || relative
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    return Err(format!(
+                        "case {:?}: workspace path {path:?} must stay inside the workspace",
+                        case.id
+                    ));
+                }
             }
         }
         Ok(())
@@ -626,6 +686,9 @@ struct CaseResult {
     /// Model that actually ran the case (routed runs differ per case).
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    /// Why the case could not run; its checks are excluded from the metrics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ttft_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -751,6 +814,8 @@ struct Args {
     chat_model: Option<String>,
     embedding_model: Option<String>,
     dataset: Option<PathBuf>,
+    /// Directory that receives `execute` cases' workspace files in live mode.
+    workspace: Option<PathBuf>,
     top_k: Option<usize>,
     out: Option<PathBuf>,
     label: Option<String>,
@@ -785,6 +850,9 @@ impl Args {
                 "--chat-model" => args.chat_model = Some(next_value(&mut iter, &flag)?),
                 "--embedding-model" => args.embedding_model = Some(next_value(&mut iter, &flag)?),
                 "--dataset" => args.dataset = Some(PathBuf::from(next_value(&mut iter, &flag)?)),
+                "--workspace" => {
+                    args.workspace = Some(PathBuf::from(next_value(&mut iter, &flag)?))
+                }
                 "--out" => args.out = Some(PathBuf::from(next_value(&mut iter, &flag)?)),
                 "--label" => args.label = Some(next_value(&mut iter, &flag)?),
                 "--top-k" => {
@@ -934,6 +1002,7 @@ async fn run(args: Args) -> Result<(), String> {
     let mut search_latency = Vec::new();
     let mut query_latency = Vec::new();
     let mut tool_latency = Vec::new();
+    let mut tool_execute_latency = Vec::new();
     let mut ttft_samples = Vec::new();
     let mut tok_per_s_samples = Vec::new();
     let mut models_used: BTreeMap<String, u32> = BTreeMap::new();
@@ -1121,6 +1190,7 @@ async fn run(args: Args) -> Result<(), String> {
             detail,
             latency_ms: elapsed_ms(started),
             model: response_model,
+            skipped: None,
             ttft_ms: None,
             tokens_per_sec: case_tokens_per_sec,
         });
@@ -1128,6 +1198,9 @@ async fn run(args: Args) -> Result<(), String> {
 
     // ---- Tool selection ----------------------------------------------------
     for case in &dataset.tool {
+        if case.execute {
+            continue;
+        }
         let mut checks = BTreeMap::new();
         let mut detail = Vec::new();
         let tools = case
@@ -1216,8 +1289,215 @@ async fn run(args: Args) -> Result<(), String> {
             detail,
             latency_ms,
             model: resolved_model,
+            skipped: None,
             ttft_ms,
             tokens_per_sec,
+        });
+    }
+
+    // ---- Tool execution: full cascade / agent loop with real results ------
+    for case in &dataset.tool {
+        if !case.execute {
+            continue;
+        }
+        let mut checks = BTreeMap::new();
+        let mut detail = Vec::new();
+        let tools = case
+            .tools
+            .iter()
+            .map(|name| tool_spec(name))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Workspace fixture: the mock router's data dir is known; a live
+        // router needs `--workspace <data_dir>/workspace`.
+        if !case.workspace.is_empty() {
+            let workspace = fixture
+                .as_ref()
+                .map(|fixture| fixture.dir.join("workspace"))
+                .or_else(|| args.workspace.clone());
+            let Some(workspace) = workspace else {
+                cases.push(CaseResult {
+                    id: case.id.clone(),
+                    kind: "tool",
+                    checks,
+                    detail: vec!["no workspace directory: pass --workspace".into()],
+                    latency_ms: 0.0,
+                    model: None,
+                    skipped: Some("no workspace directory (--workspace)".into()),
+                    ttft_ms: None,
+                    tokens_per_sec: None,
+                });
+                continue;
+            };
+            for (path, content) in &case.workspace {
+                let target = workspace.join(path);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|err| format!("{}: {err}", parent.display()))?;
+                }
+                std::fs::write(&target, content)
+                    .map_err(|err| format!("{}: {err}", target.display()))?;
+            }
+        }
+
+        let since = audit_max_id(&api).await.unwrap_or(0);
+        let started = Instant::now();
+        let response = api
+            .v1(
+                "/v1/chat/completions",
+                &json!({
+                    "model": request_model,
+                    "messages": [{ "role": "user", "content": case.prompt }],
+                    "tools": tools,
+                    "auto_execute_tools": true,
+                    "temperature": 0,
+                    "max_tokens": 256
+                }),
+            )
+            .await;
+        let latency_ms = elapsed_ms(started);
+        tool_execute_latency.push(latency_ms);
+        let (model, answer) = match response {
+            Ok(response) => {
+                let model = response["model"].as_str().map(str::to_owned);
+                if let Some(model) = &model {
+                    *models_used.entry(model.clone()).or_insert(0) += 1;
+                }
+                if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
+                    token_totals.prompt += usage["prompt_tokens"].as_u64().unwrap_or(0);
+                    token_totals.completion += usage["completion_tokens"].as_u64().unwrap_or(0);
+                }
+                (
+                    model,
+                    response["choices"]
+                        .get(0)
+                        .map(|choice| {
+                            choice["message"]["content"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_owned()
+                        })
+                        .unwrap_or_default(),
+                )
+            }
+            Err(err) => {
+                detail.push(format!("execute: {err}"));
+                (None, String::new())
+            }
+        };
+
+        let entries = audit_since(&api, since).await.unwrap_or_default();
+        let expected_tool = case.expected_tool.as_deref().unwrap_or_default();
+        let executed = entries
+            .iter()
+            .find(|entry| entry["tool"].as_str() == Some(expected_tool));
+        let execution_ok = executed
+            .is_some_and(|entry| entry["ok"].as_bool().unwrap_or(false) == !case.expect_tool_error);
+        checks.insert("tool_execution".into(), execution_ok);
+        metrics
+            .entry("tool_execution".into())
+            .or_default()
+            .record(execution_ok);
+        if !execution_ok {
+            detail.push(format!(
+                "execution: expected {expected_tool} (ok={}), audit after the call: {:?}",
+                !case.expect_tool_error,
+                entries
+                    .iter()
+                    .map(|entry| format!(
+                        "{} ok={}",
+                        entry["tool"].as_str().unwrap_or("?"),
+                        entry["ok"]
+                    ))
+                    .collect::<Vec<_>>()
+            ));
+        }
+
+        let selection_ok = executed.is_some();
+        checks.insert("tool_selection".into(), selection_ok);
+        metrics
+            .entry("tool_selection".into())
+            .or_default()
+            .record(selection_ok);
+
+        if !case.expected_arguments.is_empty() {
+            let arguments: Value = executed
+                .and_then(|entry| entry["arguments"].as_str())
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or(Value::Null);
+            let ok = case.expected_arguments.iter().all(|(key, expected)| {
+                arguments
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|actual| actual.contains(expected.as_str()))
+            });
+            checks.insert("tool_arguments".into(), ok);
+            metrics
+                .entry("tool_arguments".into())
+                .or_default()
+                .record(ok);
+            if !ok {
+                detail.push(format!(
+                    "arguments: expected {:?}, got {}",
+                    case.expected_arguments,
+                    executed
+                        .map(|entry| truncate(entry["arguments"].as_str().unwrap_or(""), 120))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+
+        if !case.expected_tool_result_terms.is_empty() {
+            let outcome = executed
+                .and_then(|entry| entry["outcome"].as_str())
+                .unwrap_or("");
+            let ok = case
+                .expected_tool_result_terms
+                .iter()
+                .all(|group| group.iter().any(|term| contains_norm(outcome, term)));
+            checks.insert("tool_result_terms".into(), ok);
+            metrics
+                .entry("tool_result_terms".into())
+                .or_default()
+                .record(ok);
+            if !ok {
+                detail.push(format!(
+                    "tool result {:?} missing {:?}",
+                    truncate(outcome, 120),
+                    case.expected_tool_result_terms
+                ));
+            }
+        }
+
+        if !case.expected_answer_terms.is_empty() {
+            let ok = case
+                .expected_answer_terms
+                .iter()
+                .all(|group| group.iter().any(|term| contains_norm(&answer, term)));
+            checks.insert("tool_answer_terms".into(), ok);
+            metrics
+                .entry("tool_answer_terms".into())
+                .or_default()
+                .record(ok);
+            if !ok {
+                detail.push(format!(
+                    "answer {:?} missing {:?}",
+                    truncate(&answer, 120),
+                    case.expected_answer_terms
+                ));
+            }
+        }
+
+        cases.push(CaseResult {
+            id: case.id.clone(),
+            kind: "tool",
+            checks,
+            detail,
+            latency_ms,
+            model,
+            skipped: None,
+            ttft_ms: None,
+            tokens_per_sec: None,
         });
     }
 
@@ -1231,6 +1511,9 @@ async fn run(args: Args) -> Result<(), String> {
     }
     if let Some(stats) = latency_stats(&mut tool_latency) {
         latency.insert("tool_chat".to_owned(), stats);
+    }
+    if let Some(stats) = latency_stats(&mut tool_execute_latency) {
+        latency.insert("tool_execute".to_owned(), stats);
     }
     let report = Report {
         dataset: dataset.name.clone(),
@@ -1389,6 +1672,14 @@ fn print_summary(report: &Report, out: &Path) {
     if let Some(tps) = report.tokens_per_sec {
         println!("  tokens/sec (mean)            {tps:>7.2}");
     }
+    let skipped = report
+        .cases
+        .iter()
+        .filter(|case| case.skipped.is_some())
+        .count();
+    if skipped > 0 {
+        println!("  skipped:                     {skipped} case(s)");
+    }
     println!("  report: {}", out.display());
 }
 
@@ -1482,6 +1773,21 @@ fn render_markdown(report: &Report) -> String {
     }
     if !any {
         out.push_str("(none)\n");
+    }
+    let skipped: Vec<&CaseResult> = report
+        .cases
+        .iter()
+        .filter(|case| case.skipped.is_some())
+        .collect();
+    if !skipped.is_empty() {
+        out.push_str("\n## Skipped\n\n");
+        for case in skipped {
+            out.push_str(&format!(
+                "- **{}**: {}\n",
+                case.id,
+                case.skipped.as_deref().unwrap_or("")
+            ));
+        }
     }
     out
 }

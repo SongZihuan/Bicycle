@@ -21,6 +21,11 @@ evals/kb/
 | `tool[].tools` | 工具表 | 该轮提供给模型的工具名（内置 `read_file` / `write_file` / `kb_search`） |
 | `tool[].expected_tool` | 工具选择金标准 | `null` 表示应当直接回答、不调用工具 |
 | `tool[].expected_arguments` | 参数金标准 | 每个键都必须出现，值按"包含"匹配（如 `query: "年假"` 匹配 "年假制度"） |
+| `tool[].execute` | 真正执行工具 | `true` 时发 `auto_execute_tools` 请求，用审计记录校验执行，并把最终回答纳入评分 |
+| `tool[].workspace` | 工作区夹具 | 用例执行前写入的文件（`路径: 内容`）；Mock 模式写进夹具目录，真实模式需 `--workspace <data_dir>/workspace` |
+| `tool[].expected_tool_result_terms` | 工具结果金标准 | 审计记录里的工具输出必须包含每组同义词之一 |
+| `tool[].expected_answer_terms` | 最终答案金标准 | 执行模型拿着工具结果写出的回答必须包含每组同义词之一 |
+| `tool[].expect_tool_error` | 期望工具失败 | 审计记录的 `ok` 必须为 `false`（如文件不存在、权限拒绝） |
 
 ## 指标
 
@@ -30,6 +35,8 @@ evals/kb/
 - **citation precision**：指向金标准的引用数 / 全部引用数（答案不标注时路由端返回全部检索结果，会被自然惩罚）。
 - **refusal accuracy**：应拒答的答成拒答，且不应拒答的没有拒答。
 - **tool selection / arguments**：首个工具调用是否与金标准一致，参数是否满足要求。
+- **tool execution**：审计记录里是否真的执行了该工具，成功/失败是否与期望一致。
+- **tool result / answer terms**：工具输出与最终回答是否包含金标准要点（专抓"选对工具但忽略结果"）。
 - **latency / TTFT / tok/s**：每次请求的墙钟延迟；工具选择走 SSE 时记录首 token 时间；吞吐由 worker 返回的 usage 估算。
 
 ## 运行
@@ -66,5 +73,6 @@ cargo test -p bicycle-router --test kb_eval -- \
 2. 在 `dataset.json` 里加用例，`gold_snippet` 必须是原文的精确子串；
 3. 用 `--min-recall` 之类的门槛把当前基线固定下来。
 
-工具用例只覆盖"选择"，不执行工具；执行与审计由 `crates/router/tests/tool_calling_e2e.rs`
-覆盖。
+`execute: true` 的用例会真正经过级联/agent loop 与审计（`crates/router/src/agent.rs`）；
+Mock 模式固定回复不会调用工具，因此这些指标在 Mock 报告里必然很低，只用于检查管线。
+真实模式跑执行用例时，`--workspace` 要指向路由端 `<data_dir>/workspace`，否则用例会被标记为 skipped。

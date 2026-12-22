@@ -201,6 +201,27 @@
       "tools": ["read_file", "kb_search"],
       "expected_tool": "kb_search",
       "expected_arguments": { "query": "报销" }
+    },
+    {
+      "id": "exec-read-notes",
+      "prompt": "读一下工作区里的 notes.txt，然后告诉我年假有几天。",
+      "tools": ["read_file"],
+      "execute": true,
+      "workspace": { "notes.txt": "员工每年享有 10 天带薪年假。" },
+      "expected_tool": "read_file",
+      "expected_arguments": { "path": "notes.txt" },
+      "expected_tool_result_terms": [["10 天", "10天"]],
+      "expected_answer_terms": [["10 天", "10天"]]
+    },
+    {
+      "id": "exec-read-missing",
+      "prompt": "读一下工作区里的 missing.txt，如果读不到就说明原因。",
+      "tools": ["read_file"],
+      "execute": true,
+      "expected_tool": "read_file",
+      "expected_arguments": { "path": "missing.txt" },
+      "expect_tool_error": true,
+      "expected_answer_terms": [["失败", "不存在", "无法", "没有找到", "读不到"]]
     }
   ]
 }
