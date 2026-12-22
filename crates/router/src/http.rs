@@ -52,7 +52,7 @@ use crate::{
     pairing::{PairingManager, constant_time_eq},
     registry::DeviceRegistry,
     repo::ModelRepository,
-    responses_api,
+    responses_api, routing,
     scheduler::{RouteError, Scheduler},
     session::{MessageStatus, SessionRuntimes, SessionStore, StoredMessage},
     session_api,
@@ -458,8 +458,44 @@ async fn get_model(State(state): State<AppState>, Path(model_id): Path<String>) 
 /// OpenAI-compatible chat completions backed by a connected worker.
 async fn chat_completions(
     State(state): State<AppState>,
-    OpenAiJson(req): OpenAiJson<ChatCompletionRequest>,
+    OpenAiJson(mut req): OpenAiJson<ChatCompletionRequest>,
 ) -> Response {
+    // `"model": "auto"` is resolved before validation: a policy may point the
+    // request at any installed model.
+    let mut preferred_device = None;
+    if req.model == routing::AUTO_MODEL {
+        let text = req
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.text())
+            .unwrap_or_default();
+        match routing::resolve(&state, &text, &req.model).await {
+            Ok(Some(decision)) => {
+                tracing::info!(
+                    target: "bicycle::routing",
+                    intent = %decision.intent,
+                    model = %decision.model,
+                    classifier = decision.classifier,
+                    classifier_ms = decision.classifier_ms,
+                    "routed request"
+                );
+                req.model = decision.model;
+                preferred_device = decision.device;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    err,
+                    Some("model"),
+                    Some("routing_failed"),
+                );
+            }
+        }
+    }
     if state.repo.get(&req.model).is_none() {
         return openai_error(
             StatusCode::NOT_FOUND,
@@ -659,6 +695,7 @@ async fn chat_completions(
             &mut worker_request,
             &tool_specs,
             state.config.agent.max_tool_rounds,
+            preferred_device.as_deref(),
         )
         .await
         {
@@ -704,7 +741,14 @@ async fn chat_completions(
         return Json(response).into_response();
     }
 
-    let dispatched = match chat::dispatch_chat(&state, &session_id, &worker_request).await {
+    let dispatched = match chat::dispatch_chat_with(
+        &state,
+        &session_id,
+        &worker_request,
+        preferred_device.as_deref(),
+    )
+    .await
+    {
         Ok(dispatched) => dispatched,
         Err(err) => {
             recorder

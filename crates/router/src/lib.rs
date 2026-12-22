@@ -34,6 +34,7 @@ mod private_file;
 pub mod registry;
 pub mod repo;
 pub mod responses_api;
+pub mod routing;
 pub mod scheduler;
 pub mod server;
 pub mod session;

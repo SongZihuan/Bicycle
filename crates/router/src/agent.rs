@@ -53,6 +53,7 @@ pub async fn run_agent_loop(
     request: &mut GenerateRequest,
     specs: &[ToolSpec],
     max_rounds: usize,
+    preferred_device: Option<&str>,
 ) -> Result<AgentOutcome, ChatError> {
     let ttft = Duration::from_secs(state.config.api.ttft_timeout_secs);
     let token_timeout = Duration::from_secs(state.config.api.token_timeout_secs);
@@ -61,7 +62,8 @@ pub async fn run_agent_loop(
     let mut completion_tokens = 0u32;
 
     for round in 0..max_rounds {
-        let dispatched = chat::dispatch_chat(state, session_id, request).await?;
+        let dispatched =
+            chat::dispatch_chat_with(state, session_id, request, preferred_device).await?;
         let mut generation = dispatched.generation;
         let aggregated = match chat::aggregate(&mut generation, None, ttft, token_timeout).await {
             Ok(aggregated) => aggregated,

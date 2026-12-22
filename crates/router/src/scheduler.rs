@@ -123,10 +123,14 @@ impl WorkerInfo {
 }
 
 /// A request to place.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RouteRequest {
     pub session_id: String,
     pub model_id: String,
+    /// Worker the caller would rather use (a routing rule's `device`).
+    /// Honored when that worker is capable and healthy; otherwise the normal
+    /// placement order applies, so a policy hint never fails a request.
+    pub preferred_device: Option<String>,
 }
 
 /// Where a request was placed.
@@ -274,6 +278,26 @@ impl Scheduler {
             return Err(reason);
         }
 
+        // A routing rule's preferred node wins over load balancing, but only
+        // while it can actually serve: a stale hint must not fail the request.
+        if let Some(preferred) = req.preferred_device.as_deref()
+            && let Some(worker) = healthy.iter().find(|w| w.device_id == preferred)
+        {
+            let ready = worker.is_ready(&req.model_id);
+            let reused_session = ready
+                && self
+                    .affinity
+                    .get(&req.session_id)
+                    .is_some_and(|bound| bound == preferred);
+            self.affinity
+                .insert(req.session_id.clone(), preferred.to_owned());
+            return Ok(RouteDecision {
+                device_id: preferred.to_owned(),
+                reused_session,
+                needs_load: !ready,
+            });
+        }
+
         // Affinity only pays off when the pinned worker still holds the model
         // (and therefore the session's KV cache).
         if let Some(bound) = self.affinity.get(&req.session_id)
@@ -348,6 +372,7 @@ mod tests {
         RouteRequest {
             session_id: session.into(),
             model_id: model.into(),
+            preferred_device: None,
         }
     }
 
@@ -581,5 +606,30 @@ mod tests {
         assert_eq!(decision.device_id, "b");
         assert!(!decision.reused_session);
         assert!(!decision.needs_load);
+    }
+
+    #[test]
+    fn preferred_device_wins_over_load_but_falls_back() {
+        let mut s = Scheduler::default();
+        s.upsert_worker(worker("fast", "m1", 0, 4.0));
+        s.upsert_worker(worker("slow", "m1", 0, 0.5));
+
+        let mut preferred = req("s1", "m1");
+        preferred.preferred_device = Some("slow".into());
+        assert_eq!(s.route(&preferred).unwrap().device_id, "slow");
+
+        // The hint is only a preference: no model there means normal routing.
+        let mut wrong_model = req("s2", "m2");
+        wrong_model.preferred_device = Some("slow".into());
+        s.upsert_worker(worker("other", "m2", 0, 1.0));
+        assert_eq!(s.route(&wrong_model).unwrap().device_id, "other");
+
+        // An unhealthy preferred worker is skipped too.
+        if let Some(worker) = s.worker_mut("slow") {
+            worker.battery_percent = 1;
+        }
+        let mut unhealthy = req("s3", "m1");
+        unhealthy.preferred_device = Some("slow".into());
+        assert_eq!(s.route(&unhealthy).unwrap().device_id, "fast");
     }
 }

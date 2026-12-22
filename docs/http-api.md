@@ -163,6 +163,15 @@
 - MCP：配置 `[mcp.servers.<name>]`（stdio，`command` / `args` / `env` / `cwd`）后，`auto_execute_tools` 请求会自动把外部工具 `mcp__<server>__<tool>` 并入工具表，由路由端转发 `tools/call`；连接失败的服务器会被跳过，不影响路由端启动；
 - `/v1/messages` 同样支持 tools：请求中的 `tool_use` / `tool_result` 内容块会回放给模型，回复映射为 `tool_use` 内容块与 `stop_reason: "tool_use"`；带 tools 的流式请求同样是缓冲式（`content_block_start` → `input_json_delta` → `content_block_stop`）。
 
+### 2.8 小模型路由（`"model": "auto"`）
+
+`/v1/chat/completions` 与 `/v1/kb/query` 接受 Bicycle 扩展 `"model": "auto"`：
+
+- 路由端先用 `[routing] classifier_model` 做一次短分类（GBNF 约束到 `small_talk` / `kb_question` / `tool_use` / `long_context` / `code` / `other` 之一，默认最多 8 token）；分类模型不可达或输出不合法时退回关键词启发式；
+- 意图按 `[[routing.rules]]`（`intent` → `model`，可选 `device`）选择执行模型与优先节点；未命中规则时用 `default_model`；`device` 只是偏好，该节点不能服务或不健康时回退到正常调度；
+- 响应里的 `model` 是真正执行的模型；配置示例见 `examples/config.toml` 的 `[routing]`；
+- `enabled = false` 时 `"auto"` 返回 400 `routing_failed`；具体模型 id 不受影响，原样透传。
+
 ## 3. API key 设计
 
 ### 3.1 格式

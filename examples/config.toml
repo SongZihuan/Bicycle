@@ -75,3 +75,21 @@ max_files = 7            # 保留最近 7 个文件，0 表示全部保留
 # allowed_tools = ["read_file", "kb_search"]      # 空 = 允许所有已注册工具
 # denied_tools = ["mcp__filesystem__write_file"]  # 优先于 allow，支持 "*"
 # max_tool_rounds = 4
+
+# 小模型任务路由：请求里写 "model": "auto" 时，先用分类模型（或关键词兜底）
+# 判断意图，再按规则选择真正执行的模型。
+# [routing]
+# enabled = true
+# classifier_model = "qwen2.5-0.5b-instruct-q4_k_m"  # 留空 = 只用关键词启发式
+# classifier_max_tokens = 8
+# classifier_timeout_secs = 5
+# default_model = "qwen2.5-7b-instruct-q4_k_m"       # 没有规则命中时使用
+#
+# [[routing.rules]]
+# intent = "small_talk"   # small_talk | kb_question | tool_use | long_context | code | other
+# model = "qwen2.5-0.5b-instruct-q4_k_m"
+#
+# [[routing.rules]]
+# intent = "tool_use"
+# model = "qwen2.5-7b-instruct-q4_k_m"
+# device = "phone-1"     # 可选：优先节点；不能服务或不健康时自动回退

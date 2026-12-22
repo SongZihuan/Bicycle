@@ -124,6 +124,7 @@ pub(crate) async fn dispatch_embed(
                 &RouteRequest {
                     session_id: EMBED_SESSION_ID.to_owned(),
                     model_id: model_id.clone(),
+                    preferred_device: None,
                 },
                 &excluded,
             )?;

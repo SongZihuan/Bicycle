@@ -262,7 +262,35 @@ pub async fn search(
 // ============================================================================
 
 /// `POST /v1/kb/query`: retrieve from a collection, answer with citations.
-pub async fn query(State(state): State<AppState>, Json(req): Json<KbQueryRequest>) -> Response {
+pub async fn query(State(state): State<AppState>, Json(mut req): Json<KbQueryRequest>) -> Response {
+    // `"model": "auto"` runs the routing policy before model validation.
+    let mut preferred_device = None;
+    if req.model == crate::routing::AUTO_MODEL {
+        match crate::routing::resolve(&state, &req.query, &req.model).await {
+            Ok(Some(decision)) => {
+                tracing::info!(
+                    target: "bicycle::routing",
+                    intent = %decision.intent,
+                    model = %decision.model,
+                    classifier = decision.classifier,
+                    classifier_ms = decision.classifier_ms,
+                    "routed KB query"
+                );
+                req.model = decision.model;
+                preferred_device = decision.device;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    err,
+                    Some("model"),
+                    Some("routing_failed"),
+                );
+            }
+        }
+    }
     if state.repo.get(&req.model).is_none() {
         return openai_error(
             StatusCode::NOT_FOUND,
@@ -351,7 +379,14 @@ pub async fn query(State(state): State<AppState>, Json(req): Json<KbQueryRequest
         chat_template_override: String::new(),
     };
 
-    let dispatched = match chat::dispatch_chat(&state, &session_id, &worker_request).await {
+    let dispatched = match chat::dispatch_chat_with(
+        &state,
+        &session_id,
+        &worker_request,
+        preferred_device.as_deref(),
+    )
+    .await
+    {
         Ok(dispatched) => dispatched,
         Err(err) => return chat_error_response(err),
     };

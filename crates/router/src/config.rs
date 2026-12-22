@@ -65,6 +65,8 @@ pub struct RouterConfig {
     pub api: ApiConfig,
     /// Router-side agent loop and tool permissions.
     pub agent: AgentConfig,
+    /// Small-model task routing (`"model": "auto"`).
+    pub routing: RoutingConfig,
     /// External MCP tool servers.
     pub mcp: McpConfig,
     pub log: LogConfig,
@@ -222,6 +224,7 @@ impl Default for RouterConfig {
             auth_token: None,
             api: ApiConfig::default(),
             agent: AgentConfig::default(),
+            routing: RoutingConfig::default(),
             mcp: McpConfig::default(),
             log: LogConfig::default(),
             data_dir,
@@ -268,6 +271,67 @@ impl AgentConfig {
                 .iter()
                 .any(|allowed| allowed == "*" || allowed == tool)
     }
+}
+
+/// Task routing: a small classifier model (or a heuristic fallback) labels a
+/// request, and rules map the label to the model that runs it.
+///
+/// ```toml
+/// [routing]
+/// enabled = true
+/// classifier_model = "qwen2.5-0.5b-instruct-q4_k_m"
+/// default_model = "qwen2.5-7b-instruct-q4_k_m"
+///
+/// [[routing.rules]]
+/// intent = "small_talk"
+/// model = "qwen2.5-0.5b-instruct-q4_k_m"
+///
+/// [[routing.rules]]
+/// intent = "tool_use"
+/// model = "qwen2.5-7b-instruct-q4_k_m"
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutingConfig {
+    /// Accept `"model": "auto"` requests.
+    pub enabled: bool,
+    /// Small model that classifies the request. Empty = heuristic only.
+    pub classifier_model: String,
+    /// Token budget for one classification; labels are a few tokens.
+    pub classifier_max_tokens: u32,
+    /// Deadline for the classifier, seconds.
+    pub classifier_timeout_secs: u64,
+    /// Model used when no rule matches the intent. Empty = the request fails.
+    pub default_model: String,
+    /// Intent → model rules; the first matching rule wins.
+    pub rules: Vec<RoutingRule>,
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            classifier_model: String::new(),
+            classifier_max_tokens: 8,
+            classifier_timeout_secs: 5,
+            default_model: String::new(),
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// One routing rule: an intent label mapped to a model and optionally a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingRule {
+    /// One of [`crate::routing::INTENTS`].
+    pub intent: String,
+    /// Model that runs requests of this intent.
+    pub model: String,
+    /// Prefer this worker (device id) for the intent. It is only a hint: when
+    /// the worker cannot serve the model or is unhealthy, placement falls
+    /// back to the scheduler's normal order.
+    #[serde(default)]
+    pub device: Option<String>,
 }
 
 /// External MCP tool servers, keyed by name in `config.toml`.

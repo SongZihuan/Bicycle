@@ -142,6 +142,15 @@
 | `write_file` | 生成报告 / 导出回答 | 写入单独的输出目录 |
 | `query_tickets` | 查询工单系统（先用 SQLite 模拟） | 只读 |
 
+### 小模型路由（第一版已落地）
+
+请求带 `"model": "auto"` 时，路由端先让 `[routing] classifier_model` 做一次短分类（GBNF 约束到 6 个意图标签之一，默认最多 8 token），分类模型不可达时退化为关键词启发式；意图再按 `[[routing.rules]]` 映射到执行模型，节点选择仍交给 `scheduler`（模型匹配 → 健康度 → 会话亲和 → 负载）。
+
+- 支持面：`/v1/chat/completions` 与 `/v1/kb/query`；具体模型 id 原样透传，不受影响；
+- 配置：`[routing] enabled / classifier_model / default_model / rules`，规则可带 `device` 指定优先节点（不可用时自动回退到正常调度），见 `examples/config.toml`；
+- 对比：`kb_eval --route` 用同一评测集跑路由版本，报告记录每个用例实际使用的模型与 token 数，可直接和不带 `--route` 的直出结果比较质量 / 延迟 / 成本；
+- 尚未做：让 SLM 直接选工具（目前工具选择仍由执行模型完成），以及按数据并行度动态重排节点。
+
 ## 8. 评测集（`evals/kb`）
 
 金标准集 `evals/kb/dataset.json` 配一份虚构公司的制度语料，用来回答"换模型或换检索策略后到底变好了没有"：
@@ -152,6 +161,7 @@
 
 ```sh
 cargo test -p bicycle-router --test kb_eval -- --gate
+cargo test -p bicycle-router --test kb_eval -- --route --gate   # 走 [routing] 策略
 cargo test -p bicycle-router --test kb_eval -- \
   --base-url http://127.0.0.1:8443 --control-token "$TOKEN" --api-key "$KEY" \
   --chat-model qwen2.5-7b-instruct-q4_k_m --embedding-model bge-small-zh \

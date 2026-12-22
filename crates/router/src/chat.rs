@@ -67,6 +67,18 @@ pub async fn dispatch_chat(
     session_id: &str,
     request: &GenerateRequest,
 ) -> Result<Dispatched, ChatError> {
+    dispatch_chat_with(state, session_id, request, None).await
+}
+
+/// Like [`dispatch_chat`], but prefers `preferred_device` for placement when
+/// that worker is capable and healthy (a routing rule's node hint). The
+/// scheduler falls back to normal placement when it is not.
+pub async fn dispatch_chat_with(
+    state: &AppState,
+    session_id: &str,
+    request: &GenerateRequest,
+    preferred_device: Option<&str>,
+) -> Result<Dispatched, ChatError> {
     // Local copy: context-overflow recovery may trim the prompt.
     let mut request = request.clone();
     let model_id = request.model_id.clone();
@@ -85,6 +97,7 @@ pub async fn dispatch_chat(
                 &RouteRequest {
                     session_id: session_id.to_owned(),
                     model_id: model_id.clone(),
+                    preferred_device: preferred_device.map(str::to_owned),
                 },
                 &excluded,
             ) {

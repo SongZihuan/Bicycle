@@ -24,7 +24,7 @@ use std::{
 
 use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
 use bicycle_router::{
-    config::{RepoConfig, RouterConfig},
+    config::{RepoConfig, RouterConfig, RoutingConfig},
     downloader::DownloadManager,
     http::{AppState, build_router},
     pairing::PairingManager,
@@ -171,6 +171,13 @@ async fn mock_fixture(name: &str) -> Fixture {
             path: repo_root,
             max_size_gb: 1,
             local_dirs: Vec::new(),
+        },
+        // `--route` sends `"model": "auto"`; with no rules every intent falls
+        // back to the mock model, so the routed run still exercises the policy.
+        routing: RoutingConfig {
+            enabled: true,
+            default_model: MODEL.into(),
+            ..RoutingConfig::default()
         },
         ..RouterConfig::default()
     };
@@ -444,6 +451,8 @@ struct ToolRun {
     tool: Option<String>,
     arguments: String,
     content: String,
+    /// Model the router actually ran (differs from the request when routed).
+    model: Option<String>,
     usage: Option<Value>,
     latency_ms: f64,
     ttft_ms: Option<f64>,
@@ -502,6 +511,7 @@ async fn run_tool_prompt(
     let mut tool = None;
     let mut arguments = String::new();
     let mut content = String::new();
+    let mut model = None;
     let mut usage = None;
     let mut ttft_ms = None;
     let mut buffer = String::new();
@@ -520,6 +530,11 @@ async fn run_tool_prompt(
             let Ok(value) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
+            if let Some(name) = value["model"].as_str()
+                && model.is_none()
+            {
+                model = Some(name.to_owned());
+            }
             if value.get("usage").is_some_and(Value::is_object) {
                 usage = value.get("usage").cloned();
             }
@@ -556,6 +571,7 @@ async fn run_tool_prompt(
         tool,
         arguments,
         content,
+        model,
         usage,
         latency_ms: elapsed_ms(started),
         ttft_ms,
@@ -594,6 +610,12 @@ struct LatencyStats {
     p95_ms: f64,
 }
 
+#[derive(Debug, Default, Serialize)]
+struct TokenTotals {
+    prompt: u64,
+    completion: u64,
+}
+
 #[derive(Debug, Serialize)]
 struct CaseResult {
     id: String,
@@ -601,6 +623,9 @@ struct CaseResult {
     checks: BTreeMap<String, bool>,
     detail: Vec<String>,
     latency_ms: f64,
+    /// Model that actually ran the case (routed runs differ per case).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ttft_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -612,9 +637,14 @@ struct Report {
     dataset: String,
     mode: String,
     label: String,
+    /// True when requests went through the routing policy (`"model": "auto"`).
+    routed: bool,
     started_at_unix: u64,
     top_k: usize,
     models: BTreeMap<String, String>,
+    /// Requests per model that actually ran; the cost/comparison input.
+    models_used: BTreeMap<String, u32>,
+    tokens: TokenTotals,
     metrics: BTreeMap<String, Metric>,
     latency: BTreeMap<String, LatencyStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -724,6 +754,8 @@ struct Args {
     top_k: Option<usize>,
     out: Option<PathBuf>,
     label: Option<String>,
+    /// Send `"model": "auto"` and let the routing policy pick the model.
+    route: bool,
     gate: bool,
     keep: bool,
     min_recall: Option<f64>,
@@ -777,6 +809,7 @@ impl Args {
                 "--min-tool" => {
                     args.min_tool = Some(parse_number(&flag, next_value(&mut iter, &flag)?)?)
                 }
+                "--route" => args.route = true,
                 "--gate" => args.gate = true,
                 "--keep" => args.keep = true,
                 other => return Err(format!("unknown argument {other:?}")),
@@ -786,17 +819,19 @@ impl Args {
     }
 }
 
-fn default_out_path(mode: &str, label: &str) -> PathBuf {
+fn default_out_path(mode: &str, label: &str, routed: bool) -> PathBuf {
     let workspace = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace.join("target"));
-    let suffix = if label.is_empty() {
-        String::new()
-    } else {
-        format!("-{label}")
-    };
+    let mut suffix = String::new();
+    if routed {
+        suffix.push_str("-routed");
+    }
+    if !label.is_empty() {
+        suffix.push_str(&format!("-{label}"));
+    }
     target
         .join("kb-eval")
         .join(format!("report-{mode}{suffix}.json"))
@@ -901,6 +936,15 @@ async fn run(args: Args) -> Result<(), String> {
     let mut tool_latency = Vec::new();
     let mut ttft_samples = Vec::new();
     let mut tok_per_s_samples = Vec::new();
+    let mut models_used: BTreeMap<String, u32> = BTreeMap::new();
+    let mut token_totals = TokenTotals::default();
+    // `--route` replaces the requested model with the `auto` sentinel; the
+    // response tells which model the policy picked.
+    let request_model = if args.route {
+        "auto"
+    } else {
+        chat_model.as_str()
+    };
 
     // ---- QA, refusal and retrieval cases -----------------------------------
     for case in &dataset.qa {
@@ -955,7 +999,7 @@ async fn run(args: Args) -> Result<(), String> {
             .v1(
                 "/v1/kb/query",
                 &json!({
-                    "model": &chat_model,
+                    "model": request_model,
                     "collection_id": &collection_id,
                     "query": case.question,
                     "top_k": top_k,
@@ -979,6 +1023,14 @@ async fn run(args: Args) -> Result<(), String> {
             .as_array()
             .cloned()
             .unwrap_or_default();
+        let response_model = response["model"].as_str().map(str::to_owned);
+        if let Some(model) = &response_model {
+            *models_used.entry(model.clone()).or_insert(0) += 1;
+        }
+        if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
+            token_totals.prompt += usage["prompt_tokens"].as_u64().unwrap_or(0);
+            token_totals.completion += usage["completion_tokens"].as_u64().unwrap_or(0);
+        }
         let refused = is_refusal(answer, &dataset.refusal_markers);
         let refusal_ok = if case.expect_refusal {
             refused || (answer.trim().is_empty() && citations.is_empty())
@@ -1068,6 +1120,7 @@ async fn run(args: Args) -> Result<(), String> {
             checks,
             detail,
             latency_ms: elapsed_ms(started),
+            model: response_model,
             ttft_ms: None,
             tokens_per_sec: case_tokens_per_sec,
         });
@@ -1082,15 +1135,24 @@ async fn run(args: Args) -> Result<(), String> {
             .iter()
             .map(|name| tool_spec(name))
             .collect::<Result<Vec<_>, _>>()?;
-        let run = run_tool_prompt(&api, &chat_model, &case.prompt, &tools).await;
+        let run = run_tool_prompt(&api, request_model, &case.prompt, &tools).await;
         let mut latency_ms = 0.0;
         let mut ttft_ms = None;
         let mut tokens_per_sec = None;
+        let mut resolved_model = None;
         match run {
             Ok(run) => {
                 latency_ms = run.latency_ms;
                 ttft_ms = run.ttft_ms;
                 tokens_per_sec = run.tokens_per_sec();
+                resolved_model = run.model.clone();
+                if let Some(model) = &run.model {
+                    *models_used.entry(model.clone()).or_insert(0) += 1;
+                }
+                if let Some(usage) = run.usage.as_ref().filter(|usage| usage.is_object()) {
+                    token_totals.prompt += usage["prompt_tokens"].as_u64().unwrap_or(0);
+                    token_totals.completion += usage["completion_tokens"].as_u64().unwrap_or(0);
+                }
                 tool_latency.push(run.latency_ms);
                 if let Some(ttft) = run.ttft_ms {
                     ttft_samples.push(ttft);
@@ -1153,6 +1215,7 @@ async fn run(args: Args) -> Result<(), String> {
             checks,
             detail,
             latency_ms,
+            model: resolved_model,
             ttft_ms,
             tokens_per_sec,
         });
@@ -1173,12 +1236,15 @@ async fn run(args: Args) -> Result<(), String> {
         dataset: dataset.name.clone(),
         mode: mode.to_owned(),
         label: label.clone(),
+        routed: args.route,
         started_at_unix,
         top_k,
         models: BTreeMap::from([
             ("chat".to_owned(), chat_model),
             ("embedding".to_owned(), embedding_model),
         ]),
+        models_used,
+        tokens: token_totals,
         metrics,
         latency,
         ttft: latency_stats(&mut ttft_samples),
@@ -1203,7 +1269,7 @@ async fn run(args: Args) -> Result<(), String> {
     let out = args
         .out
         .clone()
-        .unwrap_or_else(|| default_out_path(mode, &label));
+        .unwrap_or_else(|| default_out_path(mode, &label, args.route));
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
     }
@@ -1265,9 +1331,10 @@ async fn run(args: Args) -> Result<(), String> {
 
 fn print_summary(report: &Report, out: &Path) {
     println!(
-        "\nKB eval · {} · mode {}{} · top_k {}",
+        "\nKB eval · {} · mode {}{}{} · top_k {}",
         report.dataset,
         report.mode,
+        if report.routed { " · routed" } else { "" },
         if report.label.is_empty() {
             String::new()
         } else {
@@ -1283,6 +1350,21 @@ fn print_summary(report: &Report, out: &Path) {
             .get("embedding")
             .map(String::as_str)
             .unwrap_or("-")
+    );
+    if report.routed {
+        println!(
+            "  models used: {}",
+            report
+                .models_used
+                .iter()
+                .map(|(model, count)| format!("{model} ×{count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    println!(
+        "  tokens: prompt {} · completion {}",
+        report.tokens.prompt, report.tokens.completion
     );
     for (name, metric) in &report.metrics {
         println!(
@@ -1314,8 +1396,9 @@ fn render_markdown(report: &Report) -> String {
     let mut out = String::new();
     out.push_str(&format!("# KB eval · {}\n\n", report.dataset));
     out.push_str(&format!(
-        "- mode: `{}`\n- label: `{}`\n- top_k: {}\n- models: {}\n- started_at: {}\n\n",
+        "- mode: `{}`\n- routed: `{}`\n- label: `{}`\n- top_k: {}\n- models: {}\n- started_at: {}\n",
         report.mode,
+        report.routed,
         report.label,
         report.top_k,
         report
@@ -1325,6 +1408,21 @@ fn render_markdown(report: &Report) -> String {
             .collect::<Vec<_>>()
             .join(", "),
         report.started_at_unix
+    ));
+    if report.routed {
+        out.push_str(&format!(
+            "- models used: {}\n",
+            report
+                .models_used
+                .iter()
+                .map(|(model, count)| format!("`{model}` ×{count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    out.push_str(&format!(
+        "- tokens: prompt {} · completion {}\n\n",
+        report.tokens.prompt, report.tokens.completion
     ));
 
     out.push_str("| metric | value | passed/total |\n|---|---|---|\n");
