@@ -122,6 +122,8 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   } | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFile[] | null>(null);
   const [mentionLoading, setMentionLoading] = useState(false);
+  /** Files locked to this composer; their content is added on send. */
+  const [attachments, setAttachments] = useState<WorkspaceFile[]>([]);
 
   const abortRef = useRef<AbortController | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -130,7 +132,10 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   const skipScroll = useRef(false);
   const stick = useRef(true);
   const drafts = useRef(new Map<string, string>());
+  /** Locked files per session, saved/restored with the drafts. */
+  const attachmentDrafts = useRef(new Map<string, WorkspaceFile[]>());
   const inputRef = useRef(input);
+  const attachmentsRef = useRef(attachments);
   const selectedRef = useRef<string | null>(selected);
   const queryRef = useRef(query);
   const searchSeq = useRef(0);
@@ -141,6 +146,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   inputRef.current = input;
   selectedRef.current = selected;
   queryRef.current = query;
+  attachmentsRef.current = attachments;
 
   // -------------------------------------------------------------- derived
 
@@ -257,7 +263,10 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
 
   const openSession = useCallback(async (id: string) => {
     // Remember the composer content of the session we are leaving.
-    if (selectedRef.current) drafts.current.set(selectedRef.current, inputRef.current);
+    if (selectedRef.current) {
+      drafts.current.set(selectedRef.current, inputRef.current);
+      attachmentDrafts.current.set(selectedRef.current, attachmentsRef.current);
+    }
     try {
       const detail = await fetchSession(id);
       setSelected(id);
@@ -265,6 +274,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       setNextBefore(detail.messages.next_before);
       setModel(detail.session.model_id);
       setInput(drafts.current.get(id) ?? "");
+      setAttachments(attachmentDrafts.current.get(id) ?? []);
       setPendingUser(null);
       setError(null);
       skipScroll.current = false;
@@ -357,26 +367,35 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     }
   }
 
-  async function pickFile(file: WorkspaceFile) {
+  /** Lock a picked file to the composer and drop its `@query` text. */
+  function pickFile(file: WorkspaceFile) {
     const token = mention;
     if (!token) return;
-    try {
-      const loaded = await fetchWorkspaceFile(file.path);
-      const block = `【文件：${file.path}】\n\`\`\`\n${loaded.content}\n\`\`\`\n`;
-      const next = input.slice(0, token.start) + block + input.slice(token.end);
-      setInput(next);
-      setMention(null);
-      const caret = token.start + block.length;
-      window.requestAnimationFrame(() => {
-        const el = composerRef.current;
-        if (el) {
-          el.focus();
-          el.setSelectionRange(caret, caret);
-        }
-      });
-    } catch (err) {
-      setError(errorText(err));
-    }
+    setAttachments((prev) =>
+      prev.some((item) => item.path === file.path) ? prev : [...prev, file],
+    );
+    setInput(input.slice(0, token.start) + input.slice(token.end));
+    setMention(null);
+    const caret = token.start;
+    window.requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(caret, caret);
+      }
+    });
+  }
+
+  /** Expand locked files into the text the model receives. */
+  async function composeMessage(text: string, files: WorkspaceFile[]): Promise<string> {
+    if (files.length === 0) return text;
+    const blocks = await Promise.all(
+      files.map(async (file) => {
+        const loaded = await fetchWorkspaceFile(file.path);
+        return `【文件：${file.path}】\n\`\`\`\n${loaded.content}\n\`\`\`\n`;
+      }),
+    );
+    return blocks.join("\n") + (text.trim() ? `\n${text}` : "");
   }
 
   function onListScroll() {
@@ -396,7 +415,10 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
 
   async function newSession() {
     if (!model || streaming) return;
-    if (selected) drafts.current.set(selected, input);
+    if (selected) {
+      drafts.current.set(selected, input);
+      attachmentDrafts.current.set(selected, attachments);
+    }
     try {
       const session = await createSession(model);
       setSessions((prev) => [session, ...prev]);
@@ -404,6 +426,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       setMessages([]);
       setNextBefore(null);
       setInput("");
+      setAttachments([]);
       setPendingUser(null);
       setError(null);
       stick.current = true;
@@ -463,12 +486,21 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
 
   async function send() {
     const text = input.trim();
-    if (!text || streaming || !model) return;
+    const files = attachments;
+    if ((!text && files.length === 0) || streaming || !model) return;
+
+    let outgoing: string;
+    try {
+      outgoing = await composeMessage(text, files);
+    } catch (err) {
+      setError(errorText(err));
+      return;
+    }
 
     let sessionId = selected;
     if (!sessionId) {
       try {
-        const session = await createSession(model, text);
+        const session = await createSession(model, text || files[0]?.path);
         setSessions((prev) => [session, ...prev]);
         setSelected(session.id);
         sessionId = session.id;
@@ -481,7 +513,11 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
 
     setInput("");
     drafts.current.delete(sessionId);
-    setPendingUser(text);
+    attachmentDrafts.current.delete(sessionId);
+    setAttachments([]);
+    setPendingUser([text, ...files.map((file) => `@${file.path}`)]
+      .filter(Boolean)
+      .join("\n"));
     setDraft("");
     setPlacement(null);
     setError(null);
@@ -493,7 +529,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       // Only the new message: the router replays the stored history.
       await streamSessionMessage(
         sessionId,
-        text,
+        outgoing,
         (event) => {
           switch (event.type) {
             case "started":
@@ -566,6 +602,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     try {
       await deleteSession(id);
       drafts.current.delete(id);
+      attachmentDrafts.current.delete(id);
       const next = sessions.filter((session) => session.id !== id);
       setSessions(next);
       if (selected === id) {
@@ -810,6 +847,28 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
               )}
             </div>
           )}
+          {attachments.length > 0 && (
+            <div className="attachment-row">
+              {attachments.map((file) => (
+                <span className="attachment-chip" key={file.path} title={file.path}>
+                  <Icon name="file" size={12} />
+                  <span className="attachment-path">{file.path}</span>
+                  <button
+                    type="button"
+                    className="attachment-remove"
+                    title="移除文件"
+                    onClick={() =>
+                      setAttachments((prev) =>
+                        prev.filter((item) => item.path !== file.path),
+                      )
+                    }
+                  >
+                    <Icon name="x" size={10} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           <textarea
             className="composer-input"
             ref={composerRef}
@@ -926,7 +985,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
               <button
                 className="small"
                 onClick={() => void send()}
-                disabled={!input.trim() || !model || !serving}
+                disabled={(!input.trim() && attachments.length === 0) || !model || !serving}
               >
                 <Icon name="send" size={13} />
                 发送
