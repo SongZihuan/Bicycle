@@ -5,6 +5,8 @@ import {
   deleteSession,
   fetchSession,
   fetchSessions,
+  fetchWorkspaceFile,
+  fetchWorkspaceFiles,
   streamSessionMessage,
   updateSession,
 } from "../api";
@@ -14,6 +16,7 @@ import type {
   SessionSummary,
   StoredMessage,
   WorkerView,
+  WorkspaceFile,
 } from "../types";
 import { GenerationPanel } from "./chat/GenerationPanel";
 import { Markdown } from "./chat/Markdown";
@@ -67,6 +70,12 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
 async function copyText(text: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(text);
@@ -104,6 +113,15 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   /** Per-turn sampling overrides; empty fields use the router defaults. */
   const [generation, setGeneration] = useState<GenerationSettings>({});
   const [showGeneration, setShowGeneration] = useState(false);
+  /** Open `@` picker: token span in the input, filter text and highlighted row. */
+  const [mention, setMention] = useState<{
+    start: number;
+    end: number;
+    query: string;
+    index: number;
+  } | null>(null);
+  const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFile[] | null>(null);
+  const [mentionLoading, setMentionLoading] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -118,6 +136,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   const searchSeq = useRef(0);
   const copiedTimer = useRef<number | null>(null);
   const firstSearch = useRef(true);
+  const workspaceLoaded = useRef(false);
 
   inputRef.current = input;
   selectedRef.current = selected;
@@ -182,6 +201,18 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     availability.some((m) => m.id === model) || notSynced.some((m) => m.id === model);
   /** The selected model is loaded or installed on an online device. */
   const serving = availability.some((m) => m.id === model);
+
+  const mentionMatches = useMemo(() => {
+    if (!mention || !workspaceFiles) return [];
+    const needle = mention.query.trim().toLowerCase();
+    return workspaceFiles
+      .filter((file) => !needle || file.path.toLowerCase().includes(needle))
+      .slice(0, 8);
+  }, [mention, workspaceFiles]);
+  const mentionActive = Math.min(
+    mention?.index ?? 0,
+    Math.max(mentionMatches.length - 1, 0),
+  );
 
   // Default to a model some device can actually run; an open session keeps
   // its own model even when nothing serves it yet.
@@ -291,6 +322,62 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   );
 
   // -------------------------------------------------------------- actions
+
+  async function loadWorkspaceFiles() {
+    setMentionLoading(true);
+    try {
+      const listing = await fetchWorkspaceFiles();
+      setWorkspaceFiles(listing.files);
+    } catch (err) {
+      setError(errorText(err));
+      workspaceLoaded.current = false;
+    } finally {
+      setMentionLoading(false);
+    }
+  }
+
+  /** Open/refresh the `@` picker from the caret position. */
+  function detectMention(value: string, caret: number) {
+    const before = value.slice(0, caret);
+    const at = before.lastIndexOf("@");
+    // Only at a word boundary, and never across a line break.
+    if (at < 0 || (at > 0 && !/\s/.test(before[at - 1]))) {
+      setMention(null);
+      return;
+    }
+    const query = before.slice(at + 1);
+    if (query.includes("\n")) {
+      setMention(null);
+      return;
+    }
+    setMention({ start: at, end: caret, query, index: 0 });
+    if (!workspaceLoaded.current) {
+      workspaceLoaded.current = true;
+      void loadWorkspaceFiles();
+    }
+  }
+
+  async function pickFile(file: WorkspaceFile) {
+    const token = mention;
+    if (!token) return;
+    try {
+      const loaded = await fetchWorkspaceFile(file.path);
+      const block = `【文件：${file.path}】\n\`\`\`\n${loaded.content}\n\`\`\`\n`;
+      const next = input.slice(0, token.start) + block + input.slice(token.end);
+      setInput(next);
+      setMention(null);
+      const caret = token.start + block.length;
+      window.requestAnimationFrame(() => {
+        const el = composerRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(caret, caret);
+        }
+      });
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
 
   function onListScroll() {
     const list = listRef.current;
@@ -694,19 +781,84 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
         )}
 
         <div className="composer-card">
+          {mention && (
+            <div className="mention-pop">
+              {mentionLoading ? (
+                <div className="mention-empty muted">加载文件…</div>
+              ) : mentionMatches.length === 0 ? (
+                <div className="mention-empty muted">
+                  {workspaceFiles && workspaceFiles.length === 0
+                    ? "工作区为空：把文件放进路由端数据目录的 workspace/"
+                    : "没有匹配的文件"}
+                </div>
+              ) : (
+                mentionMatches.map((file, index) => (
+                  <button
+                    type="button"
+                    key={file.path}
+                    className={`mention-item ${index === mentionActive ? "on" : ""}`}
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      void pickFile(file);
+                    }}
+                  >
+                    <Icon name="file" size={13} />
+                    <span className="mention-path">{file.path}</span>
+                    <span className="mention-size muted tiny">{formatBytes(file.size)}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
           <textarea
             className="composer-input"
             ref={composerRef}
             value={input}
-            placeholder="给 Bicycle 发送消息…"
+            placeholder="给 Bicycle 发送消息…（输入 @ 选择工作区文件）"
             rows={2}
-            onChange={(event) => setInput(event.target.value)}
+            onChange={(event) => {
+              const value = event.target.value;
+              setInput(value);
+              detectMention(value, event.target.selectionStart ?? value.length);
+            }}
             onKeyDown={(event) => {
+              if (mention) {
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                  event.preventDefault();
+                  const step = event.key === "ArrowDown" ? 1 : -1;
+                  setMention((current) =>
+                    current
+                      ? {
+                          ...current,
+                          index: Math.max(
+                            0,
+                            Math.min(current.index + step, mentionMatches.length - 1),
+                          ),
+                        }
+                      : current,
+                  );
+                  return;
+                }
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  setMention(null);
+                  return;
+                }
+                if (
+                  (event.key === "Enter" || event.key === "Tab") &&
+                  mentionMatches.length > 0
+                ) {
+                  event.preventDefault();
+                  void pickFile(mentionMatches[mentionActive] ?? mentionMatches[0]);
+                  return;
+                }
+              }
               if (event.key === "Enter" && !event.shiftKey) {
                 event.preventDefault();
                 void send();
               }
             }}
+            onBlur={() => setMention(null)}
             disabled={streaming || !model}
           />
           {showGeneration && !streaming && (

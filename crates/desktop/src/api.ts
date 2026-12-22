@@ -24,6 +24,8 @@ import type {
   SwitchOutcome,
   SyncView,
   UpdateApiKeyRequest,
+  WorkspaceFileContent,
+  WorkspaceListing,
 } from "./types";
 
 interface Access {
@@ -470,4 +472,20 @@ export const searchKb = (collectionId: string, query: string, topK = 4) =>
   controlFetch<{ hits: KbChunkHit[] }>(
     `/control/kb/collections/${encodeURIComponent(collectionId)}/search`,
     { method: "POST", body: JSON.stringify({ query, top_k: topK }) },
+  );
+
+// --------------------------------------------------------------- workspace
+
+export const fetchWorkspaceFiles = (q?: string) => {
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  const suffix = params.toString();
+  return controlFetch<WorkspaceListing>(
+    `/control/workspace${suffix ? `?${suffix}` : ""}`,
+  );
+};
+
+export const fetchWorkspaceFile = (path: string) =>
+  controlFetch<WorkspaceFileContent>(
+    `/control/workspace/file?path=${encodeURIComponent(path)}`,
   );

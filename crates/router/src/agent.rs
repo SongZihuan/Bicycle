@@ -31,9 +31,6 @@ use crate::{
     tools::{self, Envelope, ToolSpec},
 };
 
-/// Bytes of one file returned to the model.
-pub const MAX_FILE_BYTES: usize = 256 * 1024;
-
 /// What one agent run ended with.
 #[derive(Debug)]
 pub struct AgentOutcome {
@@ -230,31 +227,7 @@ fn read_file(root: &Path, arguments: &Value) -> Result<String, String> {
         .get("path")
         .and_then(Value::as_str)
         .ok_or("`path` is required")?;
-    std::fs::create_dir_all(root).map_err(|err| format!("cannot create workspace: {err}"))?;
-    let root = root
-        .canonicalize()
-        .map_err(|err| format!("cannot open workspace: {err}"))?;
-    let target = root
-        .join(path)
-        .canonicalize()
-        .map_err(|err| format!("cannot open {path:?}: {err}"))?;
-    if !target.starts_with(&root) {
-        return Err(format!("path {path:?} escapes the workspace"));
-    }
-    if !target.is_file() {
-        return Err(format!("{path:?} is not a file"));
-    }
-    let bytes = std::fs::read(&target).map_err(|err| format!("cannot read {path:?}: {err}"))?;
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if text.len() > MAX_FILE_BYTES {
-        let mut cut = MAX_FILE_BYTES;
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-        text.push_str("\n…（已截断）");
-    }
-    Ok(text)
+    crate::workspace::read_text(root, path).map(|file| file.content)
 }
 
 /// Embed the query on a worker and search one collection.

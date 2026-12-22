@@ -318,3 +318,25 @@ export interface KbChunkHit {
   text: string;
   score: number;
 }
+
+// ---------------------------------------------------------------- workspace
+
+/** One file under the router's workspace directory. */
+export interface WorkspaceFile {
+  /** Path relative to the workspace root, `/`-separated. */
+  path: string;
+  size: number;
+}
+
+export interface WorkspaceListing {
+  files: WorkspaceFile[];
+  /** The walk hit its limit; narrow the query to see the rest. */
+  truncated: boolean;
+}
+
+export interface WorkspaceFileContent {
+  path: string;
+  content: string;
+  /** The file exceeded the router's 256 KiB cap and was cut. */
+  truncated: boolean;
+}

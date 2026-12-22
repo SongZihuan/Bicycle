@@ -135,6 +135,10 @@
 | POST | `/control/api-keys/{id}/rotate` | 轮换 key secret |
 | GET | `/control/audit` | 工具执行审计（`limit` / `offset`，最新优先） |
 | GET | `/control/mcp` | 已连接 MCP 服务器及其工具（命名空间名、原始名、描述） |
+| GET | `/control/workspace` | 工作区文件列表（`q` 过滤、`limit` 截断；相对路径 + 大小） |
+| GET | `/control/workspace/file?path=…` | 读取工作区内的文本文件（最多 256 KiB，超出截断） |
+
+`/control/workspace` 与路由端工具共用 `<data_dir>/workspace` 沙箱：绝对路径、`..` 和指向沙箱外的符号链接都会被拒绝。桌面端聊天输入框的 `@` 文件选择就调用这两个接口，选中后把文件内容以 `【文件：路径】` 代码块插入消息。
 
 `/control/sessions` 是桌面端的富界面；`/v1/conversations` 是同一份 SQLite 历史的 OpenAI 兼容视图，两者读写同一份数据。
 

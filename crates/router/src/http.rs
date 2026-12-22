@@ -58,6 +58,7 @@ use crate::{
     session_api,
     tools::{self, Envelope, ToolChoice, ToolSpec},
     worker_link::{ConnectionManager, Generation, LinkError},
+    workspace_api,
 };
 
 /// Read buffer for streamed model files: large enough to keep a phone's
@@ -268,6 +269,9 @@ fn ui_routes() -> Router<AppState> {
             "/control/kb/documents/{id}",
             delete(kb_api::delete_document),
         )
+        // Workspace files shared with router-side tools.
+        .route("/control/workspace", get(workspace_api::list))
+        .route("/control/workspace/file", get(workspace_api::file))
         // Durable tool-execution audit trail.
         .route("/control/audit", get(crate::audit::list_audit))
         // MCP servers connected at startup.

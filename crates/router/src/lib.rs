@@ -41,3 +41,5 @@ pub mod session;
 pub mod session_api;
 pub mod tools;
 pub mod worker_link;
+pub mod workspace;
+pub mod workspace_api;
