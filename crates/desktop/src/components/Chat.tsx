@@ -25,7 +25,14 @@ import type {
 } from "../types";
 import { GenerationPanel } from "./chat/GenerationPanel";
 import { Markdown } from "./chat/Markdown";
+import {
+  formatFileBlock,
+  parseUserContent,
+  shortPathLabel,
+  type AttachedFileContent,
+} from "./chat/messageContent";
 import { Icon } from "./Icon";
+import { ModelLogo } from "./ModelLogo";
 
 const SESSION_PAGE = 50;
 const SEARCH_DEBOUNCE_MS = 300;
@@ -81,6 +88,99 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+interface UserTurnView {
+  files: AttachedFileContent[];
+  text: string;
+}
+
+/** User bubble: attachment chips + typed text, never raw file dumps. */
+function UserTurnBody({
+  turn,
+  turnKey,
+  openFile,
+  onToggleFile,
+}: {
+  turn: UserTurnView;
+  turnKey: string;
+  openFile: string | null;
+  onToggleFile: (key: string) => void;
+}) {
+  return (
+    <>
+      {turn.files.length > 0 && (
+        <div className="msg-files">
+          {turn.files.map((file, index) => {
+            const key = `${turnKey}:${index}`;
+            const open = openFile === key;
+            return (
+              <button
+                type="button"
+                key={key}
+                className={`msg-file-chip ${open ? "on" : ""}`}
+                title={`查看随消息注入的 ${file.path} 内容`}
+                onClick={() => onToggleFile(key)}
+              >
+                <Icon name="file" size={12} />
+                <span className="msg-file-name">{file.path}</span>
+                <span className="msg-file-lines">{file.content.split("\n").length} 行</span>
+                <Icon name={open ? "chevronDown" : "chevronRight"} size={11} />
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {turn.files.map((file, index) => {
+        const key = `${turnKey}:${index}`;
+        if (openFile !== key) return null;
+        return (
+          <div className="msg-file-view" key={`view-${key}`}>
+            <div className="msg-file-view-head">
+              <span className="mono">{file.path}</span>
+              <span className="muted tiny">已注入模型上下文</span>
+            </div>
+            <pre>{file.content}</pre>
+          </div>
+        );
+      })}
+      {turn.text.trim() && <div className="msg-user-text">{turn.text}</div>}
+    </>
+  );
+}
+
+function errorInfo(raw: string, partial: boolean): { title: string; hint: string } {
+  const lower = raw.toLowerCase();
+  if (lower.includes("did not answer in time") || lower.includes("timeout")) {
+    return {
+      title: partial ? "回复中断：设备响应超时" : "设备响应超时",
+      hint: "手机端未在限定时间内完成推理（常见于长上下文、刚切换模型或后台休眠）。可在「设备」页确认模型已就绪后重试。",
+    };
+  }
+  if (lower.includes("worker_disconnected") || lower.includes("disconnected")) {
+    return {
+      title: partial ? "回复中断：设备连接断开" : "设备连接已断开",
+      hint: "手机与路由端的会话中断。确认手机在线且推理服务正常运行后，可直接重试此条。",
+    };
+  }
+  return {
+    title: partial ? "回复未完整生成" : "本轮生成失败",
+    hint: "请重试，或在下方切换其他在线模型。",
+  };
+}
+
+function formatTranscript(title: string, items: StoredMessage[], modelName: (id: string | null) => string): string {
+  const lines = [`# ${title}`, ""];
+  for (const m of items) {
+    if (m.role === "user") {
+      const turn = parseUserContent(m.content);
+      const files = turn.files.map((f) => `@${f.path}`).join(" ");
+      lines.push(`## 我 ${files}`, "", turn.text || files, "");
+    } else {
+      lines.push(`## ${modelName(m.model_id)}`, "", m.content || m.error || "", "");
+    }
+  }
+  return lines.join("\n");
+}
+
 async function copyText(text: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(text);
@@ -134,6 +234,10 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   const [draftWorkspace, setDraftWorkspace] = useState("");
   const [workspaceMenu, setWorkspaceMenu] = useState(false);
   const [pickingWorkspace, setPickingWorkspace] = useState(false);
+  const [railOpen, setRailOpen] = useState(true);
+  const [openFileView, setOpenFileView] = useState<string | null>(null);
+  const [copiedAll, setCopiedAll] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
 
   const workspaceAddRef = useRef<HTMLDivElement>(null);
 
@@ -258,6 +362,38 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     mention?.index ?? 0,
     Math.max(mentionMatches.length - 1, 0),
   );
+
+  const selectedSession = useMemo(
+    () => sessions.find((session) => session.id === selected) ?? null,
+    [sessions, selected],
+  );
+  const selectedTitle = selectedSession?.title ?? "新对话";
+  const modelDisplayName = useCallback(
+    (id: string | null) =>
+      id ? models.find((m) => m.id === id)?.display_name ?? id : currentModel?.display_name ?? "Bicycle",
+    [models, currentModel],
+  );
+
+  const retryPrompts = useMemo(() => {
+    const map = new Map<number, string>();
+    let lastUser: string | null = null;
+    for (const m of messages) {
+      if (m.role === "user") lastUser = m.content;
+      else if (m.status !== "complete" && lastUser) map.set(m.id, lastUser);
+    }
+    return map;
+  }, [messages]);
+
+  useEffect(() => {
+    if (!streaming) return;
+    const startedAt = Date.now();
+    setElapsedSec(0);
+    const timer = window.setInterval(
+      () => setElapsedSec(Math.floor((Date.now() - startedAt) / 1000)),
+      1000,
+    );
+    return () => window.clearInterval(timer);
+  }, [streaming]);
 
   // Default to a model some device can actually run; an open session keeps
   // its own model even when nothing serves it yet.
@@ -518,7 +654,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     const blocks = await Promise.all(
       files.map(async (file) => {
         const loaded = await fetchWorkspaceFile(file.path, workspace);
-        return `【文件：${file.path}】\n\`\`\`\n${loaded.content}\n\`\`\`\n`;
+        return formatFileBlock(file.path, loaded.content);
       }),
     );
     return blocks.join("\n") + (text.trim() ? `\n${text}` : "");
@@ -622,11 +758,26 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       setError(errorText(err));
       return;
     }
+    await executeTurn(outgoing, text || files[0]?.path);
+  }
+
+  /** Resends a stored raw user payload (already expanded with file blocks). */
+  async function retryTurn(rawContent: string) {
+    if (streaming || !model || !selected) return;
+    await executeTurn(rawContent);
+  }
+
+  async function executeTurn(outgoing: string, titleHint?: string) {
+    if (streaming || !model || !outgoing.trim()) return;
 
     let sessionId = selected;
     if (!sessionId) {
       try {
-        const session = await createSession(model, text || files[0]?.path, workspace);
+        const session = await createSession(
+          model,
+          titleHint?.slice(0, 40) || outgoing.slice(0, 40),
+          workspace,
+        );
         setSessions((prev) => [session, ...prev]);
         setSelected(session.id);
         sessionId = session.id;
@@ -641,13 +792,15 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     drafts.current.delete(sessionId);
     attachmentDrafts.current.delete(sessionId);
     setAttachments([]);
-    setPendingUser([text, ...files.map((file) => `@${file.path}`)]
-      .filter(Boolean)
-      .join("\n"));
+    setMention(null);
+    setOpenFileView(null);
+    setPendingUser(outgoing);
     setDraft("");
     setPlacement(null);
     setError(null);
     setStreaming(true);
+    stick.current = true;
+    setAtBottom(true);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -673,8 +826,6 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
               setError(event.message);
               break;
             default:
-              // Usage and persistence ids are not shown in the simplified
-              // chat view.
               break;
           }
         },
@@ -691,12 +842,41 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       setDraft("");
       setPlacement(null);
       if (controller.signal.aborted) {
-        // Give the router a moment to persist the partial reply.
         await new Promise<void>((resolve) => setTimeout(() => resolve(), 300));
       }
       await refreshSessions();
       await openSession(sessionId);
     }
+  }
+
+  async function copyTranscript() {
+    if (messages.length === 0) return;
+    try {
+      await copyText(formatTranscript(selectedTitle, messages, modelDisplayName));
+      setCopiedAll(true);
+      window.setTimeout(() => setCopiedAll(false), 1400);
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  function triggerMention() {
+    const el = composerRef.current;
+    const caret = el?.selectionStart ?? input.length;
+    const before = input.slice(0, caret);
+    const prefix = before.length > 0 && !/\s/.test(before[before.length - 1]) ? " " : "";
+    const insertAt = caret + prefix.length;
+    const next = `${before}${prefix}@${input.slice(el?.selectionEnd ?? caret)}`;
+    setInput(next);
+    setMention({ start: insertAt - 1, end: insertAt + 1, query: "", index: 0 });
+    if (!workspaceLoaded.current) {
+      workspaceLoaded.current = true;
+      void loadWorkspaceFiles();
+    }
+    window.requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(insertAt + 1, insertAt + 1);
+    });
   }
 
   function stop() {
@@ -758,175 +938,396 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
 
   // -------------------------------------------------------------- render
 
-  return (
-    <div className="chat-layout">
-      <aside className="session-rail">
-        <button
-          className="ghost rail-new"
-          onClick={() => void newSession()}
-          disabled={!model || streaming}
-        >
-          <Icon name="plus" size={15} />
-          新对话
-        </button>
+  const composerDisabled = streaming || !model;
 
-        {(sessions.length > 0 || query) && (
-          <div className="search-field">
-            <Icon name="search" size={14} />
-            <input
-              className="filter session-search"
-              value={query}
-              placeholder="搜索会话"
-              onChange={(event) => setQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") void refreshSessions(query);
-              }}
-            />
-            {query && (
-              <button className="icon-btn search-clear" onClick={() => setQuery("")} title="清除">
-                <Icon name="x" size={12} />
+  return (
+    <div className={`chat-layout ${railOpen ? "" : "rail-collapsed"}`}>
+      {railOpen && (
+        <aside className="session-rail">
+          <div className="rail-head">
+            <div className="rail-title">
+              会话记录
+              <span className="rail-count">{sessions.length}</span>
+            </div>
+            <button
+              type="button"
+              className="icon-btn"
+              title="收起会话栏"
+              onClick={() => setRailOpen(false)}
+            >
+              <Icon name="panel" size={14} />
+            </button>
+          </div>
+
+          <button
+            className="ghost rail-new"
+            onClick={() => void newSession()}
+            disabled={!model || streaming}
+          >
+            <Icon name="plus" size={15} />
+            新对话
+          </button>
+
+          {(sessions.length > 0 || query) && (
+            <div className="search-field">
+              <Icon name="search" size={14} />
+              <input
+                className="filter session-search"
+                value={query}
+                placeholder="搜索会话标题…"
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void refreshSessions(query);
+                }}
+              />
+              {query && (
+                <button className="icon-btn search-clear" onClick={() => setQuery("")} title="清除">
+                  <Icon name="x" size={12} />
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="session-items">
+            {sessions.length === 0 && (
+              <p className="muted session-empty">{query ? "没有匹配的会话" : "还没有会话"}</p>
+            )}
+            {groupSessions(sessions).map(([label, items]) => (
+              <div className="session-group" key={label}>
+                <div className="session-group-label">{label}</div>
+                {items.map((session) => (
+                  <div
+                    key={session.id}
+                    className={`session-item ${session.id === selected ? "on" : ""}`}
+                    title={`${session.title} · ${formatTime(session.updated_at)}`}
+                    onClick={() => {
+                      if (!streaming && session.id !== selected) void openSession(session.id);
+                    }}
+                  >
+                    {renaming === session.id ? (
+                      <input
+                        className="session-rename"
+                        value={renameText}
+                        autoFocus
+                        onClick={(event) => event.stopPropagation()}
+                        onChange={(event) => setRenameText(event.target.value)}
+                        onBlur={() => void commitRename()}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") event.currentTarget.blur();
+                          if (event.key === "Escape") setRenaming(null);
+                        }}
+                      />
+                    ) : (
+                      <>
+                        <span className="session-title">{session.title}</span>
+                        <span className="session-time">{formatTime(session.updated_at)}</span>
+                        <span className="session-item-actions">
+                          <button
+                            className="icon-btn"
+                            title="改名"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              startRename(session);
+                            }}
+                          >
+                            <Icon name="edit" size={13} />
+                          </button>
+                          <button
+                            className="icon-btn danger"
+                            title="删除"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void removeSession(session.id);
+                            }}
+                          >
+                            <Icon name="trash" size={13} />
+                          </button>
+                        </span>
+                      </>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ))}
+            {nextCursor && (
+              <button className="ghost small load-more" onClick={() => void loadMoreSessions()}>
+                加载更多会话
               </button>
             )}
           </div>
-        )}
-
-        <div className="session-items">
-          {sessions.length === 0 && (
-            <p className="muted session-empty">{query ? "没有匹配的会话" : "还没有会话"}</p>
-          )}
-          {groupSessions(sessions).map(([label, items]) => (
-            <div className="session-group" key={label}>
-              <div className="session-group-label">{label}</div>
-              {items.map((session) => (
-                <div
-                  key={session.id}
-                  className={`session-item ${session.id === selected ? "on" : ""}`}
-                  title={formatTime(session.updated_at)}
-                  onClick={() => {
-                    if (!streaming && session.id !== selected) void openSession(session.id);
-                  }}
-                >
-                  {renaming === session.id ? (
-                    <input
-                      className="session-rename"
-                      value={renameText}
-                      autoFocus
-                      onClick={(event) => event.stopPropagation()}
-                      onChange={(event) => setRenameText(event.target.value)}
-                      onBlur={() => void commitRename()}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") event.currentTarget.blur();
-                        if (event.key === "Escape") setRenaming(null);
-                      }}
-                    />
-                  ) : (
-                    <>
-                      <span className="session-title">{session.title}</span>
-                      <span className="session-item-actions">
-                        <button
-                          className="icon-btn"
-                          title="改名"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            startRename(session);
-                          }}
-                        >
-                          <Icon name="edit" size={13} />
-                        </button>
-                        <button
-                          className="icon-btn danger"
-                          title="删除"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            void removeSession(session.id);
-                          }}
-                        >
-                          <Icon name="trash" size={13} />
-                        </button>
-                      </span>
-                    </>
-                  )}
-                </div>
-              ))}
-            </div>
-          ))}
-          {nextCursor && (
-            <button className="ghost small load-more" onClick={() => void loadMoreSessions()}>
-              加载更多会话
-            </button>
-          )}
-        </div>
-      </aside>
+        </aside>
+      )}
 
       <section className="chat-pane">
-        <div className="chat-list-wrap">
-          <div className="chat-list" ref={listRef} onScroll={onListScroll}>
-            {nextBefore != null && (
+        <header className="chat-head">
+          <div className="chat-head-left">
+            {!railOpen && (
               <button
-                className="ghost small load-older"
-                onClick={() => void loadOlder()}
-                disabled={streaming}
+                type="button"
+                className="icon-btn"
+                title="展开会话栏"
+                onClick={() => setRailOpen(true)}
               >
-                加载更早的消息
+                <Icon name="panel" size={15} />
               </button>
             )}
-            {messages.length === 0 && !pendingUser && !draft && (
-              <div className="chat-empty">
-                <span className="chat-empty-icon">
-                  <Icon name="sparkles" size={22} />
-                </span>
-                <h2>开始一段对话</h2>
-                <p className="muted">请求会经 PC 路由到手机，历史保存在 PC 端。</p>
-              </div>
-            )}
+            <span className="chat-head-icon">
+              <Icon name="chat" size={15} />
+            </span>
+            <div className="chat-head-text">
+              <strong title={selectedTitle}>{selectedTitle}</strong>
+              <span className="muted tiny">
+                {streaming
+                  ? `正在生成回复 · ${elapsedSec}s`
+                  : selectedSession
+                    ? `${selectedSession.message_count} 条消息 · ${formatTime(selectedSession.updated_at)}`
+                    : "请求经 PC 路由到手机推理，历史保存在本机"}
+              </span>
+            </div>
+          </div>
+          <div className="chat-head-actions">
+            <button
+              type="button"
+              className="ghost small"
+              disabled={messages.length === 0}
+              onClick={() => void copyTranscript()}
+              title="复制 Markdown 格式的完整对话"
+            >
+              <Icon name={copiedAll ? "check" : "copy"} size={13} />
+              {copiedAll ? "已复制全文" : "复制全文"}
+            </button>
+            <button
+              type="button"
+              className="ghost small"
+              onClick={() => void newSession()}
+              disabled={!model || streaming}
+              title="新建对话"
+            >
+              <Icon name="plus" size={13} />
+              新对话
+            </button>
+          </div>
+        </header>
 
-            {messages.map((message) => (
-              <div key={message.id} className={`msg ${message.role} ${message.status}`}>
-                <div className="msg-body">
-                  {message.content ? (
-                    <Markdown text={message.content} />
-                  ) : (
-                    <span className="muted">{message.error ?? ""}</span>
+        <div className="chat-list-wrap">
+          <div className="chat-list" ref={listRef} onScroll={onListScroll}>
+            <div className="chat-list-inner">
+              {nextBefore != null && (
+                <button
+                  className="ghost small load-older"
+                  onClick={() => void loadOlder()}
+                  disabled={streaming}
+                >
+                  加载更早的消息
+                </button>
+              )}
+
+              {messages.length === 0 && !pendingUser && !draft && !streaming && (
+                <div className="chat-empty">
+                  <span className="chat-empty-icon">
+                    <Icon name="sparkles" size={22} />
+                  </span>
+                  <h2>开始一段对话</h2>
+                  <p className="muted">
+                    选择下方模型直接提问；输入 <code>@</code> 或点击「引用」可注入工作区文件，请求会经 PC 路由到手机执行。
+                  </p>
+                  {availability.length > 0 && (
+                    <div className="chat-starter-row">
+                      {["用一句话介绍你自己", "帮我分析当前项目结构", "检查工作区里的 README"].map(
+                        (prompt) => (
+                          <button
+                            type="button"
+                            key={prompt}
+                            className="ghost small chat-starter"
+                            onClick={() => {
+                              setInput(prompt);
+                              window.requestAnimationFrame(() => composerRef.current?.focus());
+                            }}
+                          >
+                            {prompt}
+                          </button>
+                        ),
+                      )}
+                    </div>
                   )}
                 </div>
-                <div className="msg-tools">
-                  {message.status !== "complete" && (
-                    <span className={`badge ${message.status === "error" ? "danger" : "accent"}`}>
-                      {message.status === "error" ? "失败" : "部分"}
-                    </span>
-                  )}
-                  <button
-                    className="link msg-copy"
-                    onClick={() =>
-                      void copyMessage(message.id, message.content || message.error || "")
-                    }
-                  >
-                    {copied === message.id ? "已复制" : "复制"}
-                  </button>
-                </div>
-              </div>
-            ))}
+              )}
 
-            {pendingUser && (
-              <div className="msg user pending">
-                <div className="msg-body">{pendingUser}</div>
-              </div>
-            )}
+              {messages.map((message) => {
+                if (message.role === "user") {
+                  const turn = parseUserContent(message.content);
+                  return (
+                    <div key={message.id} className={`msg user ${message.status}`}>
+                      <div className="msg-body">
+                        <UserTurnBody
+                          turn={turn}
+                          turnKey={`m${message.id}`}
+                          openFile={openFileView}
+                          onToggleFile={(key) =>
+                            setOpenFileView((current) => (current === key ? null : key))
+                          }
+                        />
+                      </div>
+                      <div className="msg-tools">
+                        <span className="msg-time muted tiny">{formatTime(message.created_at)}</span>
+                        <button
+                          type="button"
+                          className="link msg-copy"
+                          onClick={() => void copyMessage(message.id, turn.text || message.content)}
+                        >
+                          {copied === message.id ? "已复制" : "复制"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
 
-            {streaming && (
-              <div className="msg assistant streaming">
-                {placement && (
-                  <div className="msg-meta muted tiny">
-                    <Icon name="phone" size={11} />
-                    {placement.device} · {placement.model}
+                const failed = message.status === "error" || !message.content;
+                const partial = message.status === "partial";
+                const info = errorInfo(message.error || "", partial);
+                const retryRaw = retryPrompts.get(message.id);
+                const modelObj = models.find((m) => m.id === message.model_id);
+
+                return (
+                  <div key={message.id} className={`msg assistant ${message.status}`}>
+                    {modelObj ? (
+                      <ModelLogo model={modelObj} size={30} />
+                    ) : (
+                      <span className="msg-avatar"><Icon name="sparkles" size={15} /></span>
+                    )}
+                    <div className="msg-main">
+                      <div className="msg-head">
+                        <strong>{modelDisplayName(message.model_id)}</strong>
+                        <span className="muted tiny">{formatTime(message.created_at)}</span>
+                        {(message.prompt_tokens != null || message.completion_tokens != null) && (
+                          <span className="msg-tokens mono tiny muted">
+                            {message.prompt_tokens ?? "–"} 入 / {message.completion_tokens ?? "–"} 出
+                          </span>
+                        )}
+                        {message.status !== "complete" && (
+                          <span className={`badge ${failed ? "danger" : "accent"}`}>
+                            {failed ? "失败" : "部分回复"}
+                          </span>
+                        )}
+                      </div>
+
+                      {failed && (message.error || message.status !== "complete") ? (
+                        <div className={`msg-card msg-error-card ${failed ? "error" : "partial"}`}>
+                          <div className="msg-error-title">
+                            <Icon name="alert" size={15} />
+                            <strong>{info.title}</strong>
+                          </div>
+                          <p className="msg-error-hint">{info.hint}</p>
+                          {message.error && <code className="msg-error-raw">{message.error}</code>}
+                          <div className="msg-error-actions">
+                            {retryRaw && (
+                              <button
+                                type="button"
+                                className="small"
+                                disabled={streaming || !model}
+                                onClick={() => void retryTurn(retryRaw)}
+                              >
+                                <Icon name="refresh" size={13} />
+                                重试此轮
+                              </button>
+                            )}
+                            {message.content && (
+                              <button
+                                type="button"
+                                className="ghost small"
+                                onClick={() => void copyMessage(message.id, message.content)}
+                              >
+                                <Icon name="copy" size={12} />
+                                复制已生成内容
+                              </button>
+                            )}
+                          </div>
+                          {message.content && (
+                            <div className="msg-partial-body">
+                              <Markdown text={message.content} />
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="msg-card">
+                          <Markdown text={message.content} />
+                        </div>
+                      )}
+
+                      <div className="msg-tools">
+                        <button
+                          type="button"
+                          className="ghost small msg-tool-btn"
+                          onClick={() =>
+                            void copyMessage(message.id, message.content || message.error || "")
+                          }
+                        >
+                          <Icon name={copied === message.id ? "check" : "copy"} size={12} />
+                          {copied === message.id ? "已复制" : "复制"}
+                        </button>
+                        {retryRaw && !failed && (
+                          <button
+                            type="button"
+                            className="ghost small msg-tool-btn"
+                            disabled={streaming || !model}
+                            onClick={() => void retryTurn(retryRaw)}
+                            title="以上一次的提问和模型重新生成"
+                          >
+                            <Icon name="refresh" size={12} />
+                            重试
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                )}
-                <div className="msg-body">
-                  {draft ? <Markdown text={draft} /> : <span className="typing">…</span>}
-                  <span className="caret" />
+                );
+              })}
+
+              {pendingUser && (
+                <div className="msg user pending">
+                  <div className="msg-body">
+                    <UserTurnBody
+                      turn={parseUserContent(pendingUser)}
+                      turnKey="pending"
+                      openFile={openFileView}
+                      onToggleFile={(key) =>
+                        setOpenFileView((current) => (current === key ? null : key))
+                      }
+                    />
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+
+              {streaming && (
+                <div className="msg assistant streaming">
+                  <span className="msg-avatar"><Icon name="sparkles" size={15} /></span>
+                  <div className="msg-main">
+                    <div className="msg-head">
+                      <strong>{placement?.model ?? currentModel?.display_name ?? "Bicycle"}</strong>
+                      <span className="msg-stream-status">
+                        <span className="dot ok" />
+                        {placement ? `${placement.device} · 推理中 ${elapsedSec}s` : `路由分配中 · ${elapsedSec}s`}
+                      </span>
+                    </div>
+                    <div className="msg-card">
+                      {draft ? (
+                        <div className="stream-md">
+                          <Markdown text={draft} />
+                          <span className="caret" />
+                        </div>
+                      ) : (
+                        <div className="typing-block">
+                          <span className="typing-dots"><i /><i /><i /></span>
+                          <span className="muted">
+                            {placement ? "等待手机端返回首个 token…" : "正在路由到在线设备…"}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
           {!atBottom && (
             <button className="scroll-bottom ghost small" onClick={scrollToBottom}>
@@ -937,21 +1338,32 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
         </div>
 
         {error && (
-          <div className="banner error">
-            <Icon name="alert" size={15} />
+          <div className="banner error chat-banner">
+            <Icon name="alert" size={14} />
             <span>{error}</span>
+            <button
+              type="button"
+              className="icon-btn chat-banner-close"
+              title="关闭提示"
+              onClick={() => setError(null)}
+            >
+              <Icon name="x" size={12} />
+            </button>
           </div>
         )}
 
         <div className="composer-card">
           {mention && (
             <div className="mention-pop">
+              <div className="mention-head muted tiny">
+                选择工作区文件 · Enter 确认 · Esc 关闭
+              </div>
               {mentionLoading ? (
                 <div className="mention-empty muted">加载文件…</div>
               ) : mentionMatches.length === 0 ? (
                 <div className="mention-empty muted">
                   {workspaceFiles && workspaceFiles.length === 0
-                    ? "工作区为空：把文件放进路由端数据目录的 workspace/"
+                    ? "当前工作区没有可引用的文件，可通过右侧 + 添加目录"
                     : "没有匹配的文件"}
                 </div>
               ) : (
@@ -973,6 +1385,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
               )}
             </div>
           )}
+
           {attachments.length > 0 && (
             <div className="attachment-row">
               {attachments.map((file) => (
@@ -995,12 +1408,13 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
               ))}
             </div>
           )}
+
           <textarea
             className="composer-input"
             ref={composerRef}
             value={input}
-            placeholder="给 Bicycle 发送消息…（输入 @ 选择工作区文件）"
-            rows={2}
+            placeholder={model ? "给 Bicycle 发送消息…（输入 @ 引用工作区文件，Enter 发送）" : "请先选择可用模型…"}
+            rows={1}
             onChange={(event) => {
               const value = event.target.value;
               setInput(value);
@@ -1038,14 +1452,15 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                   return;
                 }
               }
-              if (event.key === "Enter" && !event.shiftKey) {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
                 void send();
               }
             }}
             onBlur={() => setMention(null)}
-            disabled={streaming || !model}
+            disabled={composerDisabled}
           />
+
           {showGeneration && !streaming && (
             <GenerationPanel
               settings={generation}
@@ -1053,56 +1468,65 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
               onChange={setGeneration}
             />
           )}
+
           <div className="composer-foot">
             <div className="composer-left">
-              <label className="composer-model" title="选择模型">
+              <label className="composer-model" title="选择推理模型">
+                <span className={`dot ${serving ? "ok" : "warn"}`} />
                 <select
-                value={model}
-                onChange={(event) => void changeModel(event.target.value)}
-                disabled={streaming}
-              >
-                {loadedOptions.length === 0 && loadableOptions.length === 0 && (
-                  <option value="">没有可用的模型</option>
-                )}
-                {loadedOptions.length > 0 && (
-                  <optgroup label="运行中">
-                    {loadedOptions.map((m) => (
-                      <option key={m.id} value={m.id} title={m.loadedOn.join("、")}>
-                        {m.name} · {m.loadedOn.join("、")}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                {loadableOptions.length > 0 && (
-                  <optgroup label="可加载（手机已安装）">
-                    {loadableOptions.map((m) => (
-                      <option key={m.id} value={m.id} title={m.installedOn.join("、")}>
-                        {m.name} · {m.installedOn.join("、")}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                {notSynced.length > 0 && (
-                  <optgroup label="仅 PC 仓库（需同步到手机）">
-                    {notSynced.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.display_name} · 未同步
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                {model && !modelKnown && (
-                  <option value={model}>{currentModel?.display_name ?? model}（不在线）</option>
-                )}
-              </select>
+                  value={model}
+                  onChange={(event) => void changeModel(event.target.value)}
+                  disabled={streaming}
+                >
+                  {loadedOptions.length === 0 && loadableOptions.length === 0 && (
+                    <option value="">没有可用的模型</option>
+                  )}
+                  {loadedOptions.length > 0 && (
+                    <optgroup label="运行中（已加载在手机内存）">
+                      {loadedOptions.map((m) => (
+                        <option
+                          key={m.id}
+                          value={m.id}
+                          title={`${m.name} · 运行设备：${m.loadedOn.join("、")}`}
+                        >
+                          {m.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {loadableOptions.length > 0 && (
+                    <optgroup label="可加载（手机已安装）">
+                      {loadableOptions.map((m) => (
+                        <option
+                          key={m.id}
+                          value={m.id}
+                          title={`${m.name} · 已安装：${m.installedOn.join("、")}`}
+                        >
+                          {m.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {notSynced.length > 0 && (
+                    <optgroup label="仅 PC 仓库（需同步到手机）">
+                      {notSynced.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.display_name}（未同步）
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {model && !modelKnown && (
+                    <option value={model}>{currentModel?.display_name ?? model}（不在线）</option>
+                  )}
+                </select>
               </label>
-              <label
-                className="composer-model composer-workspace"
-                title="工作区目录：@ 文件与 read_file 工具都限定在这里"
-              >
+
+              <div className="workspace-pill" title="工作目录：@ 引用文件与 read_file 工具都限定在此目录内">
                 <Icon name="folder" size={12} />
                 <select
                   value={workspace}
+                  title={workspace.startsWith("/") ? workspace : workspace || "默认工作区"}
                   onChange={(event) => void changeWorkspace(event.target.value)}
                   onFocus={() => {
                     void fetchWorkspaceDirs()
@@ -1115,55 +1539,68 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                     <optgroup key={group} label={group}>
                       {dirs.map((dir) => (
                         <option key={dir.value} value={dir.value}>
-                          {dir.label}
+                          {dir.value.startsWith("/") ? shortPathLabel(dir.value) : dir.label}
                         </option>
                       ))}
                     </optgroup>
                   ))}
                   {workspace &&
                     !workspaceDirs.some((dir) => dir.value === workspace) && (
-                      <option value={workspace}>{workspace}</option>
+                      <option value={workspace}>{shortPathLabel(workspace)}</option>
                     )}
                 </select>
-              </label>
-              <div className="workspace-add" ref={workspaceAddRef}>
-                <button
-                  className={`icon-btn ${workspaceMenu ? "on" : ""}`}
-                  title="添加工作目录"
-                  onClick={() => setWorkspaceMenu((open) => !open)}
-                  disabled={streaming || pickingWorkspace}
-                >
-                  <Icon name="plus" size={12} />
-                </button>
-                {workspaceMenu && (
-                  <div className="workspace-menu">
-                    <button
-                      type="button"
-                      className="workspace-menu-item"
-                      onClick={() => void pickWorkspaceDir()}
-                      disabled={pickingWorkspace}
-                    >
-                      <Icon name="folder" size={13} />
-                      <span>{pickingWorkspace ? "选择中…" : "选择工作目录…"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="workspace-menu-item"
-                      onClick={() => void newWorkspaceDir()}
-                      disabled={workspace.startsWith("/")}
-                      title={
-                        workspace.startsWith("/")
-                          ? "外部目录的子目录请在文件系统中管理"
-                          : "在当前工作区下新建子目录"
-                      }
-                    >
-                      <Icon name="plus" size={13} />
-                      <span>新建子目录</span>
-                    </button>
-                  </div>
-                )}
+                <div className="workspace-add" ref={workspaceAddRef}>
+                  <button
+                    type="button"
+                    className={`icon-btn ${workspaceMenu ? "on" : ""}`}
+                    title="添加工作目录"
+                    onClick={() => setWorkspaceMenu((open) => !open)}
+                    disabled={streaming || pickingWorkspace}
+                  >
+                    <Icon name="plus" size={12} />
+                  </button>
+                  {workspaceMenu && (
+                    <div className="workspace-menu">
+                      <button
+                        type="button"
+                        className="workspace-menu-item"
+                        onClick={() => void pickWorkspaceDir()}
+                        disabled={pickingWorkspace}
+                      >
+                        <Icon name="folder" size={13} />
+                        <span>{pickingWorkspace ? "选择中…" : "选择本机工作目录…"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="workspace-menu-item"
+                        onClick={() => void newWorkspaceDir()}
+                        disabled={workspace.startsWith("/")}
+                        title={
+                          workspace.startsWith("/")
+                            ? "外部目录的子目录请在文件系统中管理"
+                            : "在当前工作区下新建子目录"
+                        }
+                      >
+                        <Icon name="plus" size={13} />
+                        <span>新建子目录</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
+
               <button
+                type="button"
+                className="ghost small composer-mention"
+                onClick={triggerMention}
+                disabled={composerDisabled}
+                title="引用工作区文件（等同于输入 @）"
+              >
+                <span className="at-glyph">@</span>引用
+              </button>
+
+              <button
+                type="button"
                 className={`ghost small composer-settings ${Object.keys(generation).length > 0 ? "on" : ""}`}
                 onClick={() => setShowGeneration((value) => !value)}
                 disabled={streaming}
@@ -1171,29 +1608,37 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
               >
                 <Icon name="gauge" size={13} />
                 参数
+                {Object.keys(generation).length > 0 && (
+                  <span className="param-count">{Object.keys(generation).length}</span>
+                )}
               </button>
             </div>
+
             {streaming ? (
-              <button className="danger small" onClick={stop}>
+              <button type="button" className="danger small" onClick={stop}>
                 <Icon name="stop" size={13} />
                 停止
               </button>
             ) : (
               <button
-                className="small"
+                type="button"
+                className="small composer-send"
                 onClick={() => void send()}
                 disabled={(!input.trim() && attachments.length === 0) || !model || !serving}
+                title={!serving && model ? "当前模型未在任何在线设备上就绪" : "发送消息 (Enter)"}
               >
                 <Icon name="send" size={13} />
                 发送
               </button>
             )}
           </div>
-          {model && !serving && (
+
+          {model && !serving && !streaming && (
             <p className="composer-hint muted tiny">
+              <Icon name="alert" size={11} />
               {onlineWorkers.length === 0
-                ? "没有在线设备：请先在「设备」页连接手机。"
-                : "当前模型不在任何在线设备上：请先在「设备」页同步或加载它。"}
+                ? "没有在线设备：请先在「设备」页启动并连接手机。"
+                : "当前模型不在任何在线设备上：请先在「设备」页加载或同步它。"}
             </p>
           )}
         </div>

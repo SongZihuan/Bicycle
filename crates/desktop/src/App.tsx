@@ -413,7 +413,7 @@ function AppShell() {
           </div>
         )}
 
-        <section className="content" key={tab}>
+        <section className={tab === "chat" ? "content chat-content" : "content"} key={tab}>
           {tab === "overview" && (
             <div className="overview">
               <div className="stat-grid">
