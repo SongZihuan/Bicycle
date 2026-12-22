@@ -9,12 +9,13 @@ import { Devices } from "./components/Devices";
 import { BrandMark, Icon, type IconName } from "./components/Icon";
 import { Logs } from "./components/Logs";
 import { Models } from "./components/Models";
+import { Knowledge } from "./components/Knowledge";
 import { OnlineDevices } from "./components/OnlineDevices";
 import { PairingApproval } from "./components/PairingApproval";
 import { ToastProvider, useToast } from "./components/Toast";
 import type { ModelView, Overview, WorkerView } from "./types";
 
-type Tab = "overview" | "devices" | "chat" | "logs" | "models" | "api-keys" | "api-access";
+type Tab = "overview" | "devices" | "chat" | "logs" | "models" | "knowledge" | "api-keys" | "api-access";
 
 interface NavItem {
   key: Tab;
@@ -30,6 +31,7 @@ const NAV: NavItem[] = [
   { key: "chat", label: "对话", icon: "chat", group: "控制台", subtitle: "经 PC 路由到手机的推理对话" },
   { key: "logs", label: "日志", icon: "activity", group: "控制台", subtitle: "路由端运行日志" },
   { key: "models", label: "模型仓库", icon: "models", group: "资源", subtitle: "下载与管理 GGUF 模型" },
+  { key: "knowledge", label: "知识库", icon: "layers", group: "资源", subtitle: "文档入库、检索预览与引用来源" },
   { key: "api-keys", label: "API 密钥", icon: "key", group: "接入", subtitle: "客户端访问凭据" },
   { key: "api-access", label: "API 接入", icon: "terminal", group: "接入", subtitle: "OpenAI 兼容接口与文档" },
 ];
@@ -502,6 +504,10 @@ function AppShell() {
           )}
 
           {tab === "models" && <Models models={overview?.models ?? []} onChanged={refresh} />}
+
+          {tab === "knowledge" && (
+            <Knowledge models={(overview?.models ?? []).map((model) => model.id)} />
+          )}
 
           {tab === "logs" && <Logs />}
 

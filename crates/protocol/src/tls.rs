@@ -141,7 +141,20 @@ impl TlsIdentity {
         config.alpn_protocols = vec![ALPN_H2.to_vec()];
         Ok(config)
     }
+
+    /// rustls server configuration for the HTTP API (HTTP/1.1 ALPN).
+    ///
+    /// Same self-signed identity as the worker link, so a client only pins
+    /// one certificate per router.
+    pub fn http_server_config(&self) -> Result<ServerConfig, TlsError> {
+        let mut config = self.server_config()?;
+        config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+        Ok(config)
+    }
 }
+
+/// ALPN protocol for HTTP/1.1 over TLS.
+pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 
 /// Client configuration that accepts exactly the certificate whose
 /// fingerprint matches `pinned`.

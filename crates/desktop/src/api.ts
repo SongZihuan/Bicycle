@@ -9,6 +9,9 @@ import type {
   DownloadList,
   DownloadSnapshot,
   GenerationSettings,
+  KbChunkHit,
+  KbCollection,
+  KbDocument,
   LogPage,
   Overview,
   PairingInfo,
@@ -424,3 +427,47 @@ export async function streamChat(
     }
   }
 }
+
+// --------------------------------------------------------------- knowledge
+
+export const fetchKbCollections = () =>
+  controlFetch<KbCollection[]>("/control/kb/collections");
+
+export const createKbCollection = (name: string, embedding_model: string) =>
+  controlFetch<KbCollection>("/control/kb/collections", {
+    method: "POST",
+    body: JSON.stringify({ name, embedding_model }),
+  });
+
+export const deleteKbCollection = (id: string) =>
+  controlFetch<{ deleted: string }>(
+    `/control/kb/collections/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+
+export const fetchKbDocuments = (collectionId: string) =>
+  controlFetch<KbDocument[]>(
+    `/control/kb/collections/${encodeURIComponent(collectionId)}/documents`,
+  );
+
+export const addKbDocument = (
+  collectionId: string,
+  name: string,
+  content: string,
+) =>
+  controlFetch<KbDocument>(
+    `/control/kb/collections/${encodeURIComponent(collectionId)}/documents`,
+    { method: "POST", body: JSON.stringify({ name, content }) },
+  );
+
+export const deleteKbDocument = (id: string) =>
+  controlFetch<{ deleted: string }>(
+    `/control/kb/documents/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+
+export const searchKb = (collectionId: string, query: string, topK = 4) =>
+  controlFetch<{ hits: KbChunkHit[] }>(
+    `/control/kb/collections/${encodeURIComponent(collectionId)}/search`,
+    { method: "POST", body: JSON.stringify({ query, top_k: topK }) },
+  );

@@ -106,7 +106,10 @@ pub async fn embeddings(
 }
 
 /// Route an embedding batch and wait for the worker's single reply frame.
-async fn dispatch_embed(
+///
+/// Shared with the knowledge base, which embeds documents and queries on the
+/// same worker pool.
+pub(crate) async fn dispatch_embed(
     state: &AppState,
     request: &EmbedRequest,
 ) -> Result<EmbedResponse, ChatError> {

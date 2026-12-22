@@ -1,6 +1,9 @@
 //! Router configuration, stored at `~/.bicycle/config.toml`.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use bicycle_protocol::state::BusyPolicy;
 use serde::{Deserialize, Serialize};
@@ -35,6 +38,10 @@ pub struct RouterConfig {
     pub worker_port: u16,
     /// Require TLS on the worker link (recommended; disable only for debugging).
     pub tls: bool,
+    /// Serve the HTTP API (`/v1`, `/control`, files) over TLS with the same
+    /// self-signed identity. Off by default for compatibility; production
+    /// deployments should turn it on (or terminate TLS in a reverse proxy).
+    pub http_tls: bool,
     pub data_dir: PathBuf,
     /// Name shown on the phone when pairing.
     pub router_name: String,
@@ -56,6 +63,10 @@ pub struct RouterConfig {
     pub auth_token: Option<String>,
     /// OpenAI-compatible HTTP API (`/v1/*`) behavior.
     pub api: ApiConfig,
+    /// Router-side agent loop and tool permissions.
+    pub agent: AgentConfig,
+    /// External MCP tool servers.
+    pub mcp: McpConfig,
     pub log: LogConfig,
 }
 
@@ -195,6 +206,7 @@ impl Default for RouterConfig {
             port: 8443,
             worker_port: 8444,
             tls: true,
+            http_tls: false,
             router_name: "Bicycle Router".into(),
             advertise_host: None,
             repo: RepoConfig {
@@ -209,8 +221,88 @@ impl Default for RouterConfig {
             udp_discovery: true,
             auth_token: None,
             api: ApiConfig::default(),
+            agent: AgentConfig::default(),
+            mcp: McpConfig::default(),
             log: LogConfig::default(),
             data_dir,
+        }
+    }
+}
+
+/// Router-side agent loop and tool permissions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    /// Tools router-side execution may run; empty means every registered
+    /// tool. Accepts exact names (`read_file`, `mcp__fs__read`) or `"*"`.
+    pub allowed_tools: Vec<String>,
+    /// Tools always refused, even when allowed above. `"*"` refuses all.
+    pub denied_tools: Vec<String>,
+    /// Tool rounds per request before the last call is handed back.
+    pub max_tool_rounds: usize,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            allowed_tools: Vec::new(),
+            denied_tools: Vec::new(),
+            max_tool_rounds: 4,
+        }
+    }
+}
+
+impl AgentConfig {
+    /// Whether router-side execution may run `tool`.
+    pub fn permits(&self, tool: &str) -> bool {
+        if self
+            .denied_tools
+            .iter()
+            .any(|denied| denied == "*" || denied == tool)
+        {
+            return false;
+        }
+        self.allowed_tools.is_empty()
+            || self
+                .allowed_tools
+                .iter()
+                .any(|allowed| allowed == "*" || allowed == tool)
+    }
+}
+
+/// External MCP tool servers, keyed by name in `config.toml`.
+///
+/// ```toml
+/// [mcp.servers.filesystem]
+/// command = "npx"
+/// args = ["-y", "@modelcontextprotocol/server-filesystem", "/data/docs"]
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// One stdio MCP server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    /// Executable to spawn; empty disables the entry.
+    pub command: String,
+    pub args: Vec<String>,
+    /// Extra environment variables for the child process.
+    pub env: BTreeMap<String, String>,
+    /// Working directory of the child process.
+    pub cwd: Option<PathBuf>,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
         }
     }
 }
@@ -315,6 +407,40 @@ mod tests {
         let config = RouterConfig::default();
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<RouterConfig>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn agent_tool_permissions() {
+        let mut policy = AgentConfig::default();
+        assert!(policy.permits("read_file"), "empty allowlist allows all");
+
+        policy.allowed_tools = vec!["read_file".into()];
+        assert!(policy.permits("read_file"));
+        assert!(!policy.permits("write_file"));
+
+        policy.denied_tools = vec!["read_file".into()];
+        assert!(!policy.permits("read_file"), "deny wins over allow");
+
+        policy.allowed_tools = vec!["*".into()];
+        policy.denied_tools = vec!["*".into()];
+        assert!(!policy.permits("anything"));
+    }
+
+    #[test]
+    fn mcp_servers_are_parsed() {
+        let config: RouterConfig = toml::from_str(
+            r#"
+            [mcp.servers.filesystem]
+            command = "npx"
+            args = ["-y", "server-filesystem", "/data"]
+            env = { NODE_NO_WARNINGS = "1" }
+            "#,
+        )
+        .unwrap();
+        let server = &config.mcp.servers["filesystem"];
+        assert_eq!(server.command, "npx");
+        assert_eq!(server.args.len(), 3);
+        assert_eq!(server.env["NODE_NO_WARNINGS"], "1");
     }
 
     #[test]

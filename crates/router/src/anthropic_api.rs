@@ -15,22 +15,25 @@ use axum::{
 };
 use bicycle_protocol::{
     anthropic::{
-        ContentBlockDelta, ContentBlockStart, ErrorResponse as AnthropicError, MessageDelta,
-        MessagesRequest, MessagesResponse, OutputUsage, Role as AnthropicRole, SSE_DONE,
-        StopReason, StreamEvent, TextBlock, Usage,
+        ContentBlockDelta, ContentBlockStart, ErrorResponse as AnthropicError, MessageContent,
+        MessageDelta, MessagesRequest, MessagesResponse, OutputUsage, ResponseBlock,
+        Role as AnthropicRole, SSE_DONE, StopReason, StreamEvent, Usage,
     },
     openai::{FinishReason as OpenAiFinish, Stop},
     v1::{ChatMessage, ErrorCode, GenerateRequest, SamplingParams},
 };
+use serde_json::Value;
 use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
-    chat::{self, ChatError, PumpEvent, TurnRecorder},
+    chat::{self, AggregateError, ChatError, PumpEvent, TurnRecorder},
     config::ApiConfig,
-    http::{AppState, StopBuffer},
+    grammar,
+    http::{self, AppState, StopBuffer},
     scheduler::RouteError,
     session::MessageStatus,
+    tools::{self, Envelope, ToolChoice, ToolSpec},
     worker_link::{Generation, LinkError},
 };
 
@@ -43,13 +46,29 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
             format!("model: {}", req.model),
         );
     }
-    if req.tools.as_ref().is_some_and(|tools| !tools.is_null()) {
+    let tool_specs = match anthropic_tools(req.tools.as_ref()) {
+        Ok(specs) => specs,
+        Err(message) => {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", message);
+        }
+    };
+    let tool_choice = match anthropic_tool_choice(req.tool_choice.as_ref(), &tool_specs) {
+        Ok(choice) => choice,
+        Err(message) => {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", message);
+        }
+    };
+    if tool_specs.is_empty()
+        && matches!(tool_choice, ToolChoice::Required | ToolChoice::Function(_))
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "tools: tool calling is not supported yet",
+            "`tool_choice` requires at least one tool",
         );
     }
+    let tools_enabled = !tool_specs.is_empty() && tool_choice != ToolChoice::None;
+    let grammar = tools_enabled.then(|| grammar::tool_envelope_grammar(&tool_specs, &tool_choice));
 
     // The Bicycle session extension wins, then the Anthropic user id; both
     // keep a conversation on one worker slot. Without either, "default".
@@ -78,7 +97,7 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
     let token_timeout = Duration::from_secs(state.config.api.token_timeout_secs);
 
     // Replay stored history when the client sends only the new user message.
-    let mut worker_request = to_worker_request(&req, &session_id, &state.config.api);
+    let mut worker_request = to_worker_request(&req, &session_id, &state.config.api, grammar);
     if (explicit_session || req.metadata.is_some()) && req.messages.len() == 1 {
         match state
             .sessions
@@ -91,6 +110,9 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
             }
             Err(err) => tracing::warn!(%err, "cannot load session history"),
         }
+    }
+    if tools_enabled {
+        http::prepend_protocol(&mut worker_request.messages, &tool_specs);
     }
 
     let mut recorder = TurnRecorder::new(
@@ -125,21 +147,51 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
 
     let id = format!("msg_{}", generation.request_id);
     if streaming {
-        stream_response(
-            generation,
-            id,
-            model,
-            stop,
-            recorder,
-            ttft,
-            token_timeout,
-            session_guard,
-        )
+        if tools_enabled {
+            stream_tool_response(
+                generation,
+                id,
+                model,
+                recorder,
+                ttft,
+                token_timeout,
+                session_guard,
+            )
+        } else {
+            stream_response(
+                generation,
+                id,
+                model,
+                stop,
+                recorder,
+                ttft,
+                token_timeout,
+                session_guard,
+            )
+        }
     } else {
         match collect(generation, stop, ttft, token_timeout, &mut recorder).await {
-            Ok(completion) => {
+            Ok(mut completion) => {
+                let mut tool_use = None;
+                if tools_enabled {
+                    match tools::parse_envelope(&completion.text) {
+                        Some(Envelope::Final(content)) => completion.text = content,
+                        Some(Envelope::ToolCall { name, arguments }) => {
+                            tool_use = Some((name, arguments));
+                            completion.stop_reason = StopReason::ToolUse;
+                        }
+                        None => {}
+                    }
+                }
                 let mut response = MessagesResponse::new(id, model, completion.usage);
-                response.content.push(TextBlock::new(completion.text));
+                match tool_use {
+                    Some((name, arguments)) => response.content.push(ResponseBlock::ToolUse {
+                        id: format!("toolu_{}", bicycle_protocol::session::new_request_id()),
+                        name,
+                        input: arguments,
+                    }),
+                    None => response.content.push(ResponseBlock::text(completion.text)),
+                }
                 response.stop_reason = Some(completion.stop_reason);
                 response.stop_sequence = completion.stop_sequence;
                 Json(response).into_response()
@@ -150,7 +202,15 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
 }
 
 /// Map an Anthropic request onto the worker's generate request.
-fn to_worker_request(req: &MessagesRequest, session_id: &str, api: &ApiConfig) -> GenerateRequest {
+///
+/// `tool_use` / `tool_result` blocks are flattened to the envelope text the
+/// model itself produces, so history stays consistent with the grammar.
+fn to_worker_request(
+    req: &MessagesRequest,
+    session_id: &str,
+    api: &ApiConfig,
+    grammar: Option<String>,
+) -> GenerateRequest {
     let mut messages: Vec<ChatMessage> = Vec::with_capacity(req.messages.len() + 1);
     if let Some(system) = &req.system {
         let system = system.text();
@@ -168,7 +228,7 @@ fn to_worker_request(req: &MessagesRequest, session_id: &str, api: &ApiConfig) -
                 AnthropicRole::Assistant => "assistant",
             }
             .into(),
-            content: m.text(),
+            content: worker_message_text(m),
         }
     }));
     GenerateRequest {
@@ -183,8 +243,127 @@ fn to_worker_request(req: &MessagesRequest, session_id: &str, api: &ApiConfig) -
             seed: 0,
             max_tokens: req.max_tokens.unwrap_or(api.default_max_tokens),
         }),
-        grammar_gbnf: String::new(),
+        grammar_gbnf: grammar.unwrap_or_default(),
         chat_template_override: String::new(),
+    }
+}
+
+/// Text of one message, including tool blocks.
+fn worker_message_text(message: &bicycle_protocol::anthropic::Message) -> String {
+    let MessageContent::Blocks(blocks) = &message.content else {
+        return message.content.text();
+    };
+    let mut parts = Vec::new();
+    for block in blocks {
+        match block.kind.as_str() {
+            "text" => {
+                if let Some(text) = &block.text {
+                    parts.push(text.clone());
+                }
+            }
+            "tool_use" => {
+                let name = block
+                    .extra
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let input = block
+                    .extra
+                    .get("input")
+                    .cloned()
+                    .unwrap_or(Value::Object(Default::default()));
+                parts.push(format!(
+                    "{{\"action\":\"tool\",\"name\":\"{name}\",\"arguments\":{input}}}"
+                ));
+            }
+            "tool_result" => {
+                let content = block
+                    .extra
+                    .get("content")
+                    .map(tool_result_text)
+                    .unwrap_or_default();
+                parts.push(format!("【工具结果】\n{content}"));
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n")
+}
+
+/// Anthropic tool_result content: a string or an array of text blocks.
+fn tool_result_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    }
+}
+
+/// Parse Anthropic `tools` (`name`, `description`, `input_schema`).
+fn anthropic_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let entries = value.as_array().ok_or("`tools` must be an array")?;
+    let mut specs: Vec<ToolSpec> = Vec::new();
+    for entry in entries {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or("tool `name` is required")?;
+        if !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        {
+            return Err(format!("invalid tool name {name:?}"));
+        }
+        if specs.iter().any(|spec| spec.name == name) {
+            return Err(format!("duplicate tool name {name:?}"));
+        }
+        specs.push(ToolSpec {
+            name: name.to_owned(),
+            description: entry
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            parameters: entry
+                .get("input_schema")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({ "type": "object" })),
+        });
+    }
+    Ok(specs)
+}
+
+/// Parse Anthropic `tool_choice` (`auto`, `none`, `any`, `tool`).
+fn anthropic_tool_choice(value: Option<&Value>, tools: &[ToolSpec]) -> Result<ToolChoice, String> {
+    let Some(value) = value else {
+        return Ok(ToolChoice::Auto);
+    };
+    match value.get("type").and_then(Value::as_str).unwrap_or("auto") {
+        "auto" => Ok(ToolChoice::Auto),
+        "none" => Ok(ToolChoice::None),
+        "any" => Ok(ToolChoice::Required),
+        "tool" => {
+            let name = value
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("`tool_choice.name` is required")?;
+            if !tools.iter().any(|tool| tool.name == name) {
+                return Err(format!("`tool_choice` names unknown tool {name:?}"));
+            }
+            Ok(ToolChoice::Function(name.to_owned()))
+        }
+        other => Err(format!("unsupported `tool_choice.type` {other:?}")),
     }
 }
 
@@ -492,6 +671,188 @@ fn stream_response(
         }
 
         // Dropping the generation below sends a Stop for anything still running.
+        let _ = tx.send(Ok(Event::default().data(SSE_DONE))).await;
+    });
+
+    Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// Buffered SSE for tool-enabled Anthropic turns: aggregate, parse the
+/// envelope, then replay it as one text or `tool_use` block.
+fn stream_tool_response(
+    generation: Generation,
+    id: String,
+    model: String,
+    mut recorder: TurnRecorder,
+    ttft: Duration,
+    token_timeout: Duration,
+    session_guard: OwnedMutexGuard<()>,
+) -> Response {
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
+
+    tokio::spawn(async move {
+        let _session_guard = session_guard;
+        let mut generation = generation;
+        match chat::aggregate(&mut generation, None, ttft, token_timeout).await {
+            Ok(aggregated) => {
+                let usage = aggregated
+                    .usage
+                    .map(|usage| Usage::new(usage.prompt_tokens, usage.completion_tokens))
+                    .unwrap_or(Usage::new(0, 0));
+                let _ = send_event(
+                    &tx,
+                    &StreamEvent::MessageStart {
+                        message: MessagesResponse::new(&id, &model, usage),
+                    },
+                )
+                .await;
+
+                let mut text = aggregated.text;
+                let mut stop_reason = if aggregated.finish == OpenAiFinish::Length {
+                    StopReason::MaxTokens
+                } else {
+                    StopReason::EndTurn
+                };
+                let mut tool_use = None;
+                match tools::parse_envelope(&text) {
+                    Some(Envelope::Final(content)) => text = content,
+                    Some(Envelope::ToolCall { name, arguments }) => {
+                        tool_use = Some((name, arguments));
+                        stop_reason = StopReason::ToolUse;
+                        text.clear();
+                    }
+                    None => {}
+                }
+
+                match tool_use {
+                    Some((name, arguments)) => {
+                        let _ = send_event(
+                            &tx,
+                            &StreamEvent::ContentBlockStart {
+                                index: 0,
+                                content_block: ContentBlockStart::ToolUse {
+                                    id: format!(
+                                        "toolu_{}",
+                                        bicycle_protocol::session::new_request_id()
+                                    ),
+                                    name,
+                                    input: serde_json::json!({}),
+                                },
+                            },
+                        )
+                        .await;
+                        let _ = send_event(
+                            &tx,
+                            &StreamEvent::ContentBlockDelta {
+                                index: 0,
+                                delta: ContentBlockDelta::InputJsonDelta {
+                                    partial_json: arguments.to_string(),
+                                },
+                            },
+                        )
+                        .await;
+                    }
+                    None => {
+                        let _ = send_event(
+                            &tx,
+                            &StreamEvent::ContentBlockStart {
+                                index: 0,
+                                content_block: ContentBlockStart::text(),
+                            },
+                        )
+                        .await;
+                        if !text.is_empty() {
+                            let _ = send_event(
+                                &tx,
+                                &StreamEvent::ContentBlockDelta {
+                                    index: 0,
+                                    delta: ContentBlockDelta::TextDelta { text: text.clone() },
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+                let _ = send_event(&tx, &StreamEvent::ContentBlockStop { index: 0 }).await;
+                recorder
+                    .finish(
+                        &text,
+                        MessageStatus::Complete,
+                        finish_name(stop_reason),
+                        Some(openai_usage(usage)),
+                        None,
+                    )
+                    .await;
+                let _ = send_event(
+                    &tx,
+                    &StreamEvent::MessageDelta {
+                        delta: MessageDelta {
+                            stop_reason: Some(stop_reason),
+                            stop_sequence: None,
+                        },
+                        usage: OutputUsage::new(0, usage.output_tokens),
+                    },
+                )
+                .await;
+                let _ = send_event(&tx, &StreamEvent::MessageStop).await;
+            }
+            Err(AggregateError::Worker { message, .. }) => {
+                recorder
+                    .finish("", MessageStatus::Error, "error", None, Some(&message))
+                    .await;
+                let _ = send_event(
+                    &tx,
+                    &StreamEvent::Error {
+                        error: bicycle_protocol::anthropic::ErrorDetail::new("api_error", message),
+                    },
+                )
+                .await;
+            }
+            Err(AggregateError::Timeout { .. }) => {
+                recorder
+                    .finish(
+                        "",
+                        MessageStatus::Error,
+                        "timeout",
+                        None,
+                        Some("worker_timeout"),
+                    )
+                    .await;
+                let _ = send_event(
+                    &tx,
+                    &StreamEvent::Error {
+                        error: bicycle_protocol::anthropic::ErrorDetail::new(
+                            "api_error",
+                            "the worker did not answer in time",
+                        ),
+                    },
+                )
+                .await;
+            }
+            Err(AggregateError::Disconnected { .. }) => {
+                recorder
+                    .finish(
+                        "",
+                        MessageStatus::Error,
+                        "error",
+                        None,
+                        Some("worker_disconnected"),
+                    )
+                    .await;
+                let _ = send_event(
+                    &tx,
+                    &StreamEvent::Error {
+                        error: bicycle_protocol::anthropic::ErrorDetail::new(
+                            "api_error",
+                            "the worker connection closed before the request finished",
+                        ),
+                    },
+                )
+                .await;
+            }
+        }
         let _ = tx.send(Ok(Event::default().data(SSE_DONE))).await;
     });
 

@@ -290,3 +290,31 @@ export type SessionStreamEvent =
       user_message_id: number | null;
       assistant_message_id: number | null;
     };
+
+// ---------------------------------------------------------------- knowledge
+
+export interface KbCollection {
+  id: string;
+  name: string;
+  embedding_model: string;
+  created_at: number;
+  document_count: number;
+  chunk_count: number;
+}
+
+export interface KbDocument {
+  id: string;
+  collection_id: string;
+  name: string;
+  chunk_count: number;
+  created_at: number;
+}
+
+export interface KbChunkHit {
+  chunk_id: number;
+  document_id: string;
+  document_name: string;
+  chunk_index: number;
+  text: string;
+  score: number;
+}

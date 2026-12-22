@@ -23,7 +23,7 @@ use bicycle_protocol::{
     openai::{
         AssistantMessage, ChatChoice, ChatCompletionChunk, ChatCompletionRequest,
         ChatCompletionResponse, ChunkChoice, Delta, ErrorResponse, FinishReason as OpenAiFinish,
-        Model, ModelList, Role, SSE_DONE, Stop, Usage,
+        Model, ModelList, Role, SSE_DONE, Stop,
     },
     v1::{ChatMessage, ErrorCode, GenerateRequest, SamplingParams},
 };
@@ -36,15 +36,19 @@ use tokio_util::io::ReaderStream;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 use crate::{
-    anthropic_api,
+    agent, anthropic_api,
     api_keys::{ApiKeyStore, ApiPrincipal, SCOPE_CONVERSATIONS, SCOPE_FILES, SCOPE_INFERENCE},
     api_keys_api,
+    audit::AuditLog,
     chat::{self, ChatError, PumpEvent, TurnRecorder},
     completions_api,
     config::{ApiConfig, RouterConfig},
     control_api, conversations_api,
     downloader::DownloadManager,
-    embeddings_api,
+    embeddings_api, grammar,
+    kb::KbStore,
+    kb_api,
+    mcp::{self, McpManager},
     pairing::{PairingManager, constant_time_eq},
     registry::DeviceRegistry,
     repo::ModelRepository,
@@ -52,6 +56,7 @@ use crate::{
     scheduler::{RouteError, Scheduler},
     session::{MessageStatus, SessionRuntimes, SessionStore, StoredMessage},
     session_api,
+    tools::{self, Envelope, ToolChoice, ToolSpec},
     worker_link::{ConnectionManager, Generation, LinkError},
 };
 
@@ -75,6 +80,12 @@ pub struct AppState {
     pub api_keys: Arc<ApiKeyStore>,
     /// Durable chat history.
     pub sessions: Arc<SessionStore>,
+    /// Document collections, chunks and embeddings for the RAG assistant.
+    pub kb: Arc<KbStore>,
+    /// External MCP tool servers.
+    pub mcp: Arc<McpManager>,
+    /// Durable audit trail of router-side tool executions.
+    pub audit: Arc<AuditLog>,
     /// One single-flight lock per session (a phone has a single KV slot).
     pub runtimes: SessionRuntimes,
     /// Model transfer queue and progress feed.
@@ -109,6 +120,8 @@ fn v1_routes(state: &AppState) -> Router<AppState> {
         .route("/v1/responses", post(responses_api::responses))
         .route("/v1/completions", post(completions_api::completions))
         .route("/v1/embeddings", post(embeddings_api::embeddings))
+        // Knowledge base assistant: retrieval + cited answer.
+        .route("/v1/kb/query", post(kb_api::query))
         // Known but unsupported OpenAI surface: a structured error beats a
         // bare 404 from the router's fallback.
         .route("/v1/moderations", post(unsupported_endpoint))
@@ -237,6 +250,28 @@ fn ui_routes() -> Router<AppState> {
             "/control/api-keys/{id}/rotate",
             post(api_keys_api::rotate_key),
         )
+        // Knowledge base management.
+        .route(
+            "/control/kb/collections",
+            get(kb_api::list_collections).post(kb_api::create_collection),
+        )
+        .route(
+            "/control/kb/collections/{id}",
+            delete(kb_api::delete_collection),
+        )
+        .route(
+            "/control/kb/collections/{id}/documents",
+            get(kb_api::list_documents).post(kb_api::add_document),
+        )
+        .route("/control/kb/collections/{id}/search", post(kb_api::search))
+        .route(
+            "/control/kb/documents/{id}",
+            delete(kb_api::delete_document),
+        )
+        // Durable tool-execution audit trail.
+        .route("/control/audit", get(crate::audit::list_audit))
+        // MCP servers connected at startup.
+        .route("/control/mcp", get(mcp::status))
 }
 
 /// Phone-facing endpoints: file downloads use the device/registry token.
@@ -453,46 +488,72 @@ async fn chat_completions(
             Some("unsupported_parameter"),
         );
     }
-    // An empty `tools` array and `tool_choice: "none"` are equivalent to no
-    // tools; anything else needs a tool engine.
-    let has_tools = req.tools.as_ref().is_some_and(|tools| {
-        !tools.is_null() && tools.as_array().is_none_or(|tools| !tools.is_empty())
-    });
-    if has_tools {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "Tool calling is not supported yet.",
-            Some("tools"),
-            Some("unsupported_parameter"),
-        );
+    let mut tool_specs = match tools::parse_tools(req.tools.as_ref()) {
+        Ok(specs) => specs,
+        Err(message) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                message,
+                Some("tools"),
+                Some("invalid_parameter"),
+            );
+        }
+    };
+    // Router-side execution also offers the tools of connected MCP servers.
+    if req.auto_execute_tools.unwrap_or(false) {
+        tool_specs.extend(state.mcp.tool_specs());
     }
-    if let Some(choice) = req.tool_choice.as_ref()
-        && !choice.is_null()
-        && choice.as_str() != Some("none")
+    let tool_choice = match tools::parse_tool_choice(req.tool_choice.as_ref(), &tool_specs) {
+        Ok(choice) => choice,
+        Err(message) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                message,
+                Some("tool_choice"),
+                Some("invalid_parameter"),
+            );
+        }
+    };
+    let tools_enabled = !tool_specs.is_empty() && tool_choice != ToolChoice::None;
+    if tool_specs.is_empty()
+        && matches!(tool_choice, ToolChoice::Required | ToolChoice::Function(_))
     {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "Only `tool_choice: \"none\"` is supported without a tool engine.",
+            "`tool_choice` requires at least one tool.",
             Some("tool_choice"),
-            Some("unsupported_parameter"),
+            Some("invalid_parameter"),
         );
     }
-    // `{"type": "text"}` is the OpenAI default; structured JSON output is not
-    // exposed yet.
-    let structured_format = req.response_format.as_ref().is_some_and(|format| {
-        !format.is_null() && format.get("type").and_then(serde_json::Value::as_str) != Some("text")
-    });
-    if structured_format {
+    let response_grammar = match response_format_grammar(req.response_format.as_ref()) {
+        Ok(grammar) => grammar,
+        Err(message) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                message,
+                Some("response_format"),
+                Some("invalid_parameter"),
+            );
+        }
+    };
+    if tools_enabled && response_grammar.is_some() {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "`response_format` is not supported yet (only `{\"type\": \"text\"}`).",
+            "`response_format` cannot be combined with `tools`.",
             Some("response_format"),
-            Some("unsupported_parameter"),
+            Some("invalid_parameter"),
         );
     }
+    let grammar = if tools_enabled {
+        Some(grammar::tool_envelope_grammar(&tool_specs, &tool_choice))
+    } else {
+        response_grammar
+    };
 
     // The explicit session id wins, then the Conversations id; `user` remains
     // a fallback affinity key.
@@ -550,7 +611,7 @@ async fn chat_completions(
     let token_timeout = Duration::from_secs(state.config.api.token_timeout_secs);
 
     // Replay stored history when the client sends only the new user message.
-    let mut worker_request = to_worker_request(&req, &session_id, &state.config.api);
+    let mut worker_request = to_worker_request(&req, &session_id, &state.config.api, grammar);
     if (explicit_session || req.user.is_some()) && req.messages.len() == 1 {
         match state
             .sessions
@@ -564,6 +625,9 @@ async fn chat_completions(
             Err(err) => tracing::warn!(%err, "cannot load session history"),
         }
     }
+    if tools_enabled {
+        prepend_protocol(&mut worker_request.messages, &tool_specs);
+    }
 
     let mut recorder = TurnRecorder::new(
         state.sessions.clone(),
@@ -576,6 +640,69 @@ async fn chat_completions(
             .find(|m| m.role == Role::User)
             .map(|m| m.text()),
     );
+
+    // Bicycle extension: run the tools here and keep generating until the
+    // model answers. Streaming stays in the client-executed mode above.
+    if tools_enabled && req.auto_execute_tools.unwrap_or(false) {
+        if streaming {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "`auto_execute_tools` does not support streaming yet.",
+                Some("auto_execute_tools"),
+                Some("unsupported_parameter"),
+            );
+        }
+        let outcome = match agent::run_agent_loop(
+            &state,
+            &session_id,
+            &mut worker_request,
+            &tool_specs,
+            state.config.agent.max_tool_rounds,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                recorder
+                    .finish(
+                        "",
+                        MessageStatus::Error,
+                        "error",
+                        None,
+                        Some(&err.to_string()),
+                    )
+                    .await;
+                return chat_error_response(err);
+            }
+        };
+        recorder
+            .finish(
+                &outcome.text,
+                MessageStatus::Complete,
+                finish_name(outcome.finish),
+                outcome.usage,
+                None,
+            )
+            .await;
+        let mut response = ChatCompletionResponse::new(
+            format!("chatcmpl-{}", bicycle_protocol::session::new_request_id()),
+            model,
+            now_secs(),
+        );
+        response.choices.push(ChatChoice {
+            index: 0,
+            message: AssistantMessage {
+                role: Role::Assistant,
+                content: outcome.tool_calls.is_none().then_some(outcome.text),
+                tool_calls: outcome.tool_calls,
+                refusal: None,
+            },
+            finish_reason: Some(outcome.finish),
+        });
+        response.usage = outcome.usage;
+        return Json(response).into_response();
+    }
 
     let dispatched = match chat::dispatch_chat(&state, &session_id, &worker_request).await {
         Ok(dispatched) => dispatched,
@@ -598,24 +725,56 @@ async fn chat_completions(
     let id = format!("chatcmpl-{}", generation.request_id);
     let created = now_secs();
     if streaming {
-        stream_response(
-            generation,
-            id,
-            model,
-            stop,
-            include_usage,
-            recorder,
-            ttft,
-            token_timeout,
-            session_guard,
-        )
+        if tools_enabled {
+            stream_tool_response(
+                generation,
+                id,
+                model,
+                stop,
+                include_usage,
+                recorder,
+                ttft,
+                token_timeout,
+                session_guard,
+            )
+        } else {
+            stream_response(
+                generation,
+                id,
+                model,
+                stop,
+                include_usage,
+                recorder,
+                ttft,
+                token_timeout,
+                session_guard,
+            )
+        }
     } else {
         match collect_completion(generation, stop, ttft, token_timeout, &mut recorder).await {
-            Ok(completion) => {
+            Ok(mut completion) => {
+                let mut tool_calls = None;
+                if tools_enabled {
+                    match tools::parse_envelope(&completion.text) {
+                        Some(Envelope::Final(content)) => completion.text = content,
+                        Some(Envelope::ToolCall { name, arguments }) => {
+                            tool_calls = Some(vec![tools::tool_call(&name, &arguments)]);
+                            completion.finish = OpenAiFinish::ToolCalls;
+                        }
+                        // Grammar-constrained output should always parse;
+                        // an unconstrained worker reply is passed through.
+                        None => {}
+                    }
+                }
                 let mut response = ChatCompletionResponse::new(id, model, created);
                 response.choices.push(ChatChoice {
                     index: 0,
-                    message: AssistantMessage::text(completion.text),
+                    message: AssistantMessage {
+                        role: Role::Assistant,
+                        content: (tool_calls.is_none()).then_some(completion.text),
+                        tool_calls,
+                        refusal: None,
+                    },
                     finish_reason: Some(completion.finish),
                 });
                 response.usage = completion.usage;
@@ -639,18 +798,15 @@ fn merge_history(history: Vec<StoredMessage>, messages: Vec<ChatMessage>) -> Vec
     merged
 }
 
-/// Result of aggregating one worker generation.
-struct Completion {
-    text: String,
-    usage: Option<Usage>,
-    finish: OpenAiFinish,
-}
-
 /// Map an OpenAI request onto the worker's generate request.
+///
+/// Tool history is flattened to plain text: the worker protocol only carries
+/// `role` + `content`, and the envelope protocol is text anyway.
 fn to_worker_request(
     req: &ChatCompletionRequest,
     session_id: &str,
     api: &ApiConfig,
+    grammar: Option<String>,
 ) -> GenerateRequest {
     GenerateRequest {
         session_id: session_id.to_owned(),
@@ -659,8 +815,11 @@ fn to_worker_request(
             .messages
             .iter()
             .map(|m| ChatMessage {
-                role: m.role.as_str().to_owned(),
-                content: m.text(),
+                role: match m.role {
+                    Role::Tool => "user".to_owned(),
+                    role => role.as_str().to_owned(),
+                },
+                content: worker_message_text(m),
             })
             .collect(),
         sampling: Some(SamplingParams {
@@ -671,8 +830,66 @@ fn to_worker_request(
             seed: req.seed.map_or(0, |seed| seed as u64),
             max_tokens: req.max_output_tokens().unwrap_or(api.default_max_tokens),
         }),
-        grammar_gbnf: String::new(),
+        grammar_gbnf: grammar.unwrap_or_default(),
         chat_template_override: String::new(),
+    }
+}
+
+/// Text of one request message, keeping tool results and prior calls visible
+/// to the model in a plain-chat form.
+fn worker_message_text(message: &bicycle_protocol::openai::ChatMessage) -> String {
+    let mut text = message.text();
+    if message.role == Role::Tool {
+        return format!("【工具结果】\n{text}");
+    }
+    if let Some(calls) = &message.tool_calls {
+        for call in calls {
+            text.push_str(&format!(
+                "\n{{\"action\":\"tool\",\"name\":\"{}\",\"arguments\":{}}}",
+                call.function.name, call.function.arguments
+            ));
+        }
+    }
+    text
+}
+
+/// Put the tool protocol at the very front of the prompt, merging into an
+/// existing leading system message when there is one.
+pub(crate) fn prepend_protocol(messages: &mut Vec<ChatMessage>, specs: &[ToolSpec]) {
+    let protocol = tools::protocol_prompt(specs);
+    match messages.first_mut() {
+        Some(first) if first.role == "system" => {
+            first.content = format!("{protocol}\n\n{}", first.content);
+        }
+        _ => messages.insert(
+            0,
+            ChatMessage {
+                role: "system".to_owned(),
+                content: protocol,
+            },
+        ),
+    }
+}
+
+/// Worker grammar implied by the OpenAI `response_format` field.
+fn response_format_grammar(format: Option<&serde_json::Value>) -> Result<Option<String>, String> {
+    let Some(format) = format else {
+        return Ok(None);
+    };
+    match format.get("type").and_then(serde_json::Value::as_str) {
+        None | Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(grammar::json_value_grammar())),
+        Some("json_schema") => {
+            let schema = format
+                .get("json_schema")
+                .and_then(|wrapper| wrapper.get("schema"))
+                .or_else(|| format.get("json_schema"))
+                .ok_or("`json_schema` is required")?;
+            grammar::json_schema_grammar(schema)
+                .map(Some)
+                .map_err(|err| format!("invalid JSON schema: {err}"))
+        }
+        Some(other) => Err(format!("unsupported `response_format.type` {other:?}")),
     }
 }
 
@@ -683,25 +900,171 @@ async fn collect_completion(
     ttft: Duration,
     token_timeout: Duration,
     recorder: &mut TurnRecorder,
-) -> Result<Completion, Response> {
-    let mut text = String::new();
-    let mut timeout = ttft;
+) -> Result<chat::Aggregated, Response> {
+    match chat::aggregate(&mut generation, stop.as_ref(), ttft, token_timeout).await {
+        Ok(completion) => {
+            recorder
+                .finish(
+                    &completion.text,
+                    MessageStatus::Complete,
+                    finish_name(completion.finish),
+                    completion.usage,
+                    None,
+                )
+                .await;
+            Ok(completion)
+        }
+        Err(chat::AggregateError::Worker {
+            code,
+            message,
+            text,
+        }) => {
+            recorder
+                .finish(&text, MessageStatus::Error, "error", None, Some(&message))
+                .await;
+            Err(worker_error(code, message))
+        }
+        Err(chat::AggregateError::Timeout { text }) => {
+            recorder
+                .finish(
+                    &text,
+                    MessageStatus::Error,
+                    "timeout",
+                    None,
+                    Some("worker_timeout"),
+                )
+                .await;
+            Err(openai_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout",
+                "The worker did not answer in time.",
+                None,
+                Some("worker_timeout"),
+            ))
+        }
+        Err(chat::AggregateError::Disconnected { text }) => {
+            recorder
+                .finish(
+                    &text,
+                    MessageStatus::Error,
+                    "error",
+                    None,
+                    Some("worker_disconnected"),
+                )
+                .await;
+            Err(openai_error(
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "The worker connection closed before the request finished.",
+                None,
+                Some("worker_disconnected"),
+            ))
+        }
+    }
+}
 
-    let (usage, mut finish) = loop {
-        match chat::next_event(&mut generation, timeout).await {
-            PumpEvent::Started { .. } => timeout = token_timeout,
-            PumpEvent::Token(token) => {
-                timeout = token_timeout;
-                text.push_str(&token);
+/// Buffered SSE for tool-enabled turns.
+///
+/// The envelope must be parsed before anything reaches the client (it becomes
+/// either text or `tool_calls`), so tokens are aggregated first and replayed
+/// as one content or tool-call delta. Token-level streaming resumes for turns
+/// without tools.
+#[allow(clippy::too_many_arguments)]
+fn stream_tool_response(
+    generation: Generation,
+    id: String,
+    model: String,
+    stop: Option<Stop>,
+    include_usage: bool,
+    mut recorder: TurnRecorder,
+    ttft: Duration,
+    token_timeout: Duration,
+    session_guard: OwnedMutexGuard<()>,
+) -> Response {
+    let created = now_secs();
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
+
+    tokio::spawn(async move {
+        let _session_guard = session_guard;
+        let mut generation = generation;
+        match chat::aggregate(&mut generation, stop.as_ref(), ttft, token_timeout).await {
+            Ok(completion) => {
+                let mut text = completion.text;
+                let mut tool_calls = None;
+                let mut finish = completion.finish;
+                match tools::parse_envelope(&text) {
+                    Some(Envelope::Final(content)) => text = content,
+                    Some(Envelope::ToolCall { name, arguments }) => {
+                        tool_calls = Some(vec![tools::tool_call(&name, &arguments)]);
+                        finish = OpenAiFinish::ToolCalls;
+                        text.clear();
+                    }
+                    None => {}
+                }
+                recorder
+                    .finish(
+                        &text,
+                        MessageStatus::Complete,
+                        finish_name(finish),
+                        completion.usage,
+                        None,
+                    )
+                    .await;
+                let _ = tx
+                    .send(Ok(sse_json(&role_chunk(
+                        &id,
+                        &model,
+                        created,
+                        include_usage,
+                    ))))
+                    .await;
+                if let Some(calls) = tool_calls {
+                    let mut chunk = ChatCompletionChunk::new(&id, &model, created)
+                        .with_include_usage(include_usage);
+                    chunk.choices.push(ChunkChoice {
+                        index: 0,
+                        delta: Delta {
+                            tool_calls: Some(calls),
+                            ..Delta::default()
+                        },
+                        finish_reason: None,
+                    });
+                    let _ = tx.send(Ok(sse_json(&chunk))).await;
+                } else if !text.is_empty() {
+                    let _ = tx
+                        .send(Ok(sse_json(
+                            &ChatCompletionChunk::content(&id, &model, created, text)
+                                .with_include_usage(include_usage),
+                        )))
+                        .await;
+                }
+                let _ = tx
+                    .send(Ok(sse_json(
+                        &ChatCompletionChunk::finish(&id, &model, created, finish)
+                            .with_include_usage(include_usage),
+                    )))
+                    .await;
+                if include_usage && let Some(usage) = completion.usage {
+                    let _ = tx
+                        .send(Ok(sse_json(&ChatCompletionChunk::usage(
+                            &id, &model, created, usage,
+                        ))))
+                        .await;
+                }
             }
-            PumpEvent::Finished { usage, finish } => break (Some(usage), finish),
-            PumpEvent::Failed { code, message } => {
+            Err(chat::AggregateError::Worker {
+                code,
+                message,
+                text,
+            }) => {
                 recorder
                     .finish(&text, MessageStatus::Error, "error", None, Some(&message))
                     .await;
-                return Err(worker_error(code, message));
+                let _ = tx
+                    .send(Ok(sse_json(&worker_error_body(code, message))))
+                    .await;
             }
-            PumpEvent::Timeout => {
+            Err(chat::AggregateError::Timeout { text }) => {
                 recorder
                     .finish(
                         &text,
@@ -711,15 +1074,15 @@ async fn collect_completion(
                         Some("worker_timeout"),
                     )
                     .await;
-                return Err(openai_error(
-                    StatusCode::GATEWAY_TIMEOUT,
+                let err = ErrorResponse::new(
                     "timeout",
                     "The worker did not answer in time.",
                     None,
                     Some("worker_timeout"),
-                ));
+                );
+                let _ = tx.send(Ok(sse_json(&err))).await;
             }
-            PumpEvent::Disconnected => {
+            Err(chat::AggregateError::Disconnected { text }) => {
                 recorder
                     .finish(
                         &text,
@@ -729,38 +1092,21 @@ async fn collect_completion(
                         Some("worker_disconnected"),
                     )
                     .await;
-                return Err(openai_error(
-                    StatusCode::BAD_GATEWAY,
+                let err = ErrorResponse::new(
                     "server_error",
                     "The worker connection closed before the request finished.",
                     None,
                     Some("worker_disconnected"),
-                ));
+                );
+                let _ = tx.send(Ok(sse_json(&err))).await;
             }
         }
-    };
+        let _ = tx.send(Ok(Event::default().data(SSE_DONE))).await;
+    });
 
-    if let Some(stop) = &stop
-        && let Some(index) = stop.find(&text)
-    {
-        text.truncate(index);
-        finish = OpenAiFinish::Stop;
-    }
-
-    recorder
-        .finish(
-            &text,
-            MessageStatus::Complete,
-            finish_name(finish),
-            usage,
-            None,
-        )
-        .await;
-    Ok(Completion {
-        text,
-        usage,
-        finish,
-    })
+    Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 fn finish_name(finish: OpenAiFinish) -> &'static str {

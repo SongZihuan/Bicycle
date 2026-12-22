@@ -16,12 +16,12 @@ use async_anthropic::{
 };
 use bicycle_protocol::anthropic::{
     ContentBlockDelta, ContentBlockStart, ErrorResponse, MessageDelta, MessagesRequest,
-    MessagesResponse, OutputUsage, StreamEvent, TextBlock, Usage,
+    MessagesResponse, OutputUsage, ResponseBlock, StreamEvent, Usage,
 };
 
 fn sample_response() -> MessagesResponse {
     let mut response = MessagesResponse::new("msg_1", "qwen", Usage::new(10, 3));
-    response.content.push(TextBlock::new("你好！"));
+    response.content.push(ResponseBlock::text("你好！"));
     response.stop_reason = Some(bicycle_protocol::anthropic::StopReason::EndTurn);
     response
 }

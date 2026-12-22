@@ -16,7 +16,7 @@ use crate::{
     worker_link::{Generation, LinkError, RequestKind},
 };
 use bicycle_protocol::{
-    openai::Usage,
+    openai::{FinishReason as OpenAiFinish, Stop, Usage},
     v1::{
         BusyPolicy, ChatMessage, ErrorCode, FinishReason, GenerateRequest, RequestError,
         SwitchPhase, SwitchRequest, gen_event, router_message, worker_message,
@@ -558,6 +558,89 @@ impl TurnRecorder {
         }
         self.assistant_id
     }
+}
+
+// ============================================================================
+// Aggregation
+// ============================================================================
+
+/// One fully generated turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Aggregated {
+    pub text: String,
+    pub usage: Option<Usage>,
+    pub finish: OpenAiFinish,
+}
+
+/// Why aggregating a generation failed; the partial text is kept so callers
+/// can persist what the client would have seen.
+#[derive(Debug)]
+pub enum AggregateError {
+    Worker {
+        code: i32,
+        message: String,
+        text: String,
+    },
+    Timeout {
+        text: String,
+    },
+    Disconnected {
+        text: String,
+    },
+}
+
+impl AggregateError {
+    /// Text generated before the failure.
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Worker { text, .. } | Self::Timeout { text } | Self::Disconnected { text } => {
+                text
+            }
+        }
+    }
+}
+
+/// Read a generation to its end and apply stop sequences.
+pub async fn aggregate(
+    generation: &mut Generation,
+    stop: Option<&Stop>,
+    ttft: Duration,
+    token_timeout: Duration,
+) -> Result<Aggregated, AggregateError> {
+    let mut text = String::new();
+    let mut timeout = ttft;
+
+    let (usage, mut finish) = loop {
+        match next_event(generation, timeout).await {
+            PumpEvent::Started { .. } => timeout = token_timeout,
+            PumpEvent::Token(token) => {
+                timeout = token_timeout;
+                text.push_str(&token);
+            }
+            PumpEvent::Finished { usage, finish } => break (Some(usage), finish),
+            PumpEvent::Failed { code, message } => {
+                return Err(AggregateError::Worker {
+                    code,
+                    message,
+                    text,
+                });
+            }
+            PumpEvent::Timeout => return Err(AggregateError::Timeout { text }),
+            PumpEvent::Disconnected => return Err(AggregateError::Disconnected { text }),
+        }
+    };
+
+    if let Some(stop) = stop
+        && let Some(index) = stop.find(&text)
+    {
+        text.truncate(index);
+        finish = OpenAiFinish::Stop;
+    }
+    Ok(Aggregated {
+        text,
+        usage,
+        finish,
+    })
 }
 
 #[cfg(test)]

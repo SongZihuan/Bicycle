@@ -1,0 +1,164 @@
+# 私有知识库助手（KB Assistant）
+
+> 状态：MVP 已在路由端落地（入库 / 检索 / 带引用的回答）；工具调用、桌面 UI 与评测为下一步。
+> 相关代码：`crates/router/src/kb.rs`、`crates/router/src/kb_api.rs`、`crates/router/tests/kb_e2e.rs`、`examples/kb_assistant.py`。
+
+## 1. 定位
+
+**一台常开的 PC + 若干手机 = 一套数据不出局域网的 RAG 助手。**
+
+目标客户是数据敏感、没有 GPU 预算、但已有内网和旧手机/小主机的组织：
+
+- 律所：案卷、合同、内部制度问答；
+- 医疗机构：科室规范、诊疗指南、设备手册；
+- 制造企业：工艺文件、设备维保记录、质量体系文档。
+
+卖点是 **私有 + 便宜 + 够用**，不是"最强模型"：文档、向量、会话、日志全部留在客户内网，推理跑在客户自己的手机上。
+
+## 2. 工作流
+
+```
+文档入库 → 检索 → 带引用的回答 → 调用工具（读写文件、查询工单）
+   |          |          |                    |
+ 手机嵌入   手机嵌入   手机生成           路由端执行/沙箱
+```
+
+- **入库**：文档在路由端切块，交给运行嵌入模型的 worker（手机或 PC）计算向量，落库。
+- **问答**：问题同样嵌入，按余弦相似度取 top-k，拼进带编号的参考资料，由 worker 生成回答。
+- **引用**：回答中的 `[n]` 对应 `citations[n-1]`，前端可展开原文。
+- **工具**（路线图）：回答之后或过程中调用 `read_file` / `write_file` / `query_tickets`，由路由端执行并审计。
+
+## 3. 架构
+
+```
+┌──────────────────── PC 路由端 ────────────────────┐
+│  /control/kb/*   管理面（配对令牌）                  │
+│  /v1/kb/query    问答面（API key）                   │
+│  ┌─────────────┐   ┌──────────────┐                │
+│  │ kb.db       │   │ 调度器 / 会话  │                │
+│  │ 集合/文档/块 │   │ 嵌入 / 生成    │                │
+│  └─────────────┘   └───────┬──────┘                │
+└────────────────────────────┼───────────────────────┘
+                             │ gRPC（TLS，局域网）
+                 ┌───────────▼───────────┐
+                 │ Android Worker        │
+                 │ llama.cpp：嵌入/生成   │
+                 └───────────────────────┘
+```
+
+要点：
+
+- 复用 `POST /v1/embeddings` 同一条 worker 调度路径（`dispatch_embed`），不新增运行时；
+- 文档和问题都只在局域网内传输；
+- 向量存 SQLite（`kb.db`），与聊天记录（`sessions.db`）分开，便于单独备份/清理。
+
+## 4. 数据模型（`~/.bicycle/kb.db`）
+
+| 表 | 字段 | 说明 |
+|---|---|---|
+| `kb_collections` | `id`, `name`, `embedding_model`, `created_at` | 一个知识库绑定一个嵌入模型 |
+| `kb_documents` | `id`, `collection_id`, `name`, `created_at` | 原始文档（正文不入库，只留切块） |
+| `kb_chunks` | `id`, `document_id`, `collection_id`, `chunk_index`, `text`, `dims`, `embedding` | 向量为 L2 归一化后的 f32 LE BLOB |
+
+检索为按集合的暴力余弦扫描（点积）。目标规模是几万块以内；后续可用 `sqlite-vec` 替换扫描而不改 API。
+
+## 5. HTTP API
+
+### 5.1 管理面（`/control/kb/*`，Bearer 配对令牌）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET/POST | `/control/kb/collections` | 列出 / 创建集合（`name`, `embedding_model`） |
+| DELETE | `/control/kb/collections/{id}` | 删除集合及其文档、切块 |
+| GET/POST | `/control/kb/collections/{id}/documents` | 列出 / 入库文档（`name`, `content`） |
+| POST | `/control/kb/collections/{id}/search` | 只做检索（`query`, `top_k`），用于 UI 预览与调参 |
+| DELETE | `/control/kb/documents/{id}` | 删除文档及其切块 |
+
+### 5.2 问答面（`/v1/kb/query`，API key）
+
+```json
+{
+  "model": "qwen2.5-7b-instruct-q4_k_m",
+  "collection_id": "kb_9f2c…",
+  "query": "年假有几天？",
+  "top_k": 4,
+  "max_tokens": 512,
+  "temperature": 0.2,
+  "instructions": "回答时优先引用制度条款。"
+}
+```
+
+响应：
+
+```json
+{
+  "answer": "员工每年享有 10 天带薪年假 [1]。",
+  "citations": [
+    {
+      "index": 1,
+      "chunk_id": 12,
+      "document_id": "doc_…",
+      "document_name": "员工手册.md",
+      "chunk_index": 0,
+      "score": 0.83,
+      "text": "员工每年享有 10 天带薪年假。"
+    }
+  ],
+  "usage": { "prompt_tokens": 980, "completion_tokens": 42 },
+  "model": "qwen2.5-7b-instruct-q4_k_m"
+}
+```
+
+引用契约：
+
+- 提示词要求模型在事实句末标 `[n]`；
+- 路由端只返回回答真正引用的来源；回答没有标注时返回全部检索结果，便于调用方展示"模型看过什么"；
+- 检索为空时返回 200 + 空 `answer`/`citations`，不浪费一次生成。
+
+## 6. 当前限制
+
+- 只支持纯文本 / Markdown；PDF、DOCX 需要先转换；
+- 单文档受 `[api] max_body_mb`（默认 16MB）限制；
+- 检索为暴力扫描，无 rerank、无混合检索（BM25）；
+- 工具调用已在 `/v1/chat/completions` 落地（Phase 0），KB 问答面接入工具是下一步；
+- `/v1` 与 `/control` 按设计是明文 HTTP，生产部署需反向代理加 TLS；
+- 无桌面 UI 入口，目前通过 API / 脚本使用。
+
+## 7. 下一步：工具调用与 Agent 循环
+
+工具是"助手"变成"agent"的分界线。worker 协议已支持 GBNF（`GenerateRequest.grammar_gbnf`），因此可以完全在路由端实现约束式工具调用：
+
+1. 把工具 schema 转成 GBNF，约束模型输出
+   `{"tool": "query_tickets", "arguments": {"status": "open"}}`；
+2. 路由端解析、校验参数、执行工具（本地函数或 MCP server）；
+3. 工具结果作为 `tool` 消息回填，继续生成，最多 N 轮；
+4. 全程写入审计日志（谁、何时、调用了什么、参数与结果摘要）。
+
+首批工具：
+
+| 工具 | 用途 | 权限 |
+|---|---|---|
+| `read_file` | 读取知识库目录内文档 | 只读，路径限制在根目录内 |
+| `write_file` | 生成报告 / 导出回答 | 写入单独的输出目录 |
+| `query_tickets` | 查询工单系统（先用 SQLite 模拟） | 只读 |
+
+## 8. 商业化注意事项
+
+| 主题 | 要求 |
+|---|---|
+| 数据合规 | 全链路本地；提供审计日志、按集合的访问控制、备份/清理说明 |
+| 传输安全 | 生产必须 TLS（反代或内置），当前明文只适合可信内网 |
+| 模型许可证 | 入库前校验 manifest 的 `license`，避免分发不可商用模型 |
+| 引用准确性 | 建立评测集：召回率、引用正确率、拒答率，每次换模型都回归 |
+| 可解释性 | 回答必须能展开到原文片段（已支持），医疗/法律场景尤其重要 |
+| 部署 | 一键安装、开机自启、升级通道、日志与诊断包 |
+
+## 9. 里程碑
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| M1（已完成） | 集合/文档管理、切块、嵌入、检索、带引用回答 | `kb_e2e` 全链路通过 |
+| M2 | 桌面 UI：集合管理、文档上传、检索预览、问答引用展开 | 不写命令行跑通入库 → 问答 |
+| M3 | 工具调用：`read_file` / `write_file` / `query_tickets` + 审计 | 路由端 `read_file` / `kb_search` 与审计已落地；`query_tickets` 与 UI 待做 |
+| M4 | 评测与调优：评测集、混合检索、rerank | 召回率与引用正确率有基线 |
+| M5 | 商业封装：TLS、权限、安装器、许可证检查 | 可在客户内网交付 |

@@ -175,6 +175,13 @@ async fn anthropic_messages_end_to_end() {
         pairing,
         api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
         sessions: sessions.clone(),
+        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        mcp: std::sync::Arc::new(bicycle_router::mcp::McpManager::default()),
+        audit: std::sync::Arc::new(
+            bicycle_router::audit::AuditLog::open_in_memory()
+                .await
+                .unwrap(),
+        ),
         runtimes: Default::default(),
         downloads,
     });

@@ -32,6 +32,7 @@ Bicycle 是一个局域网内自托管的推理系统：
 - **模型只在 PC 下载一次**：PC 维护模型仓库，手机通过局域网同步（断点续传 + sha256 校验）。
 - **扫码配对 + 自动重连**：二维码一次性配对，之后 mDNS 自动发现、TLS 指纹校验、断线指数退避重连；mDNS 被屏蔽时可用缓存地址或 UDP 广播兜底。
 - **OpenAI / Anthropic 兼容接口**：`/v1/models`、`/v1/chat/completions`（SSE 流式）、`/v1/conversations` 全套会话 API，以及 `/v1/messages`（Anthropic Messages，SSE 流式），可直接接入 OpenAI SDK、Anthropic SDK（含 Claude Code）、脚本和 Agent。
+- **工具调用与 JSON 约束输出**：`/v1/chat/completions` 支持 OpenAI `tools` / `tool_choice`，以及 `response_format`（JSON 对象 / JSON Schema）；worker 端用 GBNF 语法约束小模型输出，工具历史自动回放。
 - **多层鉴权**：`/v1` 用 API key，`/control` 用配对令牌，手机端用设备令牌，互不复用。
 - **桌面控制台**：设备管理、模型仓库、对话、日志、API 密钥一屏管理。
 
@@ -345,11 +346,13 @@ bicycle/
 
 | 文档 | 内容 |
 |---|---|
+| [docs/development.md](docs/development.md) | 开发环境搭建：Node 22 + pnpm、Rust、Tauri CLI、Android Studio |
 | [docs/architecture.md](docs/architecture.md) | 总体架构、模型管理、运行、发现配对、调度、容量估算、路线图 |
 | [docs/android-app.md](docs/android-app.md) | Android App 页面结构、状态流、依赖与目录 |
 | [docs/http-api.md](docs/http-api.md) | HTTP API、三层鉴权、API key 设计、会话映射 |
 | [docs/worker-protocol.md](docs/worker-protocol.md) | Worker ↔ Router gRPC 协议 |
 | [docs/chat-sessions.md](docs/chat-sessions.md) | 会话与消息存储 |
+| [docs/kb-assistant.md](docs/kb-assistant.md) | 私有知识库助手：入库、检索、带引用回答与工具路线 |
 | [docs/llama-cpp.md](docs/llama-cpp.md) | llama.cpp 集成与绑定范围 |
 
 ## 常见问题

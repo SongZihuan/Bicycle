@@ -80,6 +80,13 @@ async fn state(dir: &Path) -> AppState {
         pairing: Arc::new(PairingManager::load_or_create(dir, "Test-PC").unwrap()),
         api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
+        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        mcp: std::sync::Arc::new(bicycle_router::mcp::McpManager::default()),
+        audit: std::sync::Arc::new(
+            bicycle_router::audit::AuditLog::open_in_memory()
+                .await
+                .unwrap(),
+        ),
         runtimes: Default::default(),
         downloads,
     }
@@ -216,20 +223,21 @@ async fn v1_validates_parameters_and_model() {
     let (status, body) = chat(json!({
         "model": "mock-model",
         "messages": [{ "role": "user", "content": "hi" }],
-        "tools": [{ "type": "function", "function": { "name": "x" } }]
+        "tools": { "not": "an array" }
     }))
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["param"], "tools");
 
+    // JSON mode is accepted; without a worker it fails at placement.
     let (status, body) = chat(json!({
         "model": "mock-model",
         "messages": [{ "role": "user", "content": "hi" }],
         "response_format": { "type": "json_object" }
     }))
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["param"], "response_format");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "no_worker");
 
     // Empty `messages` violates the OpenAPI `minItems: 1` constraint.
     let (status, body) = chat(json!({ "model": "mock-model", "messages": [] })).await;
