@@ -119,7 +119,7 @@
 
 - 只支持纯文本 / Markdown；PDF、DOCX 需要先转换；
 - 单文档受 `[api] max_body_mb`（默认 16MB）限制；
-- 检索为暴力扫描，无 rerank、无混合检索（BM25）；
+- 检索为按集合的暴力扫描；已融合 BM25（向量 0.7 / 关键词 0.3）并对原文短语命中加分，但还没有 cross-encoder rerank，几万块以上建议换 `sqlite-vec`；
 - 工具调用已在 `/v1/chat/completions` 落地（Phase 0），KB 问答面接入工具是下一步；
 - `/v1` 与 `/control` 按设计是明文 HTTP，生产部署需反向代理加 TLS；
 - 无桌面 UI 入口，目前通过 API / 脚本使用。
@@ -142,7 +142,25 @@
 | `write_file` | 生成报告 / 导出回答 | 写入单独的输出目录 |
 | `query_tickets` | 查询工单系统（先用 SQLite 模拟） | 只读 |
 
-## 8. 商业化注意事项
+## 8. 评测集（`evals/kb`）
+
+金标准集 `evals/kb/dataset.json` 配一份虚构公司的制度语料，用来回答"换模型或换检索策略后到底变好了没有"：
+
+- 用例：14 个可回答问答（带金标准文档 + 原文片段）、4 个语料无法回答的拒答、6 个工具选择（含"不该调用工具"）；
+- 指标：recall@1 / recall@k、答案要点、引用文档正确率、引用精确率、拒答正确率、工具选择 / 参数正确率，以及请求延迟、SSE 首 token 时间（TTFT）与 tok/s；
+- 跑法：与 `kb_e2e` 相同的 loopback worker 夹具做冒烟，`--base-url` 指向真实路由端跑基线；报告汇总到 `target/kb-eval/report-<mode>[-<label>].{json,md}`。
+
+```sh
+cargo test -p bicycle-router --test kb_eval -- --gate
+cargo test -p bicycle-router --test kb_eval -- \
+  --base-url http://127.0.0.1:8443 --control-token "$TOKEN" --api-key "$KEY" \
+  --chat-model qwen2.5-7b-instruct-q4_k_m --embedding-model bge-small-zh \
+  --label baseline --gate
+```
+
+用例格式与扩充方法见 `evals/kb/README.md`。Mock 模式下 `answer_terms` / 引用 / 工具指标必然很低（固定回复），它只用于验证评测管线与召回基线；质量数字以真实模型运行结果为准。
+
+## 9. 商业化注意事项
 
 | 主题 | 要求 |
 |---|---|
@@ -153,12 +171,12 @@
 | 可解释性 | 回答必须能展开到原文片段（已支持），医疗/法律场景尤其重要 |
 | 部署 | 一键安装、开机自启、升级通道、日志与诊断包 |
 
-## 9. 里程碑
+## 10. 里程碑
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
 | M1（已完成） | 集合/文档管理、切块、嵌入、检索、带引用回答 | `kb_e2e` 全链路通过 |
 | M2 | 桌面 UI：集合管理、文档上传、检索预览、问答引用展开 | 不写命令行跑通入库 → 问答 |
 | M3 | 工具调用：`read_file` / `write_file` / `query_tickets` + 审计 | 路由端 `read_file` / `kb_search` 与审计已落地；`query_tickets` 与 UI 待做 |
-| M4 | 评测与调优：评测集、混合检索、rerank | 召回率与引用正确率有基线 |
+| M4 | 评测与调优：评测集、混合检索、rerank | 评测集与运行器已落地（`evals/kb`）；混合检索 + 短语重排已实现，真实模型基线与 cross-encoder rerank 待做 |
 | M5 | 商业封装：TLS、权限、安装器、许可证检查 | 可在客户内网交付 |

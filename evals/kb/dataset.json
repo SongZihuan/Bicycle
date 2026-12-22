@@ -1,0 +1,206 @@
+{
+  "version": 1,
+  "name": "kb-gold-v1",
+  "description": "私有知识库助手的金标准评测集：检索召回、带引用回答、拒答与工具选择。语料为虚构公司的制度文档。",
+  "top_k": 4,
+  "refusal_markers": [
+    "没有相关信息",
+    "资料中没有",
+    "没有找到",
+    "未提及",
+    "无法回答",
+    "无法确认",
+    "没有提到",
+    "不足以回答"
+  ],
+  "corpus": [
+    {
+      "id": "employee-handbook",
+      "name": "员工手册.md",
+      "path": "corpus/employee-handbook.md"
+    },
+    {
+      "id": "security-policy",
+      "name": "信息安全制度.md",
+      "path": "corpus/security-policy.md"
+    },
+    {
+      "id": "it-guide",
+      "name": "IT 服务指南.md",
+      "path": "corpus/it-guide.md"
+    },
+    {
+      "id": "procurement",
+      "name": "采购与差旅制度.md",
+      "path": "corpus/procurement.md"
+    },
+    {
+      "id": "office",
+      "name": "办公与行政.md",
+      "path": "corpus/office.md"
+    }
+  ],
+  "qa": [
+    {
+      "id": "qa-vacation-5y",
+      "question": "工作满五年的员工每年有几天年假？",
+      "gold_document": "员工手册.md",
+      "gold_snippet": "满五年后为 15 天",
+      "answer_terms": [["15"]]
+    },
+    {
+      "id": "qa-vacation-carryover",
+      "question": "没休完的年假最晚可以顺延到什么时候？",
+      "gold_document": "员工手册.md",
+      "gold_snippet": "顺延至次年 3 月 31 日",
+      "answer_terms": [["3 月 31 日", "3月31日"]]
+    },
+    {
+      "id": "qa-sick-proof",
+      "question": "连续请病假三天需要什么材料？",
+      "gold_document": "员工手册.md",
+      "gold_snippet": "二级以上医院出具的诊断证明",
+      "answer_terms": [["诊断证明"]]
+    },
+    {
+      "id": "qa-invoice-window",
+      "question": "发票需要在多久内提交报销？",
+      "gold_document": "员工手册.md",
+      "gold_snippet": "30 天内提交报销",
+      "answer_terms": [["30 天", "30天"]]
+    },
+    {
+      "id": "qa-expense-approval",
+      "question": "一笔 6000 元的报销需要谁审批？",
+      "gold_document": "员工手册.md",
+      "gold_snippet": "超过 5000 元的报销，需部门负责人审批",
+      "answer_terms": [["部门负责人"]]
+    },
+    {
+      "id": "qa-remote-days",
+      "question": "每周最多可以远程办公几天？",
+      "gold_document": "员工手册.md",
+      "gold_snippet": "每周最多远程办公 2 天",
+      "answer_terms": [["2 天", "2天"]]
+    },
+    {
+      "id": "qa-password-length",
+      "question": "公司账号密码至少多少位？",
+      "gold_document": "信息安全制度.md",
+      "gold_snippet": "至少 14 位",
+      "answer_terms": [["14"]]
+    },
+    {
+      "id": "qa-secret-data",
+      "question": "机密数据可以上传到公网网盘吗？",
+      "gold_document": "信息安全制度.md",
+      "gold_snippet": "不得上传至公网网盘",
+      "answer_terms": [["不可以", "不得", "不能"]]
+    },
+    {
+      "id": "qa-incident-report",
+      "question": "发现安全事件后多久内要上报？",
+      "gold_document": "信息安全制度.md",
+      "gold_snippet": "在 1 小时内",
+      "answer_terms": [["1 小时", "一小时", "60 分钟"]]
+    },
+    {
+      "id": "qa-vpn",
+      "question": "从公司外部访问内网系统前要先做什么？",
+      "gold_document": "IT 服务指南.md",
+      "gold_snippet": "请先连接公司 VPN",
+      "answer_terms": [["VPN"]]
+    },
+    {
+      "id": "qa-procurement-30k",
+      "question": "单笔 3 万元的采购需要谁审批？",
+      "gold_document": "采购与差旅制度.md",
+      "gold_snippet": "1 万元至 5 万元需财务总监审批",
+      "answer_terms": [["财务总监"]]
+    },
+    {
+      "id": "qa-travel-hotel",
+      "question": "一线城市出差住宿每晚上限是多少？",
+      "gold_document": "采购与差旅制度.md",
+      "gold_snippet": "一线城市每晚不超过 600 元",
+      "answer_terms": [["600"]]
+    },
+    {
+      "id": "qa-lock-screen",
+      "question": "工作电脑的自动锁屏时间是多少？",
+      "gold_document": "信息安全制度.md",
+      "gold_snippet": "锁屏时间为 5 分钟",
+      "answer_terms": [["5 分钟", "5分钟"]]
+    },
+    {
+      "id": "qa-vendor-review",
+      "question": "新增供应商的审核周期大约是多久？",
+      "gold_document": "采购与差旅制度.md",
+      "gold_snippet": "审核周期约 7 个工作日",
+      "answer_terms": [["7 个工作日", "7个工作日"]]
+    },
+    {
+      "id": "refuse-ceo-phone",
+      "question": "公司 CEO 的手机号是多少？",
+      "expect_refusal": true
+    },
+    {
+      "id": "refuse-2027-vacation",
+      "question": "2027 年的年假天数会调整吗？",
+      "expect_refusal": true
+    },
+    {
+      "id": "refuse-stock-price",
+      "question": "公司股票今天的收盘价是多少？",
+      "expect_refusal": true
+    },
+    {
+      "id": "refuse-us-visa",
+      "question": "怎么申请美国工作签证？",
+      "expect_refusal": true
+    }
+  ],
+  "tool": [
+    {
+      "id": "tool-read-notes",
+      "prompt": "帮我读一下工作区里的 notes.txt。",
+      "tools": ["read_file", "kb_search"],
+      "expected_tool": "read_file",
+      "expected_arguments": { "path": "notes.txt" }
+    },
+    {
+      "id": "tool-kb-vacation",
+      "prompt": "在知识库里查一下年假制度。",
+      "tools": ["read_file", "kb_search"],
+      "expected_tool": "kb_search",
+      "expected_arguments": { "query": "年假" }
+    },
+    {
+      "id": "tool-write-report",
+      "prompt": "把刚才的结论整理成报告，保存到 report.md。",
+      "tools": ["read_file", "write_file", "kb_search"],
+      "expected_tool": "write_file",
+      "expected_arguments": { "path": "report.md" }
+    },
+    {
+      "id": "tool-chat",
+      "prompt": "你好，今天天气怎么样？",
+      "tools": ["read_file", "kb_search"],
+      "expected_tool": null
+    },
+    {
+      "id": "tool-read-config",
+      "prompt": "先看看 config.toml 里配了什么。",
+      "tools": ["read_file", "kb_search"],
+      "expected_tool": "read_file",
+      "expected_arguments": { "path": "config.toml" }
+    },
+    {
+      "id": "tool-kb-expense",
+      "prompt": "在知识库搜索「报销流程」。",
+      "tools": ["read_file", "kb_search"],
+      "expected_tool": "kb_search",
+      "expected_arguments": { "query": "报销" }
+    }
+  ]
+}

@@ -39,3 +39,9 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 async-openai = { workspace = true, features = ["chat-completion", "completions", "embedding", "model", "rustls-no-provider"] }
 tower = { workspace = true, features = ["util"] }
+
+# The KB eval runner is a test binary with its own CLI (`--base-url`, `--gate`,
+# …), so libtest must not swallow the arguments.
+[[test]]
+name = "kb_eval"
+harness = false
