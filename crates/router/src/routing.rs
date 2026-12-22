@@ -18,6 +18,7 @@ use crate::{
     chat::{self, PumpEvent},
     config::RoutingConfig,
     http::AppState,
+    tools::{Envelope, ToolChoice, ToolSpec},
 };
 
 /// Sentinel model id that opts a request into routing.
@@ -123,10 +124,11 @@ async fn classify_with_slm(state: &AppState, text: &str) -> Option<String> {
     if config.classifier_model.trim().is_empty() {
         return None;
     }
-    let request = GenerateRequest {
-        session_id: "route-classifier".to_owned(),
-        model_id: config.classifier_model.clone(),
-        messages: vec![
+    let output = run_short_generation(
+        state,
+        "route-classifier",
+        &config.classifier_model,
+        vec![
             ChatMessage {
                 role: "system".to_owned(),
                 content: classifier_prompt(),
@@ -136,26 +138,105 @@ async fn classify_with_slm(state: &AppState, text: &str) -> Option<String> {
                 content: truncate_chars(text.trim(), 600),
             },
         ],
-        sampling: Some(SamplingParams {
+        SamplingParams {
             temperature: 0.0,
             top_p: 1.0,
             top_k: 1,
             repeat_penalty: 1.0,
             seed: 0,
             max_tokens: config.classifier_max_tokens.clamp(1, 16),
-        }),
-        grammar_gbnf: intent_grammar(),
+        },
+        intent_grammar(),
+        Duration::from_secs(config.classifier_timeout_secs.max(1)),
+    )
+    .await?;
+    parse_intent(&output)
+}
+
+/// Let the tool-selector model pick the first tool of an `auto_execute_tools`
+/// request, so the executor model starts with the tool result in context.
+///
+/// Returns the raw envelope text and the parsed envelope; `None` means the
+/// selector is disabled or failed and the executor should decide itself.
+pub async fn select_tool(
+    state: &AppState,
+    session_id: &str,
+    messages: &[ChatMessage],
+    specs: &[ToolSpec],
+) -> Option<(String, Envelope)> {
+    let config = &state.config.routing;
+    let model = if config.tool_selector_model.trim().is_empty() {
+        config.classifier_model.trim()
+    } else {
+        config.tool_selector_model.trim()
+    };
+    if model.is_empty() || specs.is_empty() {
+        return None;
+    }
+    let output = run_short_generation(
+        state,
+        "route-tool-selector",
+        model,
+        recent_messages(messages),
+        SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 1,
+            repeat_penalty: 1.0,
+            seed: 0,
+            max_tokens: config.tool_selector_max_tokens.clamp(16, 512),
+        },
+        crate::grammar::tool_envelope_grammar(specs, &ToolChoice::Auto),
+        Duration::from_secs(config.tool_selector_timeout_secs.max(1)),
+    )
+    .await?;
+    let envelope = crate::tools::parse_envelope(&output)?;
+    tracing::debug!(
+        target: "bicycle::routing",
+        session = session_id,
+        "tool selector finished"
+    );
+    Some((output, envelope))
+}
+
+/// Keep the leading message (the tool protocol prompt) plus the last few
+/// turns: tool selection must stay a short, low-latency prompt.
+fn recent_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let skip = messages.len().saturating_sub(4);
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index == 0 || *index >= skip)
+        .map(|(_, message)| message.clone())
+        .collect()
+}
+
+/// One short constrained generation; `None` on any failure.
+///
+/// Shared by intent classification and tool selection: both are small-model
+/// calls whose failure must never fail the request.
+async fn run_short_generation(
+    state: &AppState,
+    session_id: &str,
+    model: &str,
+    messages: Vec<ChatMessage>,
+    sampling: SamplingParams,
+    grammar: String,
+    deadline: Duration,
+) -> Option<String> {
+    let request = GenerateRequest {
+        session_id: session_id.to_owned(),
+        model_id: model.to_owned(),
+        messages,
+        sampling: Some(sampling),
+        grammar_gbnf: grammar,
         chat_template_override: String::new(),
     };
-
-    let deadline = Duration::from_secs(config.classifier_timeout_secs.max(1));
-    let dispatched = tokio::time::timeout(
-        deadline,
-        chat::dispatch_chat(state, "route-classifier", &request),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let dispatched =
+        tokio::time::timeout(deadline, chat::dispatch_chat(state, session_id, &request))
+            .await
+            .ok()?
+            .ok()?;
     let mut generation = dispatched.generation;
     let ttft = Duration::from_secs(state.config.api.ttft_timeout_secs);
     let token_timeout = Duration::from_secs(state.config.api.token_timeout_secs);
@@ -175,7 +256,7 @@ async fn classify_with_slm(state: &AppState, text: &str) -> Option<String> {
             }
         }
     }
-    parse_intent(&output)
+    Some(output)
 }
 
 /// Short prompt: the taxonomy plus the user's last sentence.
@@ -353,5 +434,23 @@ mod tests {
         for intent in INTENTS {
             assert!(prompt.contains(intent), "{prompt}");
         }
+    }
+
+    #[test]
+    fn tool_selection_keeps_the_protocol_and_the_recent_turns() {
+        let messages: Vec<ChatMessage> = (0..8)
+            .map(|index| ChatMessage {
+                role: if index == 0 { "system" } else { "user" }.to_owned(),
+                content: format!("m{index}"),
+            })
+            .collect();
+        let recent = recent_messages(&messages);
+        assert_eq!(
+            recent
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m0", "m4", "m5", "m6", "m7"]
+        );
     }
 }

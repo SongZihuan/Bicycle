@@ -27,6 +27,7 @@ use crate::{
     embeddings_api::dispatch_embed,
     http::AppState,
     kb::{DEFAULT_TOP_K, MAX_TOP_K, normalize},
+    routing,
     tools::{self, Envelope, ToolSpec},
 };
 
@@ -61,6 +62,32 @@ pub async fn run_agent_loop(
     let mut prompt_tokens = 0u32;
     let mut completion_tokens = 0u32;
 
+    // Cascade: when a tool-selector SLM is configured, it picks the first
+    // tool and runs it before the executor starts, so the executor answers
+    // with the result already in context. A declined or failed selection
+    // falls through to the normal loop.
+    if state.config.routing.enabled
+        && let Some((text, Envelope::ToolCall { name, arguments })) =
+            routing::select_tool(state, session_id, &request.messages, specs).await
+        && specs.iter().any(|spec| spec.name == name)
+    {
+        tracing::info!(
+            target: "bicycle::routing",
+            tool = %name,
+            "SLM selected the first tool"
+        );
+        let _ = execute_tool_round(
+            state,
+            session_id,
+            &mut request.messages,
+            &text,
+            &name,
+            &arguments,
+            true,
+        )
+        .await;
+    }
+
     for round in 0..max_rounds {
         let dispatched =
             chat::dispatch_chat_with(state, session_id, request, preferred_device).await?;
@@ -94,33 +121,16 @@ pub async fn run_agent_loop(
             Some(Envelope::ToolCall { name, arguments }) => {
                 let call = tools::tool_call(&name, &arguments);
                 let known = specs.iter().any(|spec| spec.name == name);
-                let started = Instant::now();
-                let result = if known {
-                    execute_tool(state, &name, &arguments).await
-                } else {
-                    Err(format!("unknown tool {name:?}"))
-                };
-                audit(
+                let _ = execute_tool_round(
                     state,
                     session_id,
+                    &mut request.messages,
+                    &aggregated.text,
                     &name,
                     &arguments,
-                    &result,
-                    started.elapsed(),
+                    known,
                 )
                 .await;
-                let result = match result {
-                    Ok(result) => result,
-                    Err(error) => format!("工具执行失败：{error}"),
-                };
-                request.messages.push(ChatMessage {
-                    role: "assistant".to_owned(),
-                    content: aggregated.text,
-                });
-                request.messages.push(ChatMessage {
-                    role: "user".to_owned(),
-                    content: format!("【工具结果：{name}】\n{result}"),
-                });
                 if round + 1 == max_rounds {
                     return Ok(AgentOutcome {
                         text: String::new(),
@@ -141,6 +151,49 @@ pub async fn run_agent_loop(
         }
     }
     unreachable!("the loop returns on its last round")
+}
+
+/// Execute one envelope tool call, audit it, and append the exchange to the
+/// conversation. Shared by the agent loop and the SLM cascade so permissions,
+/// auditing and result formatting stay identical.
+#[allow(clippy::too_many_arguments)]
+async fn execute_tool_round(
+    state: &AppState,
+    session_id: &str,
+    messages: &mut Vec<ChatMessage>,
+    envelope_text: &str,
+    name: &str,
+    arguments: &Value,
+    known: bool,
+) -> Result<String, String> {
+    let started = Instant::now();
+    let result = if known {
+        execute_tool(state, name, arguments).await
+    } else {
+        Err(format!("unknown tool {name:?}"))
+    };
+    audit(
+        state,
+        session_id,
+        name,
+        arguments,
+        &result,
+        started.elapsed(),
+    )
+    .await;
+    let output = match &result {
+        Ok(output) => output.clone(),
+        Err(error) => format!("工具执行失败：{error}"),
+    };
+    messages.push(ChatMessage {
+        role: "assistant".to_owned(),
+        content: envelope_text.to_owned(),
+    });
+    messages.push(ChatMessage {
+        role: "user".to_owned(),
+        content: format!("【工具结果：{name}】\n{output}"),
+    });
+    result.map(|_| output)
 }
 
 /// Execute one router-side tool by name.

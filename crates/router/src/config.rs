@@ -301,6 +301,14 @@ pub struct RoutingConfig {
     pub classifier_max_tokens: u32,
     /// Deadline for the classifier, seconds.
     pub classifier_timeout_secs: u64,
+    /// Small model that picks the first tool for `auto_execute_tools`.
+    /// Empty falls back to `classifier_model`; when both are empty the
+    /// executor model decides (no cascade).
+    pub tool_selector_model: String,
+    /// Token budget for one tool-selection envelope.
+    pub tool_selector_max_tokens: u32,
+    /// Deadline for tool selection, seconds.
+    pub tool_selector_timeout_secs: u64,
     /// Model used when no rule matches the intent. Empty = the request fails.
     pub default_model: String,
     /// Intent → model rules; the first matching rule wins.
@@ -314,6 +322,9 @@ impl Default for RoutingConfig {
             classifier_model: String::new(),
             classifier_max_tokens: 8,
             classifier_timeout_secs: 5,
+            tool_selector_model: String::new(),
+            tool_selector_max_tokens: 256,
+            tool_selector_timeout_secs: 20,
             default_model: String::new(),
             rules: Vec::new(),
         }

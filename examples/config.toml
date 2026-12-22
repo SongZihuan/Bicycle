@@ -83,6 +83,9 @@ max_files = 7            # 保留最近 7 个文件，0 表示全部保留
 # classifier_model = "qwen2.5-0.5b-instruct-q4_k_m"  # 留空 = 只用关键词启发式
 # classifier_max_tokens = 8
 # classifier_timeout_secs = 5
+# tool_selector_model = "qwen2.5-0.5b-instruct-q4_k_m"  # auto_execute_tools 时先由 SLM 选第一个工具；留空用 classifier_model
+# tool_selector_max_tokens = 256
+# tool_selector_timeout_secs = 20
 # default_model = "qwen2.5-7b-instruct-q4_k_m"       # 没有规则命中时使用
 #
 # [[routing.rules]]

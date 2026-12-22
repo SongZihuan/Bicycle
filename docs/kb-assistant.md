@@ -148,8 +148,9 @@
 
 - 支持面：`/v1/chat/completions` 与 `/v1/kb/query`；具体模型 id 原样透传，不受影响；
 - 配置：`[routing] enabled / classifier_model / default_model / rules`，规则可带 `device` 指定优先节点（不可用时自动回退到正常调度），见 `examples/config.toml`；
+- 工具级联：配置 `tool_selector_model`（留空复用 `classifier_model`）后，`auto_execute_tools` 请求先由 SLM 选第一个工具并执行，执行模型带着工具结果写答案；选择失败时回退到原来的 agent loop；
 - 对比：`kb_eval --route` 用同一评测集跑路由版本，报告记录每个用例实际使用的模型与 token 数，可直接和不带 `--route` 的直出结果比较质量 / 延迟 / 成本；
-- 尚未做：让 SLM 直接选工具（目前工具选择仍由执行模型完成），以及按数据并行度动态重排节点。
+- 尚未做：多轮级联（目前只预选第一个工具）、按数据并行度动态重排节点。
 
 ## 8. 评测集（`evals/kb`）
 

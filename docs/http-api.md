@@ -170,6 +170,7 @@
 - 路由端先用 `[routing] classifier_model` 做一次短分类（GBNF 约束到 `small_talk` / `kb_question` / `tool_use` / `long_context` / `code` / `other` 之一，默认最多 8 token）；分类模型不可达或输出不合法时退回关键词启发式；
 - 意图按 `[[routing.rules]]`（`intent` → `model`，可选 `device`）选择执行模型与优先节点；未命中规则时用 `default_model`；`device` 只是偏好，该节点不能服务或不健康时回退到正常调度；
 - 响应里的 `model` 是真正执行的模型；配置示例见 `examples/config.toml` 的 `[routing]`；
+- 工具级联：配置 `tool_selector_model`（留空则复用 `classifier_model`）后，带 `auto_execute_tools` 的请求先由 SLM 选第一个工具并执行，再把工具结果交给执行模型；SLM 失败或不选工具时回退到原有 agent loop；
 - `enabled = false` 时 `"auto"` 返回 400 `routing_failed`；具体模型 id 不受影响，原样透传。
 
 ## 3. API key 设计
