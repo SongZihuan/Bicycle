@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
-import type { CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   addKbDocument,
@@ -12,63 +11,63 @@ import {
 } from "../api";
 import type { KbChunkHit, KbCollection, KbDocument } from "../types";
 import { Icon } from "./Icon";
+import { useToast } from "./Toast";
 
-const card: CSSProperties = {
-  border: "1px solid rgba(127,127,127,.25)",
-  borderRadius: 10,
-  padding: 14,
-};
-const row: CSSProperties = {
-  display: "flex",
-  gap: 8,
-  alignItems: "center",
-  flexWrap: "wrap",
-};
-const input: CSSProperties = {
-  padding: "6px 8px",
-  borderRadius: 6,
-  border: "1px solid rgba(127,127,127,.35)",
-  background: "transparent",
-  color: "inherit",
-  flex: 1,
-  minWidth: 140,
-};
-const button: CSSProperties = {
-  display: "inline-flex",
-  gap: 6,
-  alignItems: "center",
-  padding: "6px 10px",
-  borderRadius: 6,
-  border: "1px solid rgba(127,127,127,.35)",
-  background: "transparent",
-  color: "inherit",
-  cursor: "pointer",
-};
-const muted: CSSProperties = { opacity: 0.65, fontSize: 12 };
-const errorStyle: CSSProperties = { color: "#e5484d", fontSize: 13, marginTop: 8 };
+const ACCEPTED =
+  ".md,.markdown,.txt,.json,.csv,.tsv,.toml,.yaml,.yml,.rs,.py,.ts,.tsx,.js,.jsx,.html,.xml,.log,.sql";
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function formatTime(ms: number): string {
+  return ms ? new Date(ms).toLocaleString() : "—";
+}
+
 export function Knowledge({ models }: { models: string[] }) {
   const [collections, setCollections] = useState<KbCollection[]>([]);
-  const [selected, setSelected] = useState<KbCollection | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [documents, setDocuments] = useState<KbDocument[]>([]);
+  const [filter, setFilter] = useState("");
   const [name, setName] = useState("");
   const [embeddingModel, setEmbeddingModel] = useState(models[0] ?? "");
   const [docName, setDocName] = useState("");
   const [docContent, setDocContent] = useState("");
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<KbChunkHit[]>([]);
-  const [busy, setBusy] = useState(false);
+  /** Query behind the current hits; `null` before the first search. */
+  const [searched, setSearched] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const notify = useToast();
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const selected = useMemo(
+    () => collections.find((collection) => collection.id === selectedId) ?? null,
+    [collections, selectedId],
+  );
 
   const refreshCollections = useCallback(async () => {
     try {
-      setCollections(await fetchKbCollections());
+      const next = await fetchKbCollections();
+      setCollections(next);
+      setError(null);
+      return next;
     } catch (err) {
       setError(errorText(err));
+      return [];
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const loadDocuments = useCallback(async (collectionId: string) => {
+    try {
+      setDocuments(await fetchKbDocuments(collectionId));
+    } catch (err) {
+      setError(errorText(err));
+      setDocuments([]);
     }
   }, []);
 
@@ -76,227 +75,382 @@ export function Knowledge({ models }: { models: string[] }) {
     void refreshCollections();
   }, [refreshCollections]);
 
+  // A new collection resets the search preview and loads its documents.
+  useEffect(() => {
+    if (selectedId) void loadDocuments(selectedId);
+    else setDocuments([]);
+    setHits([]);
+    setSearched(null);
+  }, [selectedId, loadDocuments]);
+
   useEffect(() => {
     if (!embeddingModel && models.length > 0) setEmbeddingModel(models[0]);
   }, [models, embeddingModel]);
 
-  const loadDocuments = useCallback(async (collection: KbCollection) => {
-    setSelected(collection);
-    setHits([]);
-    setQuery("");
-    try {
-      setDocuments(await fetchKbDocuments(collection.id));
-    } catch (err) {
-      setError(errorText(err));
-    }
-  }, []);
-
-  const run = async (action: () => Promise<void>) => {
-    setBusy(true);
+  async function run(id: string, action: () => Promise<void>) {
+    setBusy(id);
     setError(null);
     try {
       await action();
     } catch (err) {
       setError(errorText(err));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
-  };
+  }
 
   const createCollection = () =>
-    run(async () => {
+    run("create", async () => {
       if (!name.trim() || !embeddingModel.trim()) return;
       const created = await createKbCollection(name.trim(), embeddingModel.trim());
       setName("");
       await refreshCollections();
-      await loadDocuments(created);
+      setSelectedId(created.id);
+      notify(`集合「${created.name}」已创建`, "ok");
     });
 
+  function removeCollection(collection: KbCollection) {
+    if (!confirm(`删除集合「${collection.name}」及其全部文档？`)) return;
+    void run(`collection:${collection.id}`, async () => {
+      await deleteKbCollection(collection.id);
+      if (selectedId === collection.id) setSelectedId(null);
+      await refreshCollections();
+      notify("集合已删除");
+    });
+  }
+
   const upload = () =>
-    run(async () => {
+    run("upload", async () => {
       if (!selected || !docName.trim() || !docContent.trim()) return;
       await addKbDocument(selected.id, docName.trim(), docContent);
       setDocName("");
       setDocContent("");
-      await loadDocuments(selected);
+      await loadDocuments(selected.id);
       await refreshCollections();
+      notify("文档已入库", "ok");
     });
+
+  function removeDocument(document: KbDocument) {
+    if (!confirm(`删除文档「${document.name}」？`)) return;
+    void run(`document:${document.id}`, async () => {
+      await deleteKbDocument(document.id);
+      if (selected) await loadDocuments(selected.id);
+      await refreshCollections();
+      notify("文档已删除");
+    });
+  }
 
   const search = () =>
-    run(async () => {
+    run("search", async () => {
       if (!selected || !query.trim()) return;
-      setHits((await searchKb(selected.id, query)).hits);
+      const result = await searchKb(selected.id, query.trim());
+      setHits(result.hits);
+      setSearched(query.trim());
     });
 
-  return (
-    <div
-      style={{
-        display: "grid",
-        gridTemplateColumns: "minmax(240px, 1fr) 2fr",
-        gap: 16,
-        alignItems: "start",
-      }}
-    >
-      <section style={card}>
-        <div style={row}>
-          <strong>集合</strong>
-          <span style={{ ...muted, marginLeft: "auto" }}>{collections.length}</span>
-        </div>
-        {collections.map((collection) => (
-          <div
-            key={collection.id}
-            style={{
-              ...row,
-              padding: "8px 0",
-              borderTop: "1px solid rgba(127,127,127,.15)",
-              cursor: "pointer",
-              fontWeight: selected?.id === collection.id ? 600 : 400,
-            }}
-            onClick={() => void loadDocuments(collection)}
-          >
-            <span style={{ flex: 1 }}>{collection.name}</span>
-            <span style={muted}>
-              {collection.document_count} 文档 / {collection.chunk_count} 块
-            </span>
-            <button
-              style={button}
-              title="删除集合"
-              onClick={(event) => {
-                event.stopPropagation();
-                if (!confirm(`删除集合「${collection.name}」及其全部文档？`)) return;
-                void run(async () => {
-                  await deleteKbCollection(collection.id);
-                  if (selected?.id === collection.id) {
-                    setSelected(null);
-                    setDocuments([]);
-                    setHits([]);
-                  }
-                  await refreshCollections();
-                });
-              }}
-            >
-              <Icon name="trash" size={14} />
-            </button>
-          </div>
-        ))}
-        {collections.length === 0 && <p style={muted}>还没有集合，先创建一个。</p>}
+  async function readFile(file: File | undefined) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setDocName(file.name);
+      setDocContent(text);
+      notify(`已载入 ${file.name}`, "ok");
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
 
-        <div style={{ ...row, marginTop: 10 }}>
-          <input
-            style={input}
-            placeholder="集合名称，如 员工手册"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-          />
+  const needle = filter.trim().toLowerCase();
+  const filteredCollections = needle
+    ? collections.filter((collection) => collection.name.toLowerCase().includes(needle))
+    : collections;
+
+  return (
+    <div className="kb-page">
+      <div className="page-head">
+        <div>
+          <h3>知识库</h3>
+          <p className="muted">
+            文档在 PC 端切块、由手机嵌入；检索后带引用回答。集合、文档与向量都保存在本机。
+          </p>
         </div>
-        <div style={{ ...row, marginTop: 8 }}>
-          <input
-            style={input}
-            placeholder="嵌入模型 id"
-            value={embeddingModel}
-            list="kb-embedding-models"
-            onChange={(event) => setEmbeddingModel(event.target.value)}
-          />
-          <datalist id="kb-embedding-models">
-            {models.map((model) => (
-              <option key={model} value={model} />
-            ))}
-          </datalist>
-          <button style={button} disabled={busy} onClick={() => void createCollection()}>
-            <Icon name="plus" size={14} /> 创建
+        <button
+          className="ghost small"
+          onClick={() => void refreshCollections()}
+          disabled={busy !== null}
+        >
+          <Icon name="refresh" size={13} /> 刷新
+        </button>
+      </div>
+
+      {error && (
+        <div className="banner error">
+          <Icon name="alert" size={15} />
+          <span>{error}</span>
+          <button
+            className="icon-btn"
+            onClick={() => setError(null)}
+            title="关闭"
+            style={{ marginLeft: "auto" }}
+          >
+            <Icon name="x" size={12} />
           </button>
         </div>
-      </section>
+      )}
 
-      <section style={card}>
-        {selected ? (
-          <>
-            <div style={row}>
-              <strong>{selected.name}</strong>
-              <span style={muted}>{selected.embedding_model}</span>
+      <div className="kb-layout">
+        <section className="card kb-collections">
+          <div className="card-head">
+            <div>
+              <h3>集合</h3>
+              <p className="muted">一个集合绑定一个嵌入模型</p>
             </div>
+            <span className="badge">{collections.length}</span>
+          </div>
 
-            <div style={{ marginTop: 10 }}>
-              {documents.map((document) => (
-                <div key={document.id} style={{ ...row, padding: "5px 0" }}>
-                  <span style={{ flex: 1 }}>{document.name}</span>
-                  <span style={muted}>{document.chunk_count} 块</span>
+          {(collections.length > 0 || filter) && (
+            <div className="search-field">
+              <Icon name="search" size={14} />
+              <input
+                className="filter"
+                placeholder="筛选集合"
+                value={filter}
+                onChange={(event) => setFilter(event.target.value)}
+              />
+              {filter && (
+                <button className="icon-btn" onClick={() => setFilter("")} title="清除">
+                  <Icon name="x" size={12} />
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="kb-list">
+            {loading ? (
+              <p className="muted">加载中…</p>
+            ) : filteredCollections.length === 0 ? (
+              <p className="muted">
+                {collections.length === 0 ? "还没有集合，先创建一个。" : "没有匹配的集合。"}
+              </p>
+            ) : (
+              filteredCollections.map((collection) => (
+                <div
+                  key={collection.id}
+                  className={`kb-row ${selectedId === collection.id ? "on" : ""}`}
+                  onClick={() => setSelectedId(collection.id)}
+                >
+                  <div className="kb-row-main">
+                    <span className="kb-row-name">{collection.name}</span>
+                    <span className="muted tiny">{collection.embedding_model}</span>
+                  </div>
+                  <span className="badge">
+                    {collection.document_count} 文档 · {collection.chunk_count} 块
+                  </span>
                   <button
-                    style={button}
-                    title="删除文档"
-                    onClick={() =>
-                      void run(async () => {
-                        if (!confirm(`删除文档「${document.name}」？`)) return;
-                        await deleteKbDocument(document.id);
-                        await loadDocuments(selected);
-                        await refreshCollections();
-                      })
-                    }
+                    className="icon-btn danger"
+                    title="删除集合"
+                    disabled={busy !== null}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      removeCollection(collection);
+                    }}
                   >
-                    <Icon name="trash" size={14} />
+                    <Icon name="trash" size={13} />
                   </button>
                 </div>
-              ))}
-              {documents.length === 0 && <p style={muted}>这个集合还没有文档。</p>}
+              ))
+            )}
+          </div>
+
+          <div className="kb-create">
+            <label className="field">
+              <span>集合名称</span>
+              <input
+                placeholder="如 员工手册"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void createCollection();
+                }}
+              />
+            </label>
+            <label className="field">
+              <span>嵌入模型</span>
+              <select
+                value={embeddingModel}
+                onChange={(event) => setEmbeddingModel(event.target.value)}
+              >
+                {models.length === 0 && <option value="">没有可用模型</option>}
+                {models.map((model) => (
+                  <option key={model} value={model}>
+                    {model}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              className="small"
+              onClick={() => void createCollection()}
+              disabled={busy !== null || !name.trim() || !embeddingModel.trim()}
+            >
+              <Icon name="plus" size={13} /> 创建集合
+            </button>
+          </div>
+        </section>
+
+        {selected ? (
+          <section className="card kb-detail">
+            <div className="card-head">
+              <div>
+                <h3>{selected.name}</h3>
+                <p className="muted">
+                  {selected.embedding_model} · 创建于 {formatTime(selected.created_at)}
+                </p>
+              </div>
+              <div className="kb-stat-row">
+                <span className="badge">{selected.document_count} 文档</span>
+                <span className="badge">{selected.chunk_count} 块</span>
+              </div>
             </div>
 
-            <div style={{ marginTop: 12 }}>
-              <div style={{ ...row, marginBottom: 6 }}>
+            <div className="kb-section">
+              <div className="kb-section-head">
+                <strong>文档</strong>
+                <span className="muted tiny">按入库时间倒序</span>
+              </div>
+              {documents.length === 0 ? (
+                <p className="muted">这个集合还没有文档。</p>
+              ) : (
+                <div className="kb-list">
+                  {documents.map((document) => (
+                    <div key={document.id} className="kb-row static">
+                      <div className="kb-row-main">
+                        <span className="kb-row-name">{document.name}</span>
+                        <span className="muted tiny">{formatTime(document.created_at)}</span>
+                      </div>
+                      <span className="badge">{document.chunk_count} 块</span>
+                      <button
+                        className="icon-btn danger"
+                        title="删除文档"
+                        disabled={busy !== null}
+                        onClick={() => removeDocument(document)}
+                      >
+                        <Icon name="trash" size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="kb-section">
+              <div className="kb-section-head">
+                <strong>入库文档</strong>
+                <button
+                  className="ghost small"
+                  onClick={() => fileRef.current?.click()}
+                  disabled={busy !== null}
+                >
+                  <Icon name="file" size={13} /> 选择文件
+                </button>
                 <input
-                  style={input}
+                  ref={fileRef}
+                  type="file"
+                  hidden
+                  accept={ACCEPTED}
+                  onChange={(event) => {
+                    void readFile(event.target.files?.[0]);
+                    event.target.value = "";
+                  }}
+                />
+              </div>
+              <div className="kb-upload">
+                <input
                   placeholder="文档名，如 员工手册.md"
                   value={docName}
                   onChange={(event) => setDocName(event.target.value)}
                 />
-                <button style={button} disabled={busy} onClick={() => void upload()}>
-                  <Icon name="plus" size={14} /> 入库
-                </button>
+                <textarea
+                  placeholder="粘贴文本 / Markdown，或把文件拖到这里…"
+                  value={docContent}
+                  onChange={(event) => setDocContent(event.target.value)}
+                  onDragOver={(event) => event.preventDefault()}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    void readFile(event.dataTransfer.files?.[0]);
+                  }}
+                />
+                <div className="kb-upload-foot">
+                  <span className="muted tiny">{docContent.length} 字符</span>
+                  <button
+                    className="small"
+                    onClick={() => void upload()}
+                    disabled={busy !== null || !docName.trim() || !docContent.trim()}
+                  >
+                    <Icon name="plus" size={13} />
+                    {busy === "upload" ? "入库中…" : "入库"}
+                  </button>
+                </div>
               </div>
-              <textarea
-                style={{ ...input, width: "100%", minHeight: 90, resize: "vertical" }}
-                placeholder="粘贴纯文本或 Markdown 内容…"
-                value={docContent}
-                onChange={(event) => setDocContent(event.target.value)}
-              />
             </div>
 
-            <div style={{ ...row, marginTop: 12 }}>
-              <input
-                style={input}
-                placeholder="检索预览：输入一个问题"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") void search();
-                }}
-              />
-              <button style={button} disabled={busy} onClick={() => void search()}>
-                <Icon name="search" size={14} /> 检索
-              </button>
-            </div>
-            <div style={{ marginTop: 8 }}>
-              {hits.map((hit, index) => (
-                <div
-                  key={hit.chunk_id}
-                  style={{
-                    borderTop: "1px solid rgba(127,127,127,.15)",
-                    padding: "8px 0",
+            <div className="kb-section">
+              <div className="kb-section-head">
+                <strong>检索预览</strong>
+                <span className="muted tiny">top 4 · 混合检索 + 短语重排</span>
+              </div>
+              <div className="kb-search">
+                <input
+                  placeholder="输入一个问题，看看会召回哪些片段"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void search();
                   }}
+                />
+                <button
+                  className="small"
+                  onClick={() => void search()}
+                  disabled={busy !== null || !query.trim()}
                 >
-                  <div style={{ ...muted, marginBottom: 4 }}>
-                    [{index + 1}] {hit.document_name} · 片段 {hit.chunk_index} · score{" "}
-                    {hit.score.toFixed(3)}
+                  <Icon name="search" size={13} /> 检索
+                </button>
+              </div>
+              <div className="kb-hits">
+                {hits.map((hit, index) => (
+                  <div key={hit.chunk_id} className="kb-hit">
+                    <div className="kb-hit-head">
+                      <span className="badge">
+                        [{index + 1}] {hit.document_name} · 片段 {hit.chunk_index}
+                      </span>
+                      <span className="kb-score">
+                        <span
+                          style={{
+                            width: `${Math.min(Math.max(hit.score, 0), 1) * 100}%`,
+                          }}
+                        />
+                      </span>
+                      <span className="muted tiny">{hit.score.toFixed(3)}</span>
+                    </div>
+                    <div className="kb-hit-text">{hit.text}</div>
                   </div>
-                  <div style={{ whiteSpace: "pre-wrap", fontSize: 13 }}>{hit.text}</div>
-                </div>
-              ))}
+                ))}
+                {searched !== null && hits.length === 0 && (
+                  <p className="muted">「{searched}」没有召回到片段。</p>
+                )}
+              </div>
             </div>
-          </>
+          </section>
         ) : (
-          <p style={muted}>选择左侧集合后管理文档、预览检索结果。</p>
+          <section className="card empty">
+            <span className="empty-icon">
+              <Icon name="models" size={20} />
+            </span>
+            <h2>选择一个知识库集合</h2>
+            <p className="muted">左侧选择集合后，可以管理文档、入库新文档并预览检索结果。</p>
+          </section>
         )}
-        {error && <p style={errorStyle}>{error}</p>}
-      </section>
+      </div>
     </div>
   );
 }
