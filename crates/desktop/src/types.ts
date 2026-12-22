@@ -19,6 +19,20 @@ export interface WorkerView {
   tokens_per_sec: number;
   backend: string;
   runtime_state: string;
+  /** Context size of the resident model (0 when unloaded). */
+  n_ctx: number;
+  /** Resolved inference parameters of the resident model, when reported. */
+  engine_params: {
+    n_ctx: number;
+    n_threads: number;
+    n_threads_batch: number;
+    kv_type: string;
+    load_mode: string;
+    n_gpu_layers: number;
+    n_batch: number;
+    n_ubatch: number;
+    auto_tune: boolean;
+  } | null;
   last_addr: string | null;
   /** The device is in the paired-device registry (rename/remove allowed). */
   paired: boolean;

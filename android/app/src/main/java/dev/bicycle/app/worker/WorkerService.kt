@@ -40,6 +40,8 @@ import dev.bicycle.app.state.SyncStatus
 import dev.bicycle.app.state.SyncTaskState
 import dev.bicycle.app.state.SyncTasks
 import dev.bicycle.app.state.WorkerState
+import dev.bicycle.app.state.profileOf
+import dev.bicycle.app.ui.UiMessages
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -63,6 +65,8 @@ class WorkerService : Service() {
         const val ACTION_STOP = "dev.bicycle.app.action.STOP"
         const val ACTION_RESTART = "dev.bicycle.app.action.RESTART"
         const val ACTION_CALIBRATE = "dev.bicycle.app.action.CALIBRATE"
+        const val ACTION_SWITCH_MODEL = "dev.bicycle.app.action.SWITCH_MODEL"
+        private const val EXTRA_MODEL_ID = "dev.bicycle.app.extra.MODEL_ID"
 
         @Volatile
         var running: Boolean = false
@@ -84,6 +88,18 @@ class WorkerService : Service() {
             context.startService(
                 Intent(context, WorkerService::class.java).setAction(ACTION_CALIBRATE),
             )
+        }
+
+        /**
+         * Loads [modelId] into the `:llm` engine immediately without tearing
+         * down the router session. Starts the foreground service first when
+         * it is not running yet.
+         */
+        fun switchModel(context: Context, modelId: String) {
+            val intent = Intent(context, WorkerService::class.java)
+                .setAction(ACTION_SWITCH_MODEL)
+                .putExtra(EXTRA_MODEL_ID, modelId)
+            context.startForegroundService(intent)
         }
 
         /** Tear the current session down and connect again (re-pairing). */
@@ -223,6 +239,8 @@ class WorkerService : Service() {
     @Volatile
     private var bridge: LlmBridge? = null
 
+    private val switchInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private lateinit var store: PairingStore
@@ -276,6 +294,25 @@ class WorkerService : Service() {
                 return START_NOT_STICKY
             }
 
+            ACTION_SWITCH_MODEL -> {
+                val modelId = intent.getStringExtra(EXTRA_MODEL_ID).orEmpty()
+                if (modelId.isEmpty()) {
+                    UiMessages.show("模型 ID 为空，无法切换")
+                    return START_NOT_STICKY
+                }
+                promoteToForeground("正在切换模型：$modelId…")
+                WorkerState.publishSwitching(modelId)
+                if (handle == 0L && !startWorker()) {
+                    WorkerState.publishSwitching("")
+                    UiMessages.show("推理服务启动失败，无法切换模型")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                scheduleDiscoverCheck(1_000)
+                switchModelInternal(modelId)
+                return START_STICKY
+            }
+
             else -> {
                 // A null intent means the system restarted the service after
                 // killing the process: reconnect with the stored pairing.
@@ -326,6 +363,62 @@ class WorkerService : Service() {
                     AppLog.warn(TAG, "CPU 校准失败：${err.message}")
                 }
         }, "thread-calibration").start()
+    }
+
+    /**
+     * Switches the resident model on a background thread via [LlmBridge.load].
+     *
+     * Keeping the session alive means `activeModel` on the router updates on
+     * the next status report, and a later router load for another model still
+     * works normally. On success the switched model also becomes the startup
+     * preload default so a restart keeps it.
+     */
+    private fun switchModelInternal(modelId: String) {
+        val bridge = this.bridge
+        if (bridge == null) {
+            WorkerState.publishSwitching("")
+            UiMessages.show("推理引擎未就绪，请稍后再试")
+            return
+        }
+        if (WorkerState.status.value.generating) {
+            WorkerState.publishSwitching("")
+            UiMessages.show("正在生成回复，请稍后再切换模型")
+            return
+        }
+        if (!switchInProgress.compareAndSet(false, true)) {
+            // Another switch thread owns clearing `switchingModel`.
+            UiMessages.show("正在切换模型，请稍候…")
+            return
+        }
+        WorkerState.publishSwitching(modelId)
+        val displayName = profileOf(modelId).displayName
+        Thread({
+            try {
+                val prefs = EnginePrefs(this@WorkerService)
+                bridge.load(modelId, prefs.lastNCtx)
+                prefs.defaultModel = modelId
+                AppLog.info(TAG, "已手动切换模型：$modelId")
+                UiMessages.show("已切换模型：$displayName")
+                // Push the switched model and its inference parameters to the
+                // router right away instead of waiting for the next tick.
+                val config = bridge.currentEngineConfig().ifEmpty {
+                    WorkerState.status.value.engineConfig
+                }
+                if (config.isNotEmpty()) WorkerState.publishEngineConfig(config)
+                lastReportedEngine = modelId to config
+                val currentHandle = handle
+                if (currentHandle != 0L) {
+                    runCatching { NativeWorker.reportEngineState(currentHandle, modelId, config) }
+                }
+            } catch (err: Exception) {
+                AppLog.error(TAG, "切换模型失败：${err.message ?: err}")
+                UiMessages.show("切换模型失败：${err.message ?: "加载异常"}")
+            } finally {
+                WorkerState.publishSwitching("")
+                switchInProgress.set(false)
+                tickerHandler?.post { refreshNotification() }
+            }
+        }, "model-switch").start()
     }
 
     /** Starts the worker session; returns false when it cannot start. */
@@ -434,6 +527,7 @@ class WorkerService : Service() {
         lastOnline = null
         lastSyncPhase = null
         lastModel = null
+        lastReportedEngine = null
         WorkerState.publishCalibration()
         WorkerState.publishStopped()
         if (hadSession) AppLog.info(TAG, "推理服务已停止")
@@ -666,6 +760,7 @@ class WorkerService : Service() {
         // Connected: no need to keep browsing for the router.
         if (status?.online == true && discovery != null) mainHandler.post { stopDiscovery() }
         val model = runCatching { bridge?.activeModel() }.getOrNull().orEmpty()
+        reportEngineToRouter(status, model)
         WorkerState.publishSession(
             running = status?.running == true,
             online = status?.online == true,
@@ -710,6 +805,38 @@ class WorkerService : Service() {
     private var lastOnline: Boolean? = null
     private var lastSyncPhase: String? = null
     private var lastModel: String? = null
+    /** Last (activeModel, engineConfigJson) pair pushed to the Rust session. */
+    private var lastReportedEngine: Pair<String, String>? = null
+
+    /**
+     * Reconciles the model actually resident in `:llm` (and its resolved
+     * inference parameters) into the Rust session whenever connected.
+     *
+     * Covers states the Rust runner did not itself initiate: startup
+     * `preloadDefault`, local switches, and reloads after a `:llm` restart.
+     * Reconnects re-push from a clean baseline because offline resets
+     * `lastReportedEngine`.
+     */
+    private fun reportEngineToRouter(status: NativeStatus?, model: String) {
+        val currentHandle = handle
+        if (currentHandle == 0L || status?.online != true || !NativeWorker.available()) {
+            lastReportedEngine = null
+            return
+        }
+        val config = if (model.isEmpty()) {
+            ""
+        } else {
+            WorkerState.status.value.engineConfig.ifEmpty {
+                bridge?.currentEngineConfig().orEmpty().also {
+                    if (it.isNotEmpty()) WorkerState.publishEngineConfig(it)
+                }
+            }
+        }
+        val next = model to config
+        if (next == lastReportedEngine) return
+        runCatching { NativeWorker.reportEngineState(currentHandle, model, config) }
+            .onSuccess { lastReportedEngine = next }
+    }
 
     private fun logTransitions(status: NativeStatus?, model: String) {
         val online = status?.online == true

@@ -241,4 +241,8 @@ impl Engine for RemoteEngine {
     fn active_model(&self) -> Option<&str> {
         self.active.as_deref()
     }
+
+    fn sync_external_model(&mut self, active_model: Option<String>) {
+        self.active = active_model;
+    }
 }

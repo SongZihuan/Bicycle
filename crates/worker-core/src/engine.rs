@@ -148,6 +148,11 @@ pub trait Engine: Send {
         false
     }
     fn active_model(&self) -> Option<&str>;
+    /// Sync the cached resident model after an out-of-band load or switch
+    /// (e.g. Android preloading/switching through `LlmBridge` directly, or
+    /// restoring after a `:llm` restart). Engines that only load through this
+    /// trait do not need to override it.
+    fn sync_external_model(&mut self, _active_model: Option<String>) {}
 }
 
 /// Deterministic engine for desktop tests: emits a fixed reply.

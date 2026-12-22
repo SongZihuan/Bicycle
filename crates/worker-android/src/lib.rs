@@ -18,11 +18,12 @@ use std::{
 };
 
 use bicycle_protocol::v1::{
-    Backend, ModelWanted, RepoListRequest, RepoModels, SyncPhase, SyncProgress, WorkerMessage,
-    worker_message,
+    Backend, InferenceParams, ModelWanted, RepoListRequest, RepoModels, SyncPhase, SyncProgress,
+    WorkerMessage, worker_message,
 };
 use bicycle_worker_core::{
     engine::{Engine, MockEngine},
+    runner::RunnerHandle,
     session::{
         DeleteModelError, DeviceFacts, DeviceProfile, DeviceStatusHandle, LinkStatus, ModelAdmin,
         RepoModelsState, Session, SessionConfig, SyncController, delete_model_from_disk,
@@ -62,6 +63,8 @@ pub struct Running {
     /// Live device facts (battery, temperature, memory, disk) reported to the
     /// router through `DeviceStatus`.
     status: DeviceStatusHandle,
+    /// Runner state shared with `DeviceStatus` reporting.
+    runner: RunnerHandle,
     /// Pauses the in-flight model sync (partial file kept for resume).
     sync_control: SyncController,
 }
@@ -520,6 +523,7 @@ fn start_with_engine(json: &str, engine: Option<Box<dyn Engine>>) -> Result<i64,
     let commands = session.command_sender();
     let model_admin = session.model_admin();
     let status = session.device_status_handle();
+    let runner = session.runner.clone();
     let sync_control = session.sync_controller();
 
     let endpoint = config.endpoint;
@@ -544,6 +548,7 @@ fn start_with_engine(json: &str, engine: Option<Box<dyn Engine>>) -> Result<i64,
             link,
             model_admin,
             status,
+            runner,
             sync_control,
         },
     );
@@ -730,6 +735,65 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_updateFacts(
             ram_free_bytes: ram_free_bytes.max(0) as u64,
             disk_free_bytes: disk_free_bytes.max(0) as u64,
         });
+    }
+}
+
+/// Parses the `resolvedConfig()` JSON from the `:llm` engine into
+/// `InferenceParams`. Returns `None` for empty or invalid JSON.
+fn parse_inference_params(json: &str) -> Option<InferenceParams> {
+    if json.trim().is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let u32_field = |key: &str| value[key].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+    Some(InferenceParams {
+        n_ctx: u32_field("n_ctx"),
+        n_threads: u32_field("n_threads"),
+        n_threads_batch: u32_field("n_threads_batch"),
+        kv_type: value["kv_type"].as_str().unwrap_or_default().to_owned(),
+        load_mode: value["load_mode"].as_str().unwrap_or_default().to_owned(),
+        n_gpu_layers: u32_field("n_gpu_layers"),
+        n_batch: u32_field("n_batch"),
+        n_ubatch: u32_field("n_ubatch"),
+        auto_tune: value["auto"].as_bool().unwrap_or(false),
+    })
+}
+
+/// `reportEngineState(handle: Long, modelId: String, engineConfigJson: String)` -
+/// adopts a model loaded or switched directly through `LlmBridge` (startup
+/// preload, manual switch on the Models page, `:llm` recovery) into the Rust
+/// runner and immediately pushes a `DeviceStatus` (active model, runtime
+/// state, context size and resolved inference parameters) to the router when
+/// online.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_bicycle_app_NativeWorker_reportEngineState(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    model_id: JString,
+    engine_config_json: JString,
+) {
+    let model_id: String = env.get_string(&model_id).map(Into::into).unwrap_or_default();
+    let config_json: String = env
+        .get_string(&engine_config_json)
+        .map(Into::into)
+        .unwrap_or_default();
+    let active_model = (!model_id.is_empty()).then_some(model_id);
+    let params = if active_model.is_some() {
+        parse_inference_params(&config_json)
+    } else {
+        None
+    };
+    let runner = HANDLES
+        .lock()
+        .expect("handles poisoned")
+        .get(&handle)
+        .map(|running| running.runner.clone());
+    if let Some(runner) = runner {
+        runner.observe_engine(active_model, params);
     }
 }
 
@@ -1076,5 +1140,23 @@ mod tests {
             running.task.abort();
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_engine_params_reads_resolved_json() {
+        let params = parse_inference_params(
+            r#"{"model_id":"m1","auto":true,"n_ctx":8192,"kv_type":"q8_0","load_mode":"mlock","n_gpu_layers":0,"n_threads":6,"n_threads_batch":8,"n_batch":512,"n_ubatch":128}"#,
+        )
+        .expect("valid params");
+        assert_eq!(params.n_ctx, 8192);
+        assert_eq!(params.n_threads, 6);
+        assert_eq!(params.n_threads_batch, 8);
+        assert_eq!(params.kv_type, "q8_0");
+        assert_eq!(params.load_mode, "mlock");
+        assert!(params.auto_tune);
+
+        assert!(parse_inference_params("").is_none());
+        assert!(parse_inference_params("not json").is_none());
+        assert!(parse_inference_params("[1,2]").is_none());
     }
 }

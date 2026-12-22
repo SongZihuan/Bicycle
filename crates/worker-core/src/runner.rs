@@ -19,8 +19,8 @@ use bicycle_protocol::{
     session::Seq,
     v1::{
         BusyPolicy, EmbedRequest, EmbedResponse, Embedding, ErrorCode, GenEvent, GenFinished,
-        GenStarted, GenerateRequest, ModelState, RequestError, RuntimeState, SwitchEvent,
-        SwitchPhase, SwitchRequest, Token, WorkerMessage, gen_event, worker_message,
+        GenStarted, GenerateRequest, InferenceParams, ModelState, RequestError, RuntimeState,
+        SwitchEvent, SwitchPhase, SwitchRequest, Token, WorkerMessage, gen_event, worker_message,
     },
 };
 use tokio::sync::mpsc;
@@ -101,6 +101,12 @@ enum RunnerCommand {
         request: SwitchRequest,
         events: mpsc::Sender<WorkerMessage>,
         completion: Arc<SwitchCompletion>,
+    },
+    /// Model state changed outside the runner command queue (e.g. Android
+    /// preloading or switching through `LlmBridge`). Syncs cached engine
+    /// state so later loads/switches from the router do not trust stale data.
+    Observe {
+        active_model: Option<String>,
     },
 }
 
@@ -206,6 +212,7 @@ struct RunnerShared {
     tx: mpsc::Sender<RunnerCommand>,
     aborts: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     status: Arc<Mutex<RunnerStatus>>,
+    engine_params: Arc<Mutex<Option<InferenceParams>>>,
     switching: Arc<AtomicUsize>,
     status_events: Arc<Mutex<Option<mpsc::Sender<bool>>>>,
 }
@@ -255,6 +262,7 @@ impl RunnerHandle {
                 tx,
                 aborts,
                 status,
+                engine_params: Arc::new(Mutex::new(None)),
                 switching,
                 status_events,
             }),
@@ -284,6 +292,69 @@ impl RunnerHandle {
 
     pub fn status(&self) -> RunnerStatus {
         self.shared.status.lock().expect("status poisoned").clone()
+    }
+
+    /// Resolved inference parameters of the resident model, when known.
+    pub fn engine_params(&self) -> Option<InferenceParams> {
+        self.shared
+            .engine_params
+            .lock()
+            .expect("engine params poisoned")
+            .clone()
+    }
+
+    /// Adopt model state produced outside the runner (Android startup
+    /// preload, manual model switch on the phone, `:llm` recovery), update the
+    /// status snapshot used by `DeviceStatus`, and wake the session so it
+    /// reports the change to the router immediately.
+    pub fn observe_engine(&self, active_model: Option<String>, params: Option<InferenceParams>) {
+        let lifecycle = if active_model.is_some() {
+            Lifecycle::Ready
+        } else {
+            Lifecycle::Unloaded
+        };
+        let (model_changed, changed) = {
+            let mut engine_params = self.shared
+                .engine_params
+                .lock()
+                .expect("engine params poisoned");
+            let mut status = self.shared.status.lock().expect("status poisoned");
+            let model_changed = status.active_model != active_model
+                || status.lifecycle != lifecycle
+                || status.switch_phase.is_some();
+            if model_changed {
+                status.active_model = active_model.clone();
+                status.lifecycle = lifecycle;
+                status.switch_phase = None;
+            }
+            let mut params_changed = false;
+            if active_model.is_none() {
+                params_changed = engine_params.is_some();
+                *engine_params = None;
+            } else if params.is_some() && *engine_params != params {
+                *engine_params = params;
+                params_changed = true;
+            }
+            (model_changed, model_changed || params_changed)
+        };
+        // Keep the runner thread's cached engine model and local lifecycle in
+        // sync so a later router load/switch cannot skip a needed load.
+        if model_changed {
+            let _ = self
+                .shared
+                .tx
+                .try_send(RunnerCommand::Observe { active_model });
+        }
+        if changed
+            && let Some(events) = self
+                .shared
+                .status_events
+                .lock()
+                .expect("status events poisoned")
+                .as_ref()
+        {
+            let _ = events.try_send(true);
+        }
     }
 
     /// Whether a switch is queued or running. New generations are rejected
@@ -673,6 +744,16 @@ fn runner_loop(
                 sink.publish(lifecycle, None, &*engine, true);
                 completion.finish();
                 switching.fetch_sub(1, Ordering::SeqCst);
+            }
+
+            RunnerCommand::Observe { active_model } => {
+                let next_lifecycle = if active_model.is_some() {
+                    Lifecycle::Ready
+                } else {
+                    Lifecycle::Unloaded
+                };
+                engine.sync_external_model(active_model);
+                lifecycle = next_lifecycle;
             }
         }
     }
@@ -1894,5 +1975,38 @@ mod tests {
         wait_switch_done(&handle).await;
         assert_eq!(handle.status().active_model.as_deref(), Some("a"));
         assert_eq!(handle.status().lifecycle, Lifecycle::Ready);
+    }
+}
+
+#[cfg(test)]
+mod observe_tests {
+    use super::*;
+    use crate::engine::MockEngine;
+
+    #[tokio::test]
+    async fn observe_engine_publishes_external_load_and_params() {
+        let handle = RunnerHandle::spawn(Box::new(MockEngine::default()), 8);
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        handle.set_status_notifier(ev_tx);
+        let params = InferenceParams {
+            n_ctx: 8192,
+            n_threads: 6,
+            kv_type: "q8_0".into(),
+            ..Default::default()
+        };
+        handle.observe_engine(Some("external-model".into()), Some(params.clone()));
+        let notified = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+            .await
+            .expect("status notification")
+            .expect("notifier open");
+        assert!(notified);
+        assert_eq!(handle.status().active_model.as_deref(), Some("external-model"));
+        assert_eq!(handle.status().lifecycle, Lifecycle::Ready);
+        assert_eq!(handle.engine_params(), Some(params));
+
+        handle.observe_engine(None, None);
+        assert_eq!(handle.status().active_model, None);
+        assert_eq!(handle.status().lifecycle, Lifecycle::Unloaded);
+        assert_eq!(handle.engine_params(), None);
     }
 }

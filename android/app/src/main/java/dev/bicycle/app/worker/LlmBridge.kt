@@ -275,6 +275,8 @@ class LlmBridge(context: Context) {
         // A resident model is never replaced by the preload: keeping it
         // loaded is what lets a sudden task succeed.
         if (activeModel().isNotEmpty()) return
+        // A manual switch already in flight decides which model to load.
+        if (WorkerState.status.value.switchingModel.isNotEmpty()) return
         val prefs = EnginePrefs(app)
         val model = prefs.defaultModel
         if (model.isEmpty()) return
@@ -297,6 +299,10 @@ class LlmBridge(context: Context) {
 
     /** Measures CPU thread throughput on the resident model. */
     fun calibrate(): String = awaitService().calibrate()
+
+    /** Current resolved inference parameters JSON of the resident model. */
+    fun currentEngineConfig(): String =
+        runCatching { awaitService().resolvedConfig() }.getOrDefault("")
 
     fun unload() {
         synchronized(this) {

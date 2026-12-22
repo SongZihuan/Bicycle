@@ -49,6 +49,11 @@ impl StatusReporter {
             crate::lifecycle::Lifecycle::Unloading => RuntimeState::Unloading,
             crate::lifecycle::Lifecycle::Failed => RuntimeState::Failed,
         };
+        let engine_params = self
+            .runner
+            .engine_params()
+            .filter(|_| runner.active_model.is_some());
+        let n_ctx = engine_params.as_ref().map(|p| p.n_ctx).unwrap_or(0);
         DeviceStatus {
             device_id: self.device_id.clone(),
             active_model: runner.active_model.unwrap_or_default(),
@@ -65,7 +70,8 @@ impl StatusReporter {
             tokens_per_sec: runner.tokens_per_sec,
             backend: self.backend as i32,
             runtime_state: runtime_state as i32,
-            ..DeviceStatus::default()
+            n_ctx,
+            engine_params,
         }
     }
 

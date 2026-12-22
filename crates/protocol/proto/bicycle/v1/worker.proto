@@ -191,6 +191,21 @@ message DeviceStatus {
   Backend backend = 10;
   RuntimeState runtime_state = 11;
   uint32 n_ctx = 12;
+  // Resolved inference parameters of the resident model (absent when no model
+  // is loaded). Refreshed after every load or manual switch.
+  InferenceParams engine_params = 13;
+}
+
+message InferenceParams {
+  uint32 n_ctx = 1;
+  uint32 n_threads = 2;
+  uint32 n_threads_batch = 3;
+  string kv_type = 4;
+  string load_mode = 5;
+  uint32 n_gpu_layers = 6;
+  uint32 n_batch = 7;
+  uint32 n_ubatch = 8;
+  bool auto_tune = 9;
 }
 
 message GetStatusRequest {}

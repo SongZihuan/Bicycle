@@ -41,9 +41,11 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Storefront
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -137,6 +139,7 @@ fun ModelsScreen(
     var deleting by remember { mutableStateOf(false) }
 
     val activeModel = status.activeModel.ifEmpty { snapshot.activeModel.orEmpty() }
+    val switchingModel = status.switchingModel
 
     val needle = query.trim()
     val visibleModels = remember(snapshot.models, needle, sortMode, activeModel, defaultModel, catalogMeta) {
@@ -182,7 +185,8 @@ fun ModelsScreen(
         defaultModel = prefs.defaultModel
         reload()
     }
-    LaunchedEffect(status.sync?.phase, status.serviceRunning) { reload() }
+    LaunchedEffect(status.sync?.phase, status.serviceRunning, status.activeModel) { reload() }
+    LaunchedEffect(status.switchingModel) { defaultModel = prefs.defaultModel }
 
     PullToRefreshBox(
         isRefreshing = loading,
@@ -305,12 +309,24 @@ fun ModelsScreen(
                         catalogSpec = catalogMeta[model.id],
                         active = model.id == activeModel,
                         isDefault = model.id == defaultModel,
-                        canDelete = model.id != activeModel && !deleting,
+                        switching = switchingModel == model.id,
+                        switchEnabled = switchingModel.isEmpty() && !status.generating,
+                        canDelete = model.id != activeModel &&
+                            model.id != switchingModel &&
+                            switchingModel.isEmpty() &&
+                            !deleting,
                         onCopyId = {
                             clipboard?.setPrimaryClip(ClipData.newPlainText("模型 ID", model.id))
                             UiMessages.show("已复制模型 ID：${model.id}")
                         },
                         onDelete = { pendingDelete = model },
+                        onSwitch = {
+                            if (status.generating) {
+                                UiMessages.show("正在生成回复，请稍后再切换模型")
+                            } else {
+                                WorkerService.switchModel(context, model.id)
+                            }
+                        },
                         onToggleDefault = {
                             val next = if (defaultModel == model.id) "" else model.id
                             prefs.defaultModel = next
@@ -610,9 +626,12 @@ private fun ModelItemCard(
     catalogSpec: RepoCatalogEntry?,
     active: Boolean,
     isDefault: Boolean,
+    switching: Boolean,
+    switchEnabled: Boolean,
     canDelete: Boolean,
     onCopyId: () -> Unit,
     onDelete: () -> Unit,
+    onSwitch: () -> Unit,
     onToggleDefault: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -759,35 +778,68 @@ private fun ModelItemCard(
 
                 Spacer(Modifier.weight(1f))
 
-                if (model.installed) {
-                    if (isDefault) {
-                        OutlinedButton(
-                            onClick = onToggleDefault,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (model.installed && !active) {
+                        Button(
+                            onClick = onSwitch,
+                            enabled = switchEnabled,
                             shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         ) {
-                            Icon(
-                                Icons.Filled.Star,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
+                            if (switching) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Filled.SwapHoriz,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
                             Spacer(Modifier.width(5.dp))
-                            Text("取消默认", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                if (switching) "切换中…" else "切换",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
                         }
-                    } else {
-                        FilledTonalButton(
-                            onClick = onToggleDefault,
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Icon(
-                                Icons.Filled.StarBorder,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(Modifier.width(5.dp))
-                            Text("设为默认", style = MaterialTheme.typography.labelMedium)
+                    }
+
+                    if (model.installed) {
+                        if (isDefault) {
+                            OutlinedButton(
+                                onClick = onToggleDefault,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    Icons.Filled.Star,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text("取消默认", style = MaterialTheme.typography.labelMedium)
+                            }
+                        } else {
+                            FilledTonalButton(
+                                onClick = onToggleDefault,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    Icons.Filled.StarBorder,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text("设为默认", style = MaterialTheme.typography.labelMedium)
+                            }
                         }
                     }
                 }

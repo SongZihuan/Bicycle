@@ -47,6 +47,10 @@ pub struct WorkerView {
     pub tokens_per_sec: f32,
     pub backend: String,
     pub runtime_state: String,
+    /// Context size of the resident model reported in `DeviceStatus` (0 when unloaded).
+    pub n_ctx: u32,
+    /// Resolved inference parameters of the resident model, when reported.
+    pub engine_params: Option<InferenceParamsView>,
     pub last_addr: Option<String>,
     /// The device is in the paired-device registry (so it can be managed).
     pub paired: bool,
@@ -57,6 +61,41 @@ pub struct WorkerView {
     /// Model the phone runs by default, reported at registration even while
     /// nothing is loaded.
     pub default_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InferenceParamsView {
+    pub n_ctx: u32,
+    pub n_threads: u32,
+    pub n_threads_batch: u32,
+    pub kv_type: String,
+    pub load_mode: String,
+    pub n_gpu_layers: u32,
+    pub n_batch: u32,
+    pub n_ubatch: u32,
+    pub auto_tune: bool,
+}
+
+impl From<&v1::InferenceParams> for InferenceParamsView {
+    fn from(p: &v1::InferenceParams) -> Self {
+        Self {
+            n_ctx: p.n_ctx,
+            n_threads: p.n_threads,
+            n_threads_batch: p.n_threads_batch,
+            kv_type: p.kv_type.clone(),
+            load_mode: p.load_mode.clone(),
+            n_gpu_layers: p.n_gpu_layers,
+            n_batch: p.n_batch,
+            n_ubatch: p.n_ubatch,
+            auto_tune: p.auto_tune,
+        }
+    }
+}
+
+fn engine_params_view(status: Option<&v1::DeviceStatus>) -> Option<InferenceParamsView> {
+    status
+        .and_then(|s| s.engine_params.as_ref())
+        .map(InferenceParamsView::from)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,6 +151,8 @@ pub async fn overview(
             runtime_state: status
                 .map(|s| runtime_state_name(s.runtime_state).to_owned())
                 .unwrap_or_else(|| "offline".to_owned()),
+            n_ctx: status.map(|s| s.n_ctx).unwrap_or(0),
+            engine_params: engine_params_view(status),
             last_addr: entry.last_addr.clone(),
             paired: true,
             last_seen: entry.last_seen.clone(),
@@ -137,6 +178,8 @@ pub async fn overview(
                 tokens_per_sec: status.tokens_per_sec,
                 backend: backend_name(status.backend).to_owned(),
                 runtime_state: runtime_state_name(status.runtime_state).to_owned(),
+                n_ctx: status.n_ctx,
+                engine_params: engine_params_view(Some(status)),
                 last_addr: None,
                 paired: false,
                 last_seen: None,

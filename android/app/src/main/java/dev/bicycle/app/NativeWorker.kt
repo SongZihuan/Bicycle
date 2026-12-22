@@ -63,6 +63,16 @@ class NativeWorker {
         external fun wantModel(handle: Long, modelId: String)
 
         /**
+         * Reports the model currently resident in `:llm` (and its resolved
+         * inference parameters JSON from `resolvedConfig`) to the Rust
+         * session so it immediately sends an updated `DeviceStatus` to the
+         * router. Also keeps the runner's cached model state in sync after
+         * out-of-band loads/switches. Cheap no-op when offline or unknown handle.
+         */
+        @JvmStatic
+        external fun reportEngineState(handle: Long, modelId: String, engineConfigJson: String)
+
+        /**
          * Pauses the in-flight model sync. Returns the model id that was
          * syncing (empty when none). The partial download is kept on disk,
          * so [wantModel] for the same model resumes it.
