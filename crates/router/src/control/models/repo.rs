@@ -44,6 +44,16 @@ pub struct RepoEntry {
     pub logo_path: String,
     /// Sources a phone can fetch directly from the internet (HTTP(S)).
     pub remote_sources: Vec<ModelSource>,
+    /// PC downloader state (`queued`/`downloading`/`...`); filled by the HTTP
+    /// handler from the download manager.
+    #[serde(default)]
+    pub download_state: String,
+    /// Last PC download error, when `download_state == "failed"`.
+    #[serde(default)]
+    pub download_error: String,
+    /// Bytes downloaded so far on the PC for an unfinished transfer.
+    #[serde(default)]
+    pub pc_received_bytes: u64,
 }
 
 impl ModelRepository {
@@ -61,6 +71,9 @@ impl ModelRepository {
                     .filter(|source| source.is_remote_http())
                     .cloned()
                     .collect(),
+                download_state: String::new(),
+                download_error: String::new(),
+                pc_received_bytes: 0,
                 manifest: manifest.clone(),
             })
             .collect()
@@ -173,7 +186,13 @@ impl ModelRepository {
             let dir = self.root.join(MODELS_DIR).join(&manifest.id);
             std::fs::create_dir_all(&dir)?;
             let manifest_path = dir.join(MANIFEST_FILE);
-            if !manifest_path.exists() {
+            // Write when missing or stale so `catalog.json` edits also reach
+            // disk and survive the next `scan()` / restart.
+            let stale = std::fs::read_to_string(&manifest_path)
+                .ok()
+                .and_then(|json| ModelManifest::from_json(&json).ok())
+                .is_none_or(|existing| existing != manifest);
+            if stale {
                 std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
             }
             self.upsert(manifest);
@@ -248,9 +267,15 @@ impl ModelRepository {
 /// The LAN file server is not in here: the worker gets it as `download_url`
 /// (with the device token). Mirrors never receive that token.
 pub fn mirror_urls(manifest: &ModelManifest) -> Vec<String> {
-    let mut urls = Vec::new();
-    for source in &manifest.sources {
-        if source.is_remote_http() && !urls.contains(&source.url) {
+    let mut sources: Vec<_> = manifest
+        .sources
+        .iter()
+        .filter(|source| source.is_remote_http())
+        .collect();
+    sources.sort_by_key(|source| source.priority);
+    let mut urls: Vec<String> = Vec::new();
+    for source in sources {
+        if !urls.contains(&source.url) {
             urls.push(source.url.clone());
         }
     }

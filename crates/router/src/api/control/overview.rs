@@ -61,6 +61,32 @@ pub struct WorkerView {
     /// Model the phone runs by default, reported at registration even while
     /// nothing is loaded.
     pub default_model: Option<String>,
+    /// Default sampling parameters reported proactively at Hello time.
+    pub default_sampling: Option<SamplingParamsView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SamplingParamsView {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub repeat_penalty: f32,
+    pub max_tokens: u32,
+    /// 0 means a fresh random seed per request.
+    pub seed: u64,
+}
+
+impl From<&v1::SamplingParams> for SamplingParamsView {
+    fn from(s: &v1::SamplingParams) -> Self {
+        Self {
+            temperature: s.temperature,
+            top_p: s.top_p,
+            top_k: s.top_k,
+            repeat_penalty: s.repeat_penalty,
+            max_tokens: s.max_tokens,
+            seed: s.seed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,8 +120,21 @@ impl From<&v1::InferenceParams> for InferenceParamsView {
 
 fn engine_params_view(status: Option<&v1::DeviceStatus>) -> Option<InferenceParamsView> {
     status
+        .filter(|s| !s.active_model.is_empty())
         .and_then(|s| s.engine_params.as_ref())
         .map(InferenceParamsView::from)
+}
+
+fn effective_n_ctx(status: &v1::DeviceStatus) -> u32 {
+    if status.n_ctx > 0 {
+        status.n_ctx
+    } else {
+        status
+            .engine_params
+            .as_ref()
+            .map(|params| params.n_ctx)
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,6 +164,8 @@ pub async fn overview(
     authorize(&state, &headers)?;
 
     let statuses = state.workers.list().await;
+    // Fetched before locking `registry` (a std mutex must not be held across await).
+    let default_samplings = state.workers.default_samplings().await;
     let registry = state.registry.lock().expect("registry poisoned");
 
     let mut workers: Vec<WorkerView> = Vec::new();
@@ -151,13 +192,16 @@ pub async fn overview(
             runtime_state: status
                 .map(|s| runtime_state_name(s.runtime_state).to_owned())
                 .unwrap_or_else(|| "offline".to_owned()),
-            n_ctx: status.map(|s| s.n_ctx).unwrap_or(0),
+            n_ctx: status.map(effective_n_ctx).unwrap_or(0),
             engine_params: engine_params_view(status),
             last_addr: entry.last_addr.clone(),
             paired: true,
             last_seen: entry.last_seen.clone(),
             app_version: entry.app_version.clone(),
             default_model: entry.default_model.clone(),
+            default_sampling: default_samplings
+                .get(&entry.id)
+                .map(SamplingParamsView::from),
         });
     }
     // Workers that connected without a registry entry (tests, manual pairing).
@@ -178,13 +222,16 @@ pub async fn overview(
                 tokens_per_sec: status.tokens_per_sec,
                 backend: backend_name(status.backend).to_owned(),
                 runtime_state: runtime_state_name(status.runtime_state).to_owned(),
-                n_ctx: status.n_ctx,
+                n_ctx: effective_n_ctx(status),
                 engine_params: engine_params_view(Some(status)),
                 last_addr: None,
                 paired: false,
                 last_seen: None,
                 app_version: None,
                 default_model: None,
+                default_sampling: default_samplings
+                    .get(&status.device_id)
+                    .map(SamplingParamsView::from),
             });
         }
     }

@@ -111,7 +111,7 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/control/overview` | 路由身份、worker、模型仓库快照 |
+| GET | `/control/overview` | 路由身份、worker（含 `engine_params` 与握手上报的 `default_sampling`）、模型仓库快照 |
 | POST | `/control/workers/{device_id}/load` | 加载模型 |
 | POST | `/control/workers/{device_id}/unload` | 卸载模型 |
 | POST | `/control/workers/{device_id}/switch` | 切换模型 |
@@ -129,7 +129,7 @@
 | DELETE | `/control/models/{model_id}` | 删除本机缓存的模型文件（保留 `catalog.json` 与 `manifest.json`，可重新下载） |
 | GET/POST | `/control/sessions` | 会话列表 / 创建 |
 | GET/PATCH/DELETE | `/control/sessions/{id}` | 会话详情 / 改名、换模型、换工作区 / 删除 |
-| POST | `/control/sessions/{id}/messages` | 发送消息（SSE，原生事件） |
+| POST | `/control/sessions/{id}/messages` | 发送消息（SSE，原生事件；未填写的采样字段用目标设备上报的 `default_sampling` 补齐） |
 | GET/POST | `/control/api-keys` | 列出 / 创建 API key |
 | GET/PATCH/DELETE | `/control/api-keys/{id}` | 查看 / 修改 / 删除 key |
 | POST | `/control/api-keys/{id}/rotate` | 轮换 key secret |
@@ -150,7 +150,7 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/healthz` | 存活探针，返回 `ok` |
-| GET | `/models` | 模型仓库 JSON 列表（manifest 字段 + `downloaded`、`download_path`、`remote_sources`），手机可直接浏览仓库 |
+| GET | `/models` | 模型仓库 JSON 列表（manifest 字段 + `downloaded`、`download_path`、`remote_sources`、`download_state`、`download_error`、`pc_received_bytes`），手机可直接浏览仓库 |
 | GET | `/models/{id}/{file}` | 模型文件下载，支持单段 `Range`（断点续传） |
 | GET | `/model-logos/{id}` | 模型的 logo：本地图片文件，或内置的系列标记 SVG（公开，供 `<img>` 直接加载） |
 

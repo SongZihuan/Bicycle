@@ -19,7 +19,7 @@ use bicycle_protocol::{
     openai::{FinishReason as OpenAiFinish, Stop, Usage},
     v1::{
         BusyPolicy, ChatMessage, ErrorCode, FinishReason, GenerateRequest, RequestError,
-        SwitchPhase, SwitchRequest, gen_event, router_message, worker_message,
+        SamplingParams, SwitchPhase, SwitchRequest, gen_event, router_message, worker_message,
     },
 };
 
@@ -79,6 +79,81 @@ pub async fn dispatch_chat_with(
     request: &GenerateRequest,
     preferred_device: Option<&str>,
 ) -> Result<Dispatched, ChatError> {
+    dispatch_chat_inner(ctx, session_id, request, preferred_device, None).await
+}
+
+/// Per-field sampling overrides from the console composer. A field left
+/// `None` falls back to the target device's reported default sampling, and
+/// then to the router defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SamplingOverrides {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub max_tokens: Option<u32>,
+    pub repeat_penalty: Option<f32>,
+    pub seed: Option<u64>,
+}
+
+/// Fill unset sampling fields from device defaults, then router defaults.
+pub fn resolve_sampling(
+    overrides: &SamplingOverrides,
+    device: Option<&SamplingParams>,
+    fallback: &SamplingParams,
+) -> SamplingParams {
+    SamplingParams {
+        temperature: overrides
+            .temperature
+            .or(device.map(|d| d.temperature))
+            .unwrap_or(fallback.temperature),
+        top_p: overrides
+            .top_p
+            .or(device.map(|d| d.top_p))
+            .unwrap_or(fallback.top_p),
+        top_k: overrides
+            .top_k
+            .or(device.map(|d| d.top_k))
+            .unwrap_or(fallback.top_k),
+        max_tokens: overrides
+            .max_tokens
+            .or(device.map(|d| d.max_tokens))
+            .unwrap_or(fallback.max_tokens),
+        repeat_penalty: overrides
+            .repeat_penalty
+            .or(device.map(|d| d.repeat_penalty))
+            .unwrap_or(fallback.repeat_penalty),
+        seed: overrides
+            .seed
+            .or(device.map(|d| d.seed))
+            .unwrap_or(fallback.seed),
+    }
+}
+
+/// Like [`dispatch_chat`], but fills unset sampling fields per target device.
+pub async fn dispatch_chat_with_sampling(
+    ctx: &InferenceContext,
+    session_id: &str,
+    request: &GenerateRequest,
+    overrides: &SamplingOverrides,
+) -> Result<Dispatched, ChatError> {
+    dispatch_chat_inner(ctx, session_id, request, None, Some(overrides)).await
+}
+
+async fn dispatch_chat_inner(
+    ctx: &InferenceContext,
+    session_id: &str,
+    request: &GenerateRequest,
+    preferred_device: Option<&str>,
+    overrides: Option<&SamplingOverrides>,
+) -> Result<Dispatched, ChatError> {
+    let router_sampling = SamplingParams {
+        temperature: ctx.config.api.sampling.temperature,
+        top_p: ctx.config.api.sampling.top_p,
+        top_k: ctx.config.api.sampling.top_k,
+        repeat_penalty: ctx.config.api.sampling.repeat_penalty,
+        seed: 0,
+        max_tokens: ctx.config.api.default_max_tokens,
+    };
     // Local copy: context-overflow recovery may trim the prompt.
     let mut request = request.clone();
     let model_id = request.model_id.clone();
@@ -133,12 +208,21 @@ pub async fn dispatch_chat_with(
             }
         }
 
+        let mut outbound = request.clone();
+        if let Some(overrides) = overrides {
+            let device_defaults = ctx.workers.default_sampling(&device_id).await;
+            outbound.sampling = Some(resolve_sampling(
+                overrides,
+                device_defaults.as_ref(),
+                &router_sampling,
+            ));
+        }
         let mut generation = match ctx
             .workers
             .dispatch(
                 &device_id,
                 RequestKind::Generate,
-                router_message::Body::Generate(request.clone()),
+                router_message::Body::Generate(outbound),
             )
             .await
         {
@@ -699,6 +783,52 @@ mod tests {
                 })),
             }),
         )
+    }
+
+    #[test]
+    fn resolve_sampling_prefers_overrides_then_device_then_router() {
+        let fallback = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 40,
+            repeat_penalty: 1.1,
+            seed: 0,
+            max_tokens: 4096,
+        };
+        let device = SamplingParams {
+            temperature: 0.6,
+            top_p: 0.9,
+            top_k: 20,
+            repeat_penalty: 1.2,
+            seed: 7,
+            max_tokens: 2048,
+        };
+
+        // All fields left empty: device defaults win over router defaults.
+        let from_device = resolve_sampling(&SamplingOverrides::default(), Some(&device), &fallback);
+        assert_eq!(from_device, device);
+
+        // Without device-reported defaults, fall back to router defaults.
+        let from_router = resolve_sampling(&SamplingOverrides::default(), None, &fallback);
+        assert_eq!(from_router, fallback);
+
+        // Explicit composer fields win over both; unset ones still come from the device.
+        let overrides = SamplingOverrides {
+            temperature: Some(1.2),
+            max_tokens: Some(512),
+            seed: Some(0),
+            ..SamplingOverrides::default()
+        };
+        let merged = resolve_sampling(&overrides, Some(&device), &fallback);
+        assert_eq!(
+            merged,
+            SamplingParams {
+                temperature: 1.2,
+                max_tokens: 512,
+                seed: 0,
+                ..device
+            }
+        );
     }
 
     fn token() -> WorkerMessage {

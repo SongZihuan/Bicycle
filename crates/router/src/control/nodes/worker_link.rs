@@ -97,6 +97,8 @@ pub struct WorkerHandle {
     pub status: DeviceStatus,
     /// Whether the engine reported an embedding backend in `Hello.caps`.
     pub supports_embeddings: bool,
+    /// Default sampling parameters reported by the device in `Hello.caps`.
+    pub default_sampling: Option<v1::SamplingParams>,
     pub last_seen: Instant,
     pub pending: HashMap<String, PendingRequest>,
     /// Monotonic id of this connection. A reconnect replaces the entry, and
@@ -180,6 +182,25 @@ impl ConnectionManager {
             .is_some_and(|w| w.supports_embeddings)
     }
 
+    /// Default sampling parameters reported by the worker at Hello time.
+    pub async fn default_sampling(&self, device_id: &str) -> Option<v1::SamplingParams> {
+        self.inner
+            .lock()
+            .await
+            .get(device_id)
+            .and_then(|w| w.default_sampling)
+    }
+
+    /// Default sampling parameters of all connected workers that reported them.
+    pub async fn default_samplings(&self) -> HashMap<String, v1::SamplingParams> {
+        self.inner
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, w)| w.default_sampling.map(|sampling| (id.clone(), sampling)))
+            .collect()
+    }
+
     /// Status snapshot of every connected worker.
     pub async fn list(&self) -> Vec<DeviceStatus> {
         self.inner
@@ -205,6 +226,8 @@ impl ConnectionManager {
             worker.status.runtime_state = if model.is_some() {
                 v1::RuntimeState::Ready as i32
             } else {
+                worker.status.engine_params = None;
+                worker.status.n_ctx = 0;
                 v1::RuntimeState::Unloaded as i32
             };
             worker.last_seen = Instant::now();
@@ -924,6 +947,7 @@ impl Router for WorkerLink {
         let device_id = hello.device_id;
         let caps = hello.caps.unwrap_or_default();
         let supports_embeddings = caps.supports_embeddings;
+        let default_sampling = caps.default_sampling;
         // Seed the connection table and the scheduler from the handshake:
         // a request arriving before the worker's first DeviceStatus must
         // already see its installed models instead of "no worker".
@@ -948,6 +972,7 @@ impl Router for WorkerLink {
                     tx,
                     status,
                     supports_embeddings,
+                    default_sampling,
                     last_seen: Instant::now(),
                     pending: HashMap::new(),
                     connection_id: 0,
@@ -1216,6 +1241,7 @@ mod tests {
             tx,
             status: DeviceStatus::default(),
             supports_embeddings: false,
+            default_sampling: None,
             last_seen: Instant::now(),
             pending: HashMap::new(),
             connection_id: 0,
@@ -1246,6 +1272,7 @@ mod tests {
             tx,
             status: DeviceStatus::default(),
             supports_embeddings: false,
+            default_sampling: None,
             last_seen: Instant::now(),
             pending: HashMap::new(),
             connection_id: 0,

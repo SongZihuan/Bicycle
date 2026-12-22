@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     api::{RouterError, auth::authorize},
-    control::discovery::advertise_host,
-    control::worker_link::RequestKind,
+    control::{
+        discovery::advertise_host, model_pull::file_server_base_url, worker_link::RequestKind,
+    },
     inference::chat::mark_worker_model,
     state::AppState,
 };
@@ -630,19 +631,22 @@ fn build_sync_request(
             "the model is not downloaded on the PC yet",
         ));
     }
-    let download_token = {
+    let (download_token, peer) = {
         let registry = state.registry.lock().expect("registry poisoned");
-        registry
-            .get(device_id)
-            .map(|device| device.token.clone())
-            .ok_or_else(|| {
-                RouterError::conflict(format!("device {device_id:?} is not paired yet"))
-            })?
+        let device = registry.get(device_id).ok_or_else(|| {
+            RouterError::conflict(format!("device {device_id:?} is not paired yet"))
+        })?;
+        (
+            device.token.clone(),
+            device
+                .last_addr
+                .as_deref()
+                .and_then(|addr| addr.parse().ok()),
+        )
     };
     let download_url = format!(
-        "http://{}:{}/models/{}/{}",
-        advertise_host(&state.config),
-        state.config.port,
+        "{}/models/{}/{}",
+        file_server_base_url(&advertise_host(&state.config), state.config.port, peer),
         manifest.id,
         manifest.file
     );

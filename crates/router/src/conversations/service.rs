@@ -178,7 +178,17 @@ pub async fn send_message_stream(
         chat_template_override: String::new(),
     };
 
-    let dispatched = match chat::dispatch_chat(&ctx.inference, id, &request).await {
+    let overrides = chat::SamplingOverrides {
+        temperature: body.temperature,
+        top_p: body.top_p,
+        top_k: body.top_k,
+        max_tokens: body.max_tokens,
+        repeat_penalty: body.repeat_penalty,
+        seed: body.seed,
+    };
+    let dispatched =
+        chat::dispatch_chat_with_sampling(&ctx.inference, id, &request, &overrides).await;
+    let dispatched = match dispatched {
         Ok(dispatched) => dispatched,
         Err(err) => {
             recorder

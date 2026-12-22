@@ -692,11 +692,18 @@ private fun RepoModelCard(
     val pcBusy = entry.pcDownloadState in setOf("queued", "downloading", "verifying")
     val syncingHere =
         task?.state == SyncTaskState.Downloading || task?.state == SyncTaskState.Verifying
+    val pcPercent = if (entry.sizeBytes > 0) {
+        ((entry.pcReceivedBytes * 100) / entry.sizeBytes).toInt().coerceIn(0, 100)
+    } else {
+        0
+    }
 
     val (badgeLabel, badgeTone) = when {
         activeOnPhone -> "运行中" to Tone.Ok
         task?.state == SyncTaskState.Downloading -> "同步 ${task?.percent ?: 0}%" to Tone.Brand
         task?.state == SyncTaskState.Verifying -> "校验中" to Tone.Warn
+        task?.state == SyncTaskState.WaitingPc ->
+            (if (pcBusy && pcPercent > 0) "PC 下载 $pcPercent%" else "等待电脑下发") to Tone.Warn
         task?.state == SyncTaskState.Queued -> "排队中" to Tone.Brand
         task?.state == SyncTaskState.Paused -> "已暂停" to Tone.Neutral
         task?.state == SyncTaskState.Failed -> "同步失败" to Tone.Error
@@ -824,10 +831,25 @@ private fun RepoModelCard(
                         .height(5.dp)
                         .clip(RoundedCornerShape(50)),
                 )
+            } else if ((task?.state == SyncTaskState.WaitingPc || pcBusy) && pcPercent > 0) {
+                LinearProgressIndicator(
+                    progress = { pcPercent / 100f },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(50)),
+                )
             }
 
-            if (entry.pcDownloadError.isNotEmpty() && entry.pcDownloadState == "failed") {
-                Text(
+            when {
+                task?.state == SyncTaskState.Failed && task.error.isNotEmpty() -> Text(
+                    "同步失败：${task.error}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                entry.pcDownloadError.isNotEmpty() && entry.pcDownloadState == "failed" -> Text(
                     "PC 下载出错：${entry.pcDownloadError}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
@@ -883,6 +905,24 @@ private fun RepoModelCard(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text("同步中…", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    task?.state == SyncTaskState.WaitingPc -> {
+                        FilledTonalButton(
+                            onClick = {},
+                            enabled = false,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(13.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (pcBusy) "电脑下载中…" else "等待电脑下发…",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
                         }
                     }
                     task?.state == SyncTaskState.Queued -> {

@@ -58,9 +58,12 @@ class NativeWorker {
         @JvmStatic
         external fun listRepoModels(handle: Long)
 
-        /** Asks the router to download/sync [modelId] onto this phone. */
+        /**
+         * Asks the router to download/sync [modelId] onto this phone.
+         * Returns 1 when queued to the session channel, 0 when not sent.
+         */
         @JvmStatic
-        external fun wantModel(handle: Long, modelId: String)
+        external fun wantModel(handle: Long, modelId: String): Int
 
         /**
          * Reports the model currently resident in `:llm` (and its resolved

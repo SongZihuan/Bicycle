@@ -151,6 +151,7 @@ mod tests {
                 cpu_abi: "arm64-v8a".into(),
                 default_model: "qwen".into(),
                 supports_embeddings: true,
+                ..Capabilities::default()
             }),
         }));
         let bytes = hello.encode_to_vec();

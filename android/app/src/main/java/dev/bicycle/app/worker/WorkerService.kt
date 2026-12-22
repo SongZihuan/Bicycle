@@ -154,7 +154,6 @@ class WorkerService : Service() {
             val current = handle
             if (current != 0L && NativeWorker.available()) NativeWorker.wantModel(current, modelId)
         }
-
         /**
          * Queues a model sync and makes sure the foreground service runs it.
          *
@@ -185,7 +184,7 @@ class WorkerService : Service() {
                         AppLog.warn(TAG, "无法暂停同步（原生会话未响应）：$modelId")
                     }
                 }
-                SyncTaskState.Queued -> SyncTasks.markPaused(context, modelId)
+                SyncTaskState.Queued, SyncTaskState.WaitingPc -> SyncTasks.markPaused(context, modelId)
                 else -> Unit
             }
         }
@@ -202,7 +201,7 @@ class WorkerService : Service() {
 
         /** Pauses (when needed) and forgets one task. */
         fun removeSyncTask(context: Context, modelId: String) {
-            if (SyncTasks.find(modelId)?.active == true) pauseSync(context, modelId)
+            if (SyncTasks.find(modelId)?.waiting == true) pauseSync(context, modelId)
             SyncTasks.remove(context, modelId)
         }
 
@@ -226,13 +225,19 @@ class WorkerService : Service() {
             val status = WorkerState.status.value
             if (!status.online) return
             val running = status.sync
-            if (running != null && running.phase in setOf("downloading", "verifying")) return
+            if (running != null && running.phase in setOf("downloading", "verifying")) {
+                // Only block on real transfers; a task already failed/paused
+                // locally must not deadlock the queue on a stale status frame.
+                val tracked = SyncTasks.find(running.modelId)
+                if (tracked == null || tracked.active) return
+            }
             val next = SyncTasks.nextQueued() ?: return
-            SyncTasks.markDispatched(context, next.modelId)
-            runCatching { NativeWorker.wantModel(current, next.modelId) }
-                .onFailure { err ->
-                    SyncTasks.markFailed(context, next.modelId, "无法请求同步：${err.message}")
-                }
+            val queued = runCatching { NativeWorker.wantModel(current, next.modelId) }.getOrDefault(0) == 1
+            if (queued) {
+                SyncTasks.markDispatched(context, next.modelId)
+            } else {
+                AppLog.warn(TAG, "同步请求暂未发出（会话队列已满或已断开）：${next.modelId}")
+            }
         }
     }
 
@@ -772,12 +777,15 @@ class WorkerService : Service() {
             failedAttempts = status?.failedAttempts ?: 0,
             retryInMs = status?.retryInMs ?: 0,
         )
-        // Fold the same frame into the sync queue, expire stalled tasks and
-        // start the next queued download once the worker is online.
-        SyncTasks.observe(this, status?.sync)
+        // Fold every progress frame (not just the latest one) into the sync
+        // queue, overlay PC download progress/errors, expire stalled tasks
+        // and start the next queued download once the worker is online.
+        val syncEvents = status?.syncEvents?.takeIf { it.isNotEmpty() } ?: listOfNotNull(status?.sync)
+        for (event in syncEvents) SyncTasks.observe(this, event)
+        SyncTasks.mergePcState(this, status?.repo?.models, status?.repo?.error.orEmpty())
         SyncTasks.tick(this)
         dispatchNextSync(this)
-        logTransitions(status, model)
+        logTransitions(status, model, syncEvents)
 
         val sync = status?.sync
         val queued = SyncTasks.queuedCount()
@@ -786,7 +794,7 @@ class WorkerService : Service() {
             status == null || !status.running -> "服务已退出"
             sync?.phase == "downloading" -> "同步模型 ${sync.modelId} (${sync.percent}%)"
             sync?.phase == "verifying" -> "校验模型 ${sync.modelId}"
-            sync?.phase == "failed" -> "运行中 · 模型同步失败"
+            sync?.phase == "failed" && sync.error != "cancelled" -> "运行中 · 模型同步失败"
             !status.online ->
                 if (status.failedAttempts > 0) {
                     "重连路由端中…（第 ${status.failedAttempts} 次）"
@@ -838,7 +846,7 @@ class WorkerService : Service() {
             .onSuccess { lastReportedEngine = next }
     }
 
-    private fun logTransitions(status: NativeStatus?, model: String) {
+    private fun logTransitions(status: NativeStatus?, model: String, syncEvents: List<SyncStatus>) {
         val online = status?.online == true
         val previousOnline = lastOnline
         lastOnline = online
@@ -850,14 +858,24 @@ class WorkerService : Service() {
             }
         }
 
+        // Non-terminal phases from the latest frame; terminal frames are
+        // logged once each from the full event list below.
         val sync = status?.sync
         if (sync?.phase != lastSyncPhase) {
             lastSyncPhase = sync?.phase
             when (sync?.phase) {
                 "downloading" -> AppLog.info(TAG, "开始同步模型 ${sync.modelId}")
                 "verifying" -> AppLog.info(TAG, "校验模型 ${sync.modelId}")
-                "done" -> AppLog.info(TAG, "模型同步完成：${sync.modelId}")
-                "failed" -> AppLog.error(TAG, "模型同步失败：${sync.error.ifEmpty { sync.modelId }}")
+            }
+        }
+        for (event in syncEvents) {
+            when (event.phase) {
+                "done" -> AppLog.info(TAG, "模型同步完成：${event.modelId}")
+                "failed" -> if (event.error != "cancelled") {
+                    AppLog.error(TAG, "模型同步失败（${event.modelId}）：${event.error.ifEmpty { "未知错误" }}")
+                } else {
+                    AppLog.warn(TAG, "模型同步已取消（将断点续传）：${event.modelId}")
+                }
             }
         }
 
@@ -878,6 +896,8 @@ class WorkerService : Service() {
         val running: Boolean,
         val online: Boolean,
         val sync: SyncStatus?,
+        /** Ordered progress events since the previous status poll. */
+        val syncEvents: List<SyncStatus> = emptyList(),
         /** PC model repository, present after a repository request. */
         val repo: RepoSnapshot? = null,
         /** Why the last connect attempt failed; empty once online. */
@@ -888,24 +908,34 @@ class WorkerService : Service() {
         val retryInMs: Long = 0,
     )
 
+    private fun parseSync(obj: JSONObject): SyncStatus = SyncStatus(
+        modelId = obj.optString("model_id"),
+        receivedBytes = obj.optLong("received_bytes"),
+        totalBytes = obj.optLong("total_bytes"),
+        phase = obj.optString("phase"),
+        error = obj.optString("error"),
+        url = obj.optString("url"),
+    )
+
     private fun sessionStatus(): NativeStatus? {
         val json = runCatching { NativeWorker.status(handle) }.getOrNull() ?: return null
         return runCatching {
             val obj = JSONObject(json)
-            val sync = obj.optJSONObject("sync")?.let {
-                SyncStatus(
-                    modelId = it.optString("model_id"),
-                    receivedBytes = it.optLong("received_bytes"),
-                    totalBytes = it.optLong("total_bytes"),
-                    phase = it.optString("phase"),
-                    error = it.optString("error"),
-                    url = it.optString("url"),
-                )
+            val sync = obj.optJSONObject("sync")?.let(::parseSync)
+            val eventsJson = obj.optJSONArray("sync_events")
+            val syncEvents = buildList {
+                if (eventsJson != null) {
+                    for (index in 0 until eventsJson.length()) {
+                        val item = eventsJson.optJSONObject(index) ?: continue
+                        add(parseSync(item))
+                    }
+                }
             }
             NativeStatus(
                 running = obj.optBoolean("running"),
                 online = obj.optBoolean("online"),
                 sync = sync,
+                syncEvents = syncEvents,
                 repo = parseRepo(obj),
                 linkError = obj.optString("link_error"),
                 failedAttempts = obj.optInt("failed_attempts"),
@@ -947,6 +977,9 @@ class WorkerService : Service() {
                         downloadState = model.optString("download_state"),
                         downloadError = model.optString("download_error"),
                         sources = sources,
+                        file = model.optString("file"),
+                        sha256 = model.optString("sha256"),
+                        pcReceivedBytes = model.optLong("pc_received_bytes"),
                     ),
                 )
             }

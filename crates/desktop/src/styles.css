@@ -1380,6 +1380,15 @@ button:focus-visible,
   gap: 7px;
 }
 
+.device-params {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .device-row select {
   flex: 1;
   min-width: 0;

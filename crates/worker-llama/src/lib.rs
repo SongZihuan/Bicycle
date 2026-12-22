@@ -541,6 +541,21 @@ impl Drop for LlamaEngine {
 }
 
 impl Engine for LlamaEngine {
+    fn resolved_params(&self) -> Option<bicycle_protocol::v1::InferenceParams> {
+        let resolved = self.resolved?;
+        Some(bicycle_protocol::v1::InferenceParams {
+            n_ctx: resolved.n_ctx,
+            n_threads: u32::try_from(resolved.n_threads).unwrap_or(0),
+            n_threads_batch: u32::try_from(resolved.n_threads_batch).unwrap_or(0),
+            kv_type: resolved.kv_type.as_str().to_owned(),
+            load_mode: resolved.load_mode.as_str().to_owned(),
+            n_gpu_layers: u32::try_from(resolved.n_gpu_layers).unwrap_or(0),
+            n_batch: resolved.n_batch,
+            n_ubatch: resolved.n_ubatch,
+            auto_tune: resolved.auto,
+        })
+    }
+
     fn load(&mut self, model_id: &str, config: &LoadConfig) -> Result<(), EngineError> {
         backend_init();
         let path = self.resolve_model(model_id)?;

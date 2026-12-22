@@ -20,13 +20,16 @@ const FIELDS: Field[] = [
 
 /**
  * Per-turn sampling overrides. Empty inputs are omitted from the request, so
- * the router's configured defaults apply to them.
+ * the target device's reported defaults (or router defaults) apply to them.
  */
 export function GenerationPanel({
   settings,
+  defaults,
   onChange,
 }: {
   settings: GenerationSettings;
+  /** Device-reported defaults shown as input placeholders when present. */
+  defaults?: GenerationSettings;
   onChange: (next: GenerationSettings) => void;
 }) {
   function setField(key: keyof GenerationSettings, raw: string) {
@@ -58,7 +61,7 @@ export function GenerationPanel({
               step={field.step}
               min={field.min}
               max={field.max}
-              placeholder="默认"
+              placeholder={defaults?.[field.key] !== undefined ? String(defaults[field.key]) : "默认"}
               value={settings[field.key] ?? ""}
               onChange={(event) => setField(field.key, event.target.value)}
             />
@@ -66,7 +69,11 @@ export function GenerationPanel({
         ))}
       </div>
       <div className="gen-foot">
-        <span className="muted">留空使用路由端默认值，只作用于之后的生成。</span>
+        <span className="muted">
+          {defaults
+            ? "留空使用设备上报的默认参数（若调度到其他设备则按其默认值），只作用于之后的生成。"
+            : "留空使用路由端默认值，只作用于之后的生成。"}
+        </span>
         {modified && (
           <button className="ghost small" onClick={() => onChange({})}>
             恢复默认

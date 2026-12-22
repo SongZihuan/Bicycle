@@ -208,21 +208,45 @@ class LlmBridge(context: Context) {
         }
     }
 
-    fun load(modelId: String, nCtx: Int) {
+    fun load(modelId: String, nCtx: Int) = load(modelId, nCtx, "")
+
+    /**
+     * Loads [modelId] applying the app's persisted tuning plus optional router
+     * overrides ([overridesJson] uses the same keys as `optionsJson`, e.g.
+     * `n_threads`, `kv_type`, `load_mode`, `n_gpu_layers`).
+     */
+    fun load(modelId: String, nCtx: Int, overridesJson: String) {
+        val overrides = if (overridesJson.isBlank()) {
+            null
+        } else {
+            runCatching { JSONObject(overridesJson) }.getOrNull()
+        }
         val svc = awaitService()
         synchronized(this) {
             // The startup preload may already hold this exact model+context.
-            if (loadedModel == modelId && loadedNCtx == nCtx) return
+            if (loadedModel == modelId && loadedNCtx == nCtx && overrides == null) {
+                publishResolvedConfig(svc)
+                return
+            }
         }
         // After a rebind the cache is empty but the process may still hold
         // the model: adopt it instead of paying a full reload.
-        if (runCatching { svc.activeModel() }.getOrDefault("") == modelId) {
+        if (overrides == null &&
+            runCatching { svc.activeModel() }.getOrDefault("") == modelId
+        ) {
             remember(modelId, nCtx)
+            publishResolvedConfig(svc)
             return
         }
-        // Persisted app-side tuning is applied on every load, so a restarted
-        // service always runs with the saved settings.
-        svc.load(modelId, nCtx, EnginePrefs(app).optionsJson(modelId))
+        // Persisted app-side tuning is the base, router overrides win on the
+        // keys the router explicitly set; survives service restarts via remember.
+        val merged = JSONObject(EnginePrefs(app).optionsJson(modelId))
+        if (overrides != null) {
+            for (key in overrides.keys()) {
+                merged.put(key, overrides.get(key))
+            }
+        }
+        svc.load(modelId, nCtx, merged.toString())
         publishResolvedConfig(svc)
         if (nCtx > 0) EnginePrefs(app).lastNCtx = nCtx
         remember(modelId, nCtx)

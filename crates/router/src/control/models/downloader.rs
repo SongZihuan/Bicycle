@@ -66,6 +66,9 @@ const RECORD_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// One source gets this long to answer a reachability probe.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Overall window for pre-download source ranking probes; sources that do not
+/// answer within this window keep their manifest order as fallbacks.
+const SOURCE_PROBE_WINDOW: Duration = Duration::from_secs(3);
 /// Read/write buffer for model data.
 const CHUNK_SIZE: usize = 64 * 1024;
 /// A source that sends nothing for this long is abandoned.
@@ -365,8 +368,9 @@ impl DownloadManager {
             source = source.unwrap_or("(manifest order)"),
             "creating model download task"
         );
-        let final_path = self.final_path(&manifest);
-        if final_path.is_file() {
+        // Only a complete file of the expected size counts as present; a
+        // leftover wrong-sized file must be replaced, not reported as Done.
+        if self.inner.repo.is_downloaded(&manifest) {
             return Err(DownloadError::AlreadyPresent(manifest.id));
         }
 
@@ -516,10 +520,6 @@ impl DownloadManager {
             .join(model_id)
     }
 
-    fn final_path(&self, manifest: &ModelManifest) -> PathBuf {
-        self.model_dir(&manifest.id).join(&manifest.file)
-    }
-
     // ------------------------------------------------------------------
     // Job task
     // ------------------------------------------------------------------
@@ -665,6 +665,14 @@ impl Inner {
 
         let final_path = dir.join(&manifest.file);
         let part_path = dir.join(format!("{}{PART_SUFFIX}", manifest.file));
+        // A final-named file of the wrong size is stale/corrupt data and must
+        // never survive a successful rename nor satisfy `is_downloaded`.
+        if tokio::fs::metadata(&final_path)
+            .await
+            .is_ok_and(|meta| meta.len() != manifest.size_bytes)
+        {
+            let _ = fs::remove_file(&final_path).await;
+        }
 
         let mut sources = manifest.sources.clone();
         // A model already present in a configured local directory is copied
@@ -689,6 +697,9 @@ impl Inner {
                 source.priority,
             )
         });
+        if preferred.is_none() {
+            sources = self.rank_network_sources(&manifest.id, sources).await;
+        }
 
         let mut last_error = format!("model {} has no usable source", manifest.id);
         for source in &sources {
@@ -763,6 +774,76 @@ impl Inner {
             }
         }
         Err(JobError::Failed(last_error))
+    }
+
+    /// Order network sources by measured reachability and header latency.
+    ///
+    /// Manifest priority alone picks an unreachable `huggingface.co` or a slow
+    /// mirror first and wastes 10–30s on timeouts per download. Probing for a
+    /// short bounded window lets a reachable fast mirror win while unresponsive
+    /// sources stay as fallbacks in priority order. Local sources stay first.
+    async fn rank_network_sources(
+        &self,
+        model_id: &str,
+        sources: Vec<ModelSource>,
+    ) -> Vec<ModelSource> {
+        let local: Vec<ModelSource> = sources
+            .iter()
+            .filter(|source| source.kind == SourceKind::Local)
+            .cloned()
+            .collect();
+        let network: Vec<ModelSource> = sources
+            .into_iter()
+            .filter(|source| source.kind != SourceKind::Local)
+            .collect();
+        if network.len() <= 1 {
+            let mut all = local;
+            all.extend(network);
+            return all;
+        }
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for source in &network {
+            let client = self.client.clone();
+            let source = source.clone();
+            tasks.spawn(async move { probe_source(client, source).await });
+        }
+        let mut latencies: Vec<(u64, u32, String)> = Vec::new();
+        let _ = tokio::time::timeout(SOURCE_PROBE_WINDOW, async {
+            while let Some(joined) = tasks.join_next().await {
+                if let Ok(probe) = joined
+                    && probe.reachable
+                    && !latencies.iter().any(|(_, _, url)| url == &probe.url)
+                {
+                    latencies.push((probe.latency_ms, probe.priority, probe.url));
+                }
+            }
+        })
+        .await;
+        tasks.abort_all();
+        latencies.sort_by_key(|(latency, priority, _)| (*latency, *priority));
+
+        let mut ordered: Vec<ModelSource> = local;
+        let mut added = std::collections::BTreeSet::new();
+        for (_, _, url) in &latencies {
+            if let Some(source) = network.iter().find(|source| &source.url == url)
+                && added.insert(source.url.clone())
+            {
+                ordered.push(source.clone());
+            }
+        }
+        for source in &network {
+            if !added.contains(&source.url) {
+                ordered.push(source.clone());
+            }
+        }
+        tracing::info!(
+            model = %model_id,
+            reachable = latencies.len(),
+            order = ?ordered.iter().map(|source| source.url.as_str()).collect::<Vec<_>>(),
+            "ranked download sources by probe"
+        );
+        ordered
     }
 
     /// Copy one source into the `.part` file, resuming where possible.
@@ -1020,7 +1101,9 @@ fn load_records(repo: &ModelRepository, path: &Path) -> BTreeMap<String, Job> {
 
         snapshot.source = None;
         snapshot.total_bytes = manifest.size_bytes;
-        if final_path.is_file() {
+        let complete_on_disk =
+            std::fs::metadata(&final_path).is_ok_and(|meta| meta.len() == manifest.size_bytes);
+        if complete_on_disk {
             snapshot.state = DownloadState::Done;
             snapshot.error = None;
             snapshot.received_bytes = manifest.size_bytes;
@@ -2112,6 +2195,100 @@ mod tests {
             wait_for(&manager, id, |s| !s.is_active()).await;
         }
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wrong_size_final_file_is_not_considered_downloaded_and_gets_replaced() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let dir = temp_dir("wrong-size-final");
+            let src_bytes = content(8_192);
+            let src_file = dir.join("src.gguf");
+            std::fs::write(&src_file, &src_bytes).unwrap();
+
+            let manager = open_manager(&dir);
+            let m = manifest(
+                "demo",
+                "demo.gguf",
+                &src_bytes,
+                vec![local_source(&src_file)],
+            );
+            let model_dir = dir.join("repo").join("models").join("demo");
+            std::fs::create_dir_all(&model_dir).unwrap();
+            std::fs::write(model_dir.join("demo.gguf"), vec![0u8; 1_024]).unwrap();
+
+            assert!(!manager.inner.repo.is_downloaded(&m));
+            manager.start(m.clone()).unwrap();
+            let snapshot = wait_for(&manager, "demo", |s| !s.is_active()).await;
+            assert_eq!(snapshot.state, DownloadState::Done, "{snapshot:?}");
+            assert!(manager.inner.repo.is_downloaded(&m));
+            assert_eq!(
+                std::fs::read(model_dir.join("demo.gguf")).unwrap(),
+                src_bytes
+            );
+
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn rank_network_sources_keeps_local_first_and_reachable_before_unreachable() {
+        let dir = temp_dir("rank-sources");
+        let manager = open_manager(&dir);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Minimal HTTP/1.1 responder for range probes.
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    let mut buf = [0u8; 512];
+                    if socket.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        // Reserve an unused localhost port and close it: connections fail fast.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let sources = vec![
+            ModelSource {
+                kind: SourceKind::Hf,
+                url: format!("http://{closed_addr}/dead.gguf"),
+                priority: 0,
+            },
+            ModelSource {
+                kind: SourceKind::Hf,
+                url: format!("http://{addr}/ok.gguf"),
+                priority: 2,
+            },
+            ModelSource {
+                kind: SourceKind::Local,
+                url: "/tmp/local.gguf".into(),
+                priority: 9,
+            },
+        ];
+        let ranked = manager
+            .inner
+            .rank_network_sources("demo", sources.clone())
+            .await;
+        assert_eq!(ranked.len(), sources.len());
+        assert_eq!(ranked[0].kind, SourceKind::Local);
+        assert_eq!(ranked[1].url, format!("http://{addr}/ok.gguf"));
+        assert_eq!(ranked[2].url, format!("http://{closed_addr}/dead.gguf"));
+
+        server.abort();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

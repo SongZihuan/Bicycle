@@ -42,6 +42,16 @@ export interface WorkerView {
   app_version: string | null;
   /** Model the phone runs by default (reported even while unloaded). */
   default_model: string | null;
+  /** Default sampling parameters reported proactively on connect. */
+  default_sampling: {
+    temperature: number;
+    top_p: number;
+    top_k: number;
+    repeat_penalty: number;
+    max_tokens: number;
+    /** 0 means a fresh random seed per request. */
+    seed: number;
+  } | null;
 }
 
 export interface ModelView {
@@ -88,7 +98,7 @@ export interface SourceProbeReport {
   results: SourceProbe[];
 }
 
-/** Optional per-turn sampling overrides; unset fields use the router defaults. */
+/** Optional per-turn sampling overrides; unset fields use the device's reported defaults. */
 export interface GenerationSettings {
   temperature?: number;
   top_p?: number;

@@ -122,6 +122,9 @@ message Capabilities {
   // Workers that cannot (e.g. remote engines) leave this false and the
   // router fails embedding requests before dispatch.
   bool supports_embeddings = 14;
+  // Device-reported default sampling parameters, sent proactively in Hello
+  // on every (re)connect so the router and console can use them for unset fields.
+  SamplingParams default_sampling = 15;
 }
 
 // ---------------------------------------------------------------------------
@@ -275,6 +278,13 @@ message RepoModel {
   string download_error = 10;
   // Configured sources, sorted by priority.
   repeated ModelSource sources = 11;
+  // GGUF file name inside the model directory (so session-only listings are
+  // self-contained without the HTTP /models JSON cache).
+  string file = 12;
+  // Expected sha256 of the GGUF file.
+  string sha256 = 13;
+  // Bytes downloaded so far on the PC when download_state is active; 0 otherwise.
+  uint64 pc_received_bytes = 14;
 }
 
 // Router reply to RepoListRequest (and a refresh after ModelWanted).

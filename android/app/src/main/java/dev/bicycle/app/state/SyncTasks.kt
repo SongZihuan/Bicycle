@@ -10,12 +10,15 @@ import org.json.JSONObject
 /** One entry of the model-sync queue shown on the 仓库 / 同步任务 pages. */
 enum class SyncTaskState(val label: String) {
     Queued("排队中"),
+    WaitingPc("等待电脑下发"),
     Downloading("下载中"),
     Verifying("校验中"),
     Paused("已暂停"),
     Done("已完成"),
     Failed("失败"),
 }
+
+private val PC_ACTIVE_STATES = setOf("queued", "downloading", "verifying")
 
 /** One persisted model-sync task with live progress and throughput. */
 data class SyncTask(
@@ -34,10 +37,17 @@ data class SyncTask(
     val requestedAt: Long = 0L,
     val lastProgressAt: Long = 0L,
     val updatedAt: Long = 0L,
+    /** Bytes already downloaded on the PC for this model (0 when unknown). */
+    val pcReceivedBytes: Long = 0L,
 ) {
     val percent: Int
         get() = if (totalBytes <= 0) 0
         else ((receivedBytes * 100) / totalBytes).toInt().coerceIn(0, 100)
+
+    /** Progress of the PC's own download while this task waits for it. */
+    val pcPercent: Int
+        get() = if (totalBytes <= 0) 0
+        else ((pcReceivedBytes * 100) / totalBytes).toInt().coerceIn(0, 100)
 
     /** Remaining time in seconds at the current speed, null when unknown. */
     val etaSeconds: Long?
@@ -47,11 +57,17 @@ data class SyncTask(
             null
         }
 
+    /** Bytes are flowing to this phone (or being hashed) right now. */
     val active: Boolean
         get() = state == SyncTaskState.Downloading || state == SyncTaskState.Verifying
 
+    /** Occupies a slot of the single-file-at-a-time phone queue. */
     val waiting: Boolean
-        get() = state == SyncTaskState.Queued || active
+        get() = state == SyncTaskState.Queued || inFlight
+
+    /** Already dispatched to the router and awaiting completion. */
+    val inFlight: Boolean
+        get() = state == SyncTaskState.WaitingPc || active
 }
 
 /**
@@ -67,8 +83,17 @@ object SyncTasks {
     private const val KEY_TASKS = "tasks"
     /** Wait after a terminal frame before starting the next sync. */
     private const val DISPATCH_HOLD_MS = 2_000L
-    /** A download without any progress frame for this long is marked failed. */
-    private const val STALL_TIMEOUT_MS = 60_000L
+    /**
+     * A download with no new bytes for this long is marked failed. Resuming a
+     * multi-GB `.part` file re-hashes or checks sources before bytes move.
+     */
+    internal const val STALL_TIMEOUT_MS = 180_000L
+    /**
+     * Safety net for `ModelWanted` requests that never got a SyncRequest back.
+     * Longer than the router's own PC download wait (60 min); refreshed while
+     * the PC is actively downloading or already has the file.
+     */
+    internal const val PC_WAIT_TIMEOUT_MS = 65L * 60L * 1000L
 
     private val lock = Any()
     private var loaded = false
@@ -166,9 +191,11 @@ object SyncTasks {
             list.map {
                 if (it.modelId == modelId && it.state == SyncTaskState.Queued) {
                     it.copy(
-                        state = SyncTaskState.Downloading,
+                        state = SyncTaskState.WaitingPc,
                         requestedAt = now,
                         lastProgressAt = now,
+                        speedBps = 0.0,
+                        error = "",
                         updatedAt = now,
                     )
                 } else {
@@ -216,11 +243,11 @@ object SyncTasks {
         update(context, forcePersist = true) { emptyList() }
     }
 
-    /** The service stopped: active downloads become queued (or stay paused). */
+    /** The service stopped: queued, waiting and active tasks become queued (or stay paused). */
     fun onSessionStopped(context: Context) {
         update(context, forcePersist = true) { list ->
             list.map {
-                if (it.active) {
+                if (it.waiting && it.state != SyncTaskState.Queued) {
                     it.copy(
                         state = if (it.userPaused) SyncTaskState.Paused else SyncTaskState.Queued,
                         speedBps = 0.0,
@@ -244,126 +271,218 @@ object SyncTasks {
         if (terminal) holdUntil = now + DISPATCH_HOLD_MS
 
         update(context, forcePersist = terminal) { list ->
-            val index = list.indexOfFirst { it.modelId == sync.modelId }
-            if (index < 0) {
-                if (sync.phase == "downloading" || sync.phase == "verifying") {
-                    list + SyncTask(
-                        modelId = sync.modelId,
-                        displayName = profileOf(sync.modelId).displayName,
-                        state = if (sync.phase == "downloading") {
-                            SyncTaskState.Downloading
-                        } else {
-                            SyncTaskState.Verifying
-                        },
+            foldProgress(list, sync, now)
+        }
+    }
+
+    internal fun foldProgress(list: List<SyncTask>, sync: SyncStatus, now: Long): List<SyncTask> {
+        if (sync.modelId.isEmpty()) return list
+        val index = list.indexOfFirst { it.modelId == sync.modelId }
+        if (index < 0) {
+            if (sync.phase == "downloading" || sync.phase == "verifying") {
+                return list + SyncTask(
+                    modelId = sync.modelId,
+                    displayName = profileOf(sync.modelId).displayName,
+                    state = if (sync.phase == "downloading") {
+                        SyncTaskState.Downloading
+                    } else {
+                        SyncTaskState.Verifying
+                    },
+                    receivedBytes = sync.receivedBytes,
+                    totalBytes = sync.totalBytes,
+                    url = sync.url,
+                    requestedAt = now,
+                    lastProgressAt = now,
+                    updatedAt = now,
+                )
+            }
+            return list
+        }
+
+        val task = list[index]
+        val updated = when (sync.phase) {
+            "downloading" -> {
+                // The user paused locally: a late push from an earlier request
+                // must not silently restart the download.
+                if (task.userPaused && task.state == SyncTaskState.Paused) {
+                    task
+                } else {
+                    val dt = now - task.lastProgressAt
+                    val delta = sync.receivedBytes - task.receivedBytes
+                    val instant = if (dt in 200..5_000 && delta > 0) {
+                        delta * 1000.0 / dt
+                    } else {
+                        0.0
+                    }
+                    val speed = when {
+                        instant <= 0.0 -> task.speedBps
+                        task.speedBps <= 0.0 -> instant
+                        else -> task.speedBps * 0.6 + instant * 0.4
+                    }
+                    task.copy(
+                        state = SyncTaskState.Downloading,
                         receivedBytes = sync.receivedBytes,
-                        totalBytes = sync.totalBytes,
-                        url = sync.url,
-                        requestedAt = now,
-                        lastProgressAt = now,
+                        totalBytes = if (sync.totalBytes > 0) sync.totalBytes else task.totalBytes,
+                        speedBps = speed,
+                        lastProgressAt = if (delta > 0) now else task.lastProgressAt,
+                        error = "",
                         updatedAt = now,
                     )
-                } else {
-                    list
                 }
-            } else {
-                val task = list[index]
-                val updated = when (sync.phase) {
-                    "downloading" -> {
-                        val dt = now - task.lastProgressAt
-                        val delta = sync.receivedBytes - task.receivedBytes
-                        val instant = if (dt in 200..5_000 && delta > 0) {
-                            delta * 1000.0 / dt
-                        } else {
-                            0.0
-                        }
-                        val speed = when {
-                            instant <= 0.0 -> task.speedBps
-                            task.speedBps <= 0.0 -> instant
-                            else -> task.speedBps * 0.6 + instant * 0.4
-                        }
-                        task.copy(
-                            state = SyncTaskState.Downloading,
-                            receivedBytes = sync.receivedBytes,
-                            totalBytes = if (sync.totalBytes > 0) sync.totalBytes else task.totalBytes,
-                            speedBps = speed,
-                            lastProgressAt = if (delta > 0) now else task.lastProgressAt,
-                            error = "",
-                            updatedAt = now,
-                        )
-                    }
-                    "verifying" -> task.copy(
+            }
+            "verifying" -> {
+                if (task.userPaused && task.state == SyncTaskState.Paused) {
+                    task
+                } else {
+                    task.copy(
                         state = SyncTaskState.Verifying,
                         speedBps = 0.0,
                         lastProgressAt = now,
                         error = "",
                         updatedAt = now,
                     )
-                    "done" -> task.copy(
-                        state = SyncTaskState.Done,
-                        receivedBytes = maxOf(task.receivedBytes, sync.receivedBytes),
-                        totalBytes = if (sync.totalBytes > 0) sync.totalBytes else task.totalBytes,
+                }
+            }
+            "done" -> task.copy(
+                state = SyncTaskState.Done,
+                receivedBytes = maxOf(task.receivedBytes, sync.receivedBytes),
+                totalBytes = if (sync.totalBytes > 0) sync.totalBytes else task.totalBytes,
+                speedBps = 0.0,
+                error = "",
+                updatedAt = now,
+            )
+            "failed" -> {
+                when {
+                    sync.error == "cancelled" && task.userPaused -> task.copy(
+                        state = SyncTaskState.Paused,
+                        speedBps = 0.0,
+                        updatedAt = now,
+                    )
+                    sync.error == "cancelled" -> task.copy(
+                        // Session dropped or router restarted: resume from the
+                        // `.part` file automatically once back online.
+                        state = SyncTaskState.Queued,
                         speedBps = 0.0,
                         error = "",
                         updatedAt = now,
                     )
-                    "failed" -> {
-                        if (sync.error == "cancelled" && task.userPaused) {
-                            task.copy(
-                                state = SyncTaskState.Paused,
-                                speedBps = 0.0,
-                                updatedAt = now,
-                            )
-                        } else {
-                            task.copy(
-                                state = SyncTaskState.Failed,
-                                speedBps = 0.0,
-                                error = sync.error.ifEmpty { "同步失败" },
-                                updatedAt = now,
-                            )
-                        }
-                    }
-                    else -> task
+                    else -> task.copy(
+                        state = SyncTaskState.Failed,
+                        speedBps = 0.0,
+                        error = sync.error.ifEmpty { "同步失败" },
+                        updatedAt = now,
+                    )
                 }
-                // Frames that do not carry a URL (e.g. a router disconnect)
-                // keep the last one the worker reported.
-                val next = updated.copy(url = sync.url.ifEmpty { task.url })
-                list.toMutableList().apply { this[index] = next }
             }
+            else -> task
         }
+        if (updated == task) return list
+        // Frames that do not carry a URL (e.g. a router disconnect) keep the
+        // last one the worker reported.
+        val next = updated.copy(url = sync.url.ifEmpty { task.url })
+        return list.toMutableList().apply { this[index] = next }
     }
 
     /** Marks downloads that stopped sending progress as failed. */
     fun tick(context: Context) {
         val now = System.currentTimeMillis()
+        update(context) { list -> tickList(list, now) }
+    }
+
+    internal fun tickList(list: List<SyncTask>, now: Long): List<SyncTask> = list.map {
+        val lastProgress = maxOf(it.requestedAt, it.lastProgressAt)
+        when {
+            (it.state == SyncTaskState.Downloading || it.state == SyncTaskState.Verifying) &&
+                now - lastProgress > STALL_TIMEOUT_MS -> {
+                it.copy(
+                    state = SyncTaskState.Failed,
+                    speedBps = 0.0,
+                    error = "长时间没有收到进度，可能断网或路由端已取消该同步（重试会断点续传）",
+                    updatedAt = now,
+                )
+            }
+            it.state == SyncTaskState.WaitingPc &&
+                now - lastProgress > PC_WAIT_TIMEOUT_MS -> {
+                it.copy(
+                    state = SyncTaskState.Failed,
+                    speedBps = 0.0,
+                    error = "等待电脑端下发超时，请检查路由端下载状态后重试",
+                    updatedAt = now,
+                )
+            }
+            else -> it
+        }
+    }
+
+    /**
+     * Overlays PC download progress/failures reported in `RepoModels` onto the
+     * queue, so a `ModelWanted` task waiting on the PC shows live progress and
+     * fails with the PC's real error reason instead of a blind timeout.
+     */
+    fun mergePcState(
+        context: Context,
+        models: List<RepoModelInfo>?,
+        repoError: String = "",
+    ) {
+        val now = System.currentTimeMillis()
         update(context) { list ->
-            list.map {
-                if (it.state == SyncTaskState.Downloading &&
-                    now - maxOf(it.requestedAt, it.lastProgressAt) > STALL_TIMEOUT_MS
-                ) {
-                    it.copy(
-                        state = SyncTaskState.Failed,
-                        speedBps = 0.0,
-                        error = "长时间没有收到进度，路由端可能已取消该同步",
-                        updatedAt = now,
-                    )
+            mergePcStateList(list, models, repoError, now)
+        }
+    }
+
+    internal fun mergePcStateList(
+        list: List<SyncTask>,
+        models: List<RepoModelInfo>?,
+        repoError: String,
+        now: Long,
+    ): List<SyncTask> = list.map { task ->
+        val pc = models?.firstOrNull { it.id == task.modelId }
+        val withBytes = if (pc != null && pc.pcReceivedBytes > 0) {
+            task.copy(pcReceivedBytes = pc.pcReceivedBytes)
+        } else {
+            task
+        }
+        if (task.state != SyncTaskState.WaitingPc) {
+            withBytes
+        } else when {
+            pc?.downloadState == "failed" -> withBytes.copy(
+                state = SyncTaskState.Failed,
+                speedBps = 0.0,
+                error = "电脑端下载失败：${pc.downloadError.ifEmpty { "未知原因" }}",
+                updatedAt = now,
+            )
+            pc != null && (pc.downloaded || pc.downloadState in PC_ACTIVE_STATES) -> {
+                if (now - withBytes.lastProgressAt >= 10_000L) {
+                    withBytes.copy(lastProgressAt = now)
                 } else {
-                    it
+                    withBytes
                 }
             }
+            repoError.isNotEmpty() -> withBytes.copy(
+                state = SyncTaskState.Failed,
+                speedBps = 0.0,
+                error = repoError,
+                updatedAt = now,
+            )
+            else -> withBytes
         }
     }
 
     /** Next task the service should request, honoring the queue and hold. */
-    fun nextQueued(now: Long = System.currentTimeMillis()): SyncTask? {
-        if (now < holdUntil) return null
-        val list = _tasks.value
-        if (list.any { it.active }) return null
+    fun nextQueued(now: Long = System.currentTimeMillis()): SyncTask? =
+        nextQueuedFrom(_tasks.value, holdUntil, now)
+
+    internal fun nextQueuedFrom(
+        list: List<SyncTask>,
+        holdUntilMs: Long,
+        now: Long,
+    ): SyncTask? {
+        if (now < holdUntilMs) return null
+        if (list.any { it.inFlight }) return null
         return list.firstOrNull { it.state == SyncTaskState.Queued }
     }
 
-    fun queuedCount(): Int = _tasks.value.count {
-        it.state == SyncTaskState.Queued || it.state == SyncTaskState.Downloading || it.state == SyncTaskState.Verifying
-    }
+    fun queuedCount(): Int = _tasks.value.count { it.waiting }
 
     private fun update(
         context: Context,
@@ -420,6 +539,7 @@ object SyncTasks {
                             requestedAt = obj.optLong("requested_at"),
                             lastProgressAt = obj.optLong("last_progress_at"),
                             updatedAt = obj.optLong("updated_at"),
+                            pcReceivedBytes = obj.optLong("pc_received_bytes"),
                         ),
                     )
                 }
@@ -439,5 +559,6 @@ object SyncTasks {
         put("requested_at", requestedAt)
         put("last_progress_at", lastProgressAt)
         put("updated_at", updatedAt)
+        put("pc_received_bytes", pcReceivedBytes)
     }
 }

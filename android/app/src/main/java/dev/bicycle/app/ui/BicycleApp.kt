@@ -81,7 +81,6 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.bicycle.app.core.ThemeMode
 import dev.bicycle.app.state.AppLog
-import dev.bicycle.app.state.SyncTaskState
 import dev.bicycle.app.state.SyncTasks
 import dev.bicycle.app.state.WorkerState
 import dev.bicycle.app.ui.components.BicycleAppBadge
@@ -465,7 +464,7 @@ fun BicycleApp(
 @Composable
 private fun SyncTasksAction(onClick: () -> Unit, modifier: Modifier = Modifier) {
     val tasks by SyncTasks.tasks.collectAsStateWithLifecycle()
-    val activeCount = tasks.count { it.active || it.state == SyncTaskState.Queued }
+    val activeCount = tasks.count { it.waiting }
     IconButton(onClick = onClick, modifier = modifier) {
         BadgedBox(
             badge = {

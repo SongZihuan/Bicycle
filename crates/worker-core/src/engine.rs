@@ -12,8 +12,8 @@ use std::{
 };
 
 use bicycle_protocol::{
-    config::LoadConfig,
-    v1::{ChatMessage, FinishReason, SamplingParams},
+    config::{KvType, LoadConfig},
+    v1::{ChatMessage, FinishReason, InferenceParams, SamplingParams},
 };
 
 /// One decoded token.
@@ -153,6 +153,15 @@ pub trait Engine: Send {
     /// restoring after a `:llm` restart). Engines that only load through this
     /// trait do not need to override it.
     fn sync_external_model(&mut self, _active_model: Option<String>) {}
+
+    /// Inference parameters actually applied by the last successful load.
+    ///
+    /// `StatusSink` reads this after a load/switch succeeds so the router gets
+    /// the real launch parameters in `DeviceStatus.engine_params`, not just the
+    /// values the router requested. Default: engine cannot introspect them.
+    fn resolved_params(&self) -> Option<InferenceParams> {
+        None
+    }
 }
 
 /// Deterministic engine for desktop tests: emits a fixed reply.
@@ -239,6 +248,37 @@ impl Engine for MockEngine {
         self.loaded = Some(model_id.to_owned());
         *self.last_load.lock().expect("last load poisoned") = config.clone();
         Ok(())
+    }
+
+    fn resolved_params(&self) -> Option<InferenceParams> {
+        self.loaded.as_ref()?;
+        let config = self.last_load.lock().expect("last load poisoned");
+        let kv_type = match config.kv_type {
+            KvType::Unspecified => "",
+            KvType::F16 => "f16",
+            KvType::Q8_0 => "q8_0",
+            KvType::Q4_0 => "q4_0",
+        };
+        let load_mode = if config.use_mlock && config.use_mmap {
+            "mmap_mlock"
+        } else if config.use_mlock {
+            "mlock"
+        } else if config.use_mmap {
+            "mmap"
+        } else {
+            "auto"
+        };
+        Some(InferenceParams {
+            n_ctx: config.n_ctx,
+            n_threads: config.n_threads,
+            n_threads_batch: config.n_threads,
+            kv_type: kv_type.to_owned(),
+            load_mode: load_mode.to_owned(),
+            n_gpu_layers: config.n_gpu_layers,
+            n_batch: 512,
+            n_ubatch: 128,
+            auto_tune: config.n_threads == 0,
+        })
     }
 
     fn unload(&mut self) {

@@ -29,8 +29,8 @@ use bicycle_worker_core::{
     engine::MockEngine,
     session::{Session, SessionConfig},
 };
-use sha2::Digest as _;
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_stream::wrappers::TcpListenerStream;
 use tower::ServiceExt as _;
@@ -392,6 +392,7 @@ async fn phone_lists_repo_and_pulls_a_model() {
             downloads: downloads.clone(),
             advertise_host: "127.0.0.1".into(),
             port: config.port,
+            queue: Default::default(),
         });
     let connections = link.connections.clone();
 

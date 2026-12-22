@@ -151,6 +151,7 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
         downloads: downloads.clone(),
         advertise_host,
         port: config.port,
+        queue: Default::default(),
     };
     let worker_link = WorkerLink::new(pairing.clone(), registry.clone(), scheduler.clone())
         .with_model_pull(model_pull)

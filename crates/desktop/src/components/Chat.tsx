@@ -113,7 +113,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   const [copied, setCopied] = useState<number | null>(null);
   /** Device and model the router placed the running turn on. */
   const [placement, setPlacement] = useState<{ device: string; model: string } | null>(null);
-  /** Per-turn sampling overrides; empty fields use the router defaults. */
+  /** Per-turn sampling overrides; empty fields use the device-reported defaults. */
   const [generation, setGeneration] = useState<GenerationSettings>({});
   const [showGeneration, setShowGeneration] = useState(false);
   /** Open `@` picker: token span in the input, filter text and highlighted row. */
@@ -157,6 +157,20 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   // -------------------------------------------------------------- derived
 
   const onlineWorkers = useMemo(() => workers.filter((w) => w.online), [workers]);
+
+  /** Default sampling reported by the device most likely to serve this turn. */
+  const targetSamplingDefaults = useMemo(() => {
+    const withDefaults = onlineWorkers.filter((w) => w.default_sampling !== null);
+    const capable = withDefaults.filter(
+      (w) => !model || w.active_model === model || w.installed_models.includes(model)
+    );
+    const pool = capable.length > 0 ? capable : withDefaults;
+    const preferred =
+      pool.find((w) => placement && w.device_id === placement.device) ??
+      pool.find((w) => model && w.active_model === model) ??
+      pool[0];
+    return preferred?.default_sampling ?? undefined;
+  }, [onlineWorkers, model, placement]);
 
   /** Workspace directory of the open session (or of the draft). */
   const workspace =
@@ -982,7 +996,11 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
             disabled={streaming || !model}
           />
           {showGeneration && !streaming && (
-            <GenerationPanel settings={generation} onChange={setGeneration} />
+            <GenerationPanel
+              settings={generation}
+              defaults={targetSamplingDefaults}
+              onChange={setGeneration}
+            />
           )}
           <div className="composer-foot">
             <div className="composer-left">
@@ -1073,7 +1091,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                 className={`ghost small composer-settings ${Object.keys(generation).length > 0 ? "on" : ""}`}
                 onClick={() => setShowGeneration((value) => !value)}
                 disabled={streaming}
-                title="生成参数：温度、max tokens 等（留空使用路由端默认值）"
+                title="生成参数：温度、max tokens 等（留空使用设备上报的默认值）"
               >
                 <Icon name="gauge" size={13} />
                 参数

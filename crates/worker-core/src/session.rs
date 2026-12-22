@@ -9,11 +9,12 @@ use std::{
 };
 
 use bicycle_protocol::{
-    config::{KvType, LoadConfig},
+    config::{KvType, LoadConfig, SamplingParams},
     session::DedupeWindow,
     v1::{
         Backend, Capabilities, DeviceStatus, Heartbeat, Hello, RepoModels, RouterMessage,
-        WorkerMessage, router_client::RouterClient, router_message, worker_message,
+        SyncPhase, SyncProgress, WorkerMessage, router_client::RouterClient, router_message,
+        worker_message,
     },
     version::PROTOCOL_VERSION,
 };
@@ -32,7 +33,7 @@ use crate::{
     runner::{DispatchError, RunnerHandle},
     status::StatusReporter,
     store::ModelStore,
-    sync::{ProgressSink, SyncContext, run_sync},
+    sync::{ProgressSink, SyncContext, emit_progress_frame, run_sync},
 };
 
 /// Handshake must finish within this window.
@@ -245,6 +246,9 @@ pub struct SessionConfig {
     /// precedence over the model store's last-active model when reported to
     /// the router in `Hello.caps.default_model`.
     pub default_model: String,
+    /// Default sampling parameters reported proactively to the router in
+    /// `Hello.caps.default_sampling` on every connect/reconnect.
+    pub default_sampling: SamplingParams,
     /// Reconnect with exponential backoff when the session drops
     /// (phones should; one-shot desktop tests usually do not).
     pub reconnect: bool,
@@ -285,6 +289,7 @@ impl SessionConfig {
             device_token_file: None,
             quota_bytes: 20 << 30,
             default_model: String::new(),
+            default_sampling: SamplingParams::default(),
             reconnect: false,
             battery_percent: 100,
             temp_c: 30.0,
@@ -352,6 +357,9 @@ pub struct Session {
     dedupe: DedupeWindow,
     /// Cancellation tokens of in-flight syncs, keyed by request id.
     sync_cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Spawned sync task handles, tracked so a session stop or reconnect waits
+    /// for `.part` writers to exit instead of leaving them behind.
+    sync_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// Model id of the sync task in flight; only one sync runs at a time
     /// (one `.part` writer per model file, per the protocol design).
     pub syncing: Arc<Mutex<Option<String>>>,
@@ -437,6 +445,7 @@ impl Session {
             installed,
             dedupe: DedupeWindow::new(DEDUPE_CAPACITY, DEDUPE_TTL),
             sync_cancels: Arc::new(Mutex::new(HashMap::new())),
+            sync_tasks: Arc::new(Mutex::new(Vec::new())),
             syncing,
             link,
             repo_models: RepoModelsState::default(),
@@ -566,7 +575,8 @@ impl Session {
         let result = self.dispatch_loop(&mut inbound, &out_tx).await;
         self.link.disconnected();
         // The router can no longer cancel these: stop the downloads instead
-        // of leaving orphan tasks writing into `.part` files.
+        // of leaving orphan tasks writing into `.part` files, and wait for
+        // them to release their files before reconnecting.
         for cancel in self
             .sync_cancels
             .lock()
@@ -575,6 +585,7 @@ impl Session {
         {
             cancel.cancel();
         }
+        self.drain_sync_tasks().await;
         heartbeat.abort();
         result
     }
@@ -815,28 +826,44 @@ impl Session {
                         self.remember_default_model(&model_id);
                     }
                 }
-                Some(router_message::Body::Sync(request)) => match &self.store {
-                    Some(store) => {
-                        let model_id = request
-                            .model
-                            .as_ref()
-                            .map(|model| model.id.clone())
-                            .unwrap_or_default();
-                        let busy = self
-                            .syncing
-                            .lock()
-                            .expect("syncing model poisoned")
-                            .is_some();
-                        if busy {
-                            send_error(
+                Some(router_message::Body::Sync(request)) => {
+                    let model_id = request
+                        .model
+                        .as_ref()
+                        .map(|model| model.id.clone())
+                        .unwrap_or_default();
+                    let size = request.model.as_ref().map(|m| m.size_bytes).unwrap_or(0);
+                    let url = request.download_url.clone();
+                    let running = self.syncing.lock().expect("syncing model poisoned").clone();
+                    match (running, &self.store) {
+                        (Some(running_model), _) => {
+                            let message = format!(
+                                "a model sync is already running on this device ({running_model})"
+                            );
+                            reject_sync(
+                                &self.config.sync_progress,
                                 out_tx,
                                 &request_id,
-                                bicycle_protocol::v1::ErrorCode::SyncFailed,
-                                "a model sync is already running",
-                                true,
+                                &model_id,
+                                size,
+                                &url,
+                                message,
                             )
                             .await;
-                        } else {
+                        }
+                        (None, None) => {
+                            reject_sync(
+                                &self.config.sync_progress,
+                                out_tx,
+                                &request_id,
+                                &model_id,
+                                size,
+                                &url,
+                                "this worker has no model store; sync is not available".into(),
+                            )
+                            .await;
+                        }
+                        (None, Some(store)) => {
                             *self.syncing.lock().expect("syncing model poisoned") =
                                 Some(model_id.clone());
                             let cancel = CancellationToken::new();
@@ -855,7 +882,7 @@ impl Session {
                             let base_status = self.device_status();
                             let reporter = status.clone();
                             let id = request_id.clone();
-                            tokio::spawn(async move {
+                            let handle = tokio::spawn(async move {
                                 run_sync(id.clone(), request, sync_ctx, cancel, base_status).await;
                                 cancels.lock().expect("sync cancels poisoned").remove(&id);
                                 *syncing.lock().expect("syncing model poisoned") = None;
@@ -864,19 +891,15 @@ impl Session {
                                 // captured before the download.
                                 reporter.publish(true);
                             });
+                            {
+                                let mut tasks =
+                                    self.sync_tasks.lock().expect("sync tasks poisoned");
+                                tasks.retain(|handle| !handle.is_finished());
+                                tasks.push(handle);
+                            }
                         }
                     }
-                    None => {
-                        send_error(
-                            out_tx,
-                            &request_id,
-                            bicycle_protocol::v1::ErrorCode::Protocol,
-                            "this worker has no model store; sync is not available",
-                            false,
-                        )
-                        .await;
-                    }
-                },
+                }
                 Some(router_message::Body::DeleteModel(request)) => {
                     match self.model_admin.delete_model(&request.model_id).await {
                         Ok(()) => status.publish(true),
@@ -990,12 +1013,87 @@ impl Session {
             cpu_abi: device.cpu_abi.clone(),
             default_model: self.default_model(),
             supports_embeddings: self.runner.supports_embed(),
+            default_sampling: Some({
+                let s = &self.config.default_sampling;
+                bicycle_protocol::v1::SamplingParams {
+                    temperature: s.temperature,
+                    top_p: s.top_p,
+                    top_k: s.top_k,
+                    repeat_penalty: s.repeat_penalty,
+                    seed: s.seed.unwrap_or(0),
+                    max_tokens: s.max_tokens,
+                }
+            }),
         }
     }
 
     pub fn device_status(&self) -> DeviceStatus {
         self.status.device_status()
     }
+
+    /// Cancelled sync tasks finish `fail_sync` bookkeeping and release `.part`
+    /// handles; wait (bounded) for them before a reconnect starts new ones.
+    async fn drain_sync_tasks(&self) {
+        let handles = {
+            let mut tasks = self.sync_tasks.lock().expect("sync tasks poisoned");
+            std::mem::take(&mut *tasks)
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Covers `task.abort()` from the platform worker handle, where the
+        // code after `dispatch_loop` never runs: without this, detached
+        // `run_sync` tasks keep writing into `.part` files for a new handle.
+        for cancel in self
+            .sync_cancels
+            .lock()
+            .expect("sync cancels poisoned")
+            .values()
+        {
+            cancel.cancel();
+        }
+    }
+}
+
+/// Reject a `SyncRequest` with a terminal `SyncProgress` (rather than only an
+/// opaque `Error`), so both the router and local UI listeners see the failure.
+#[allow(clippy::too_many_arguments)]
+async fn reject_sync(
+    sink: &ProgressSink,
+    out_tx: &mpsc::Sender<WorkerMessage>,
+    request_id: &str,
+    model_id: &str,
+    size: u64,
+    url: &str,
+    message: String,
+) {
+    tracing::warn!(model = %model_id, error = %message, "rejected SyncRequest");
+    emit_progress_frame(
+        sink,
+        out_tx,
+        request_id,
+        SyncProgress {
+            model_id: model_id.to_owned(),
+            received_bytes: 0,
+            total_bytes: size,
+            phase: SyncPhase::Failed as i32,
+            error: message,
+            evicted_models: Vec::new(),
+            url: url.to_owned(),
+        },
+    )
+    .await;
 }
 
 async fn send_dispatch_error(
@@ -1324,6 +1422,8 @@ mod tests {
             std::env::temp_dir().join(format!("bicycle-default-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = ModelStore::open(dir.clone(), 1 << 30).unwrap();
+        std::fs::create_dir_all(dir.join("m1")).unwrap();
+        std::fs::write(dir.join("m1/model.gguf"), b"0123456789").unwrap();
         store.begin_sync("m1", 10, 1).unwrap();
         store.finish_sync("m1", 1).unwrap();
         if let Some(id) = active {
@@ -1340,6 +1440,44 @@ mod tests {
         config.model_dir = dir.clone();
         let session = Session::new(config, Box::new(crate::engine::MockEngine::default()));
         assert_eq!(session.capabilities().default_model, "m1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn capabilities_report_default_sampling_proactively() {
+        let dir = store_with_model("sampling", None);
+        let mut config = SessionConfig::new("http://127.0.0.1:1", "phone-1", "", "Pixel");
+        config.model_dir = dir.clone();
+        config.default_sampling = SamplingParams {
+            temperature: 0.85,
+            top_p: 0.9,
+            top_k: 32,
+            repeat_penalty: 1.05,
+            max_tokens: 2048,
+            seed: Some(42),
+        };
+        let session = Session::new(config, Box::new(crate::engine::MockEngine::default()));
+        let reported = session.capabilities().default_sampling.unwrap();
+        assert_eq!(reported.temperature, 0.85);
+        assert_eq!(reported.top_p, 0.9);
+        assert_eq!(reported.top_k, 32);
+        assert_eq!(reported.repeat_penalty, 1.05);
+        assert_eq!(reported.max_tokens, 2048);
+        assert_eq!(reported.seed, 42);
+
+        // None seed maps to proto 0 (fresh random seed per request).
+        let mut default_config = SessionConfig::new("http://127.0.0.1:1", "phone-1", "", "Pixel");
+        default_config.model_dir = dir.clone();
+        let default_session = Session::new(
+            default_config,
+            Box::new(crate::engine::MockEngine::default()),
+        );
+        let default_reported = default_session.capabilities().default_sampling.unwrap();
+        assert_eq!(default_reported.seed, 0);
+        assert_eq!(
+            default_reported.temperature,
+            bicycle_protocol::config::SamplingParams::default().temperature
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1469,8 +1607,7 @@ mod tests {
     #[tokio::test]
     async fn local_delete_removes_files_record_and_installed_entry() {
         let dir = store_with_model("local-delete", None);
-        std::fs::create_dir_all(dir.join("m1")).unwrap();
-        std::fs::write(dir.join("m1").join("model.gguf"), b"weights").unwrap();
+        assert!(dir.join("m1").join("model.gguf").is_file());
         let mut config = SessionConfig::new("http://127.0.0.1:1", "phone-1", "", "Pixel");
         config.model_dir = dir.clone();
         let mut session = Session::new(config, Box::new(crate::engine::MockEngine::default()));

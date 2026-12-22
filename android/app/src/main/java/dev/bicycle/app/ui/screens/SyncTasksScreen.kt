@@ -88,7 +88,7 @@ private fun copyToClipboard(context: Context, label: String, text: String) {
 }
 
 private fun SyncTaskState.tone(): Tone = when (this) {
-    SyncTaskState.Queued, SyncTaskState.Downloading -> Tone.Brand
+    SyncTaskState.Queued, SyncTaskState.WaitingPc, SyncTaskState.Downloading -> Tone.Brand
     SyncTaskState.Verifying -> Tone.Warn
     SyncTaskState.Paused -> Tone.Neutral
     SyncTaskState.Done -> Tone.Ok
@@ -109,10 +109,11 @@ fun SyncTasksSummaryCard(
     if (tasks.isEmpty()) return
     val tokens = BicycleThemeTokens.colors
     val active = tasks.firstOrNull { it.active }
+        ?: tasks.firstOrNull { it.state == SyncTaskState.WaitingPc }
         ?: tasks.firstOrNull { it.state == SyncTaskState.Queued }
         ?: tasks.firstOrNull { it.state == SyncTaskState.Paused }
         ?: tasks.first()
-    val waiting = tasks.count { it.state == SyncTaskState.Queued }
+    val waiting = tasks.count { it.state == SyncTaskState.Queued || it.state == SyncTaskState.WaitingPc }
     val paused = tasks.count { it.state == SyncTaskState.Paused }
     val done = tasks.count { it.state == SyncTaskState.Done }
 
@@ -161,6 +162,9 @@ fun SyncTasksSummaryCard(
             buildString {
                 append("${active.percent}%")
                 append(" · ${formatBytes(active.receivedBytes)} / ${formatBytes(active.totalBytes)}")
+                if (active.state == SyncTaskState.WaitingPc && active.pcReceivedBytes > 0) {
+                    append(" · PC 已下载 ${formatBytes(active.pcReceivedBytes)} (${active.pcPercent}%)")
+                }
                 if (active.active) {
                     append(" · ${formatSpeed(active.speedBps)}")
                     formatEta(active.etaSeconds)?.let { append(" · $it") }
@@ -180,7 +184,7 @@ fun SyncTasksSummaryCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             when {
-                active.active || active.state == SyncTaskState.Queued ->
+                active.waiting ->
                     TextButton(
                         onClick = { onPause(active.modelId) },
                         contentPadding = ButtonDefaults.TextButtonWithIconContentPadding,
@@ -232,7 +236,7 @@ fun SyncTasksScreen(
     modifier: Modifier = Modifier,
 ) {
     val tokens = BicycleThemeTokens.colors
-    val activeOrQueued = tasks.filter { it.active || it.state == SyncTaskState.Queued }
+    val activeOrQueued = tasks.filter { it.waiting }
     val resumable = tasks.filter { it.state == SyncTaskState.Paused || it.state == SyncTaskState.Failed }
     val finished = tasks.count { it.state == SyncTaskState.Done || it.state == SyncTaskState.Failed }
 
@@ -409,6 +413,9 @@ private fun SyncTaskCard(
                     buildString {
                         append("${task.percent}%")
                         append(" · ${formatBytes(task.receivedBytes)} / ${formatBytes(task.totalBytes)}")
+                        if (task.state == SyncTaskState.WaitingPc && task.pcReceivedBytes > 0) {
+                            append(" · PC 已下载 ${formatBytes(task.pcReceivedBytes)}")
+                        }
                     },
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -480,7 +487,7 @@ private fun SyncTaskCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 when {
-                    task.active || task.state == SyncTaskState.Queued -> OutlinedButton(
+                    task.waiting -> OutlinedButton(
                         onClick = onPause,
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),

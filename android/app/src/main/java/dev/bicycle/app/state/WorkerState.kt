@@ -58,6 +58,10 @@ data class RepoModelInfo(
     val downloadState: String,
     val downloadError: String,
     val sources: List<ModelSourceInfo> = emptyList(),
+    val file: String = "",
+    val sha256: String = "",
+    /** Bytes the PC downloader has fetched so far for this model. */
+    val pcReceivedBytes: Long = 0L,
 )
 
 /** Router repository listing plus the error it carried (empty on success). */

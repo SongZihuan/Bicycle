@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use bicycle_protocol::{state::DiskState, v1::ErrorCode};
+use bicycle_protocol::v1::ErrorCode;
 
 use super::{runner::RunnerHandle, status::StatusReporter, store::ModelStore};
 
@@ -67,13 +67,15 @@ impl ModelAdmin {
         if self.runner.status().active_model.as_deref() == Some(model_id) {
             return Err(DeleteModelError::Active);
         }
-        let syncing = self.syncing.lock().expect("syncing model poisoned").clone();
-        if syncing.as_deref() == Some(model_id)
-            || store
-                .lock()
-                .expect("model store poisoned")
-                .get(model_id)
-                .is_some_and(|record| record.state == DiskState::Syncing)
+        // The in-memory `syncing` marker is the authoritative one: a stale
+        // `Syncing` record in state.json (or a record between begin_sync and
+        // disk write) must not block deleting an interrupted download.
+        if self
+            .syncing
+            .lock()
+            .expect("syncing model poisoned")
+            .as_deref()
+            == Some(model_id)
         {
             return Err(DeleteModelError::Syncing);
         }

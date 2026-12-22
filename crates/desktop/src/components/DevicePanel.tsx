@@ -152,6 +152,37 @@ export function DevicePanel({
               </button>
             )}
           </div>
+          {worker.active_model && (
+            <div className="device-params">
+              {worker.engine_params ? (
+                <>
+                  <span>ctx {worker.engine_params.n_ctx || worker.n_ctx}</span>
+                  <span>
+                    线程 {worker.engine_params.n_threads} / 批{" "}
+                    {worker.engine_params.n_threads_batch}
+                  </span>
+                  {worker.engine_params.kv_type && (
+                    <span>KV {worker.engine_params.kv_type}</span>
+                  )}
+                  {worker.engine_params.load_mode && (
+                    <span>{worker.engine_params.load_mode}</span>
+                  )}
+                  <span>
+                    batch {worker.engine_params.n_batch}/
+                    {worker.engine_params.n_ubatch}
+                  </span>
+                  {worker.engine_params.n_gpu_layers > 0 && (
+                    <span>GPU {worker.engine_params.n_gpu_layers} 层</span>
+                  )}
+                  <span>
+                    {worker.engine_params.auto_tune ? "自动调优" : "手动参数"}
+                  </span>
+                </>
+              ) : (
+                <span>设备尚未上报启动参数（需更新手机端版本）</span>
+              )}
+            </div>
+          )}
           <div className="device-row">
             <select
               value={selected}

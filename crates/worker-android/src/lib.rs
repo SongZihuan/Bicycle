@@ -50,8 +50,11 @@ pub struct Running {
     pub task: tokio::task::JoinHandle<()>,
     endpoint: String,
     device_id: String,
-    /// Latest model-sync progress, polled by `status()`.
+    /// Latest model-sync progress, polled by `status()` (notification bar).
     sync: Arc<Mutex<Option<SyncProgress>>>,
+    /// Every `SyncProgress` frame since the last `status()` poll, so a fast
+    /// terminal frame or a second model's failure is never lost between ticks.
+    sync_events: Arc<Mutex<Vec<SyncProgress>>>,
     /// Latest repository listing pushed by the router.
     repo: RepoModelsState,
     /// Queue of frames from the UI (repository listing, `ModelWanted`).
@@ -340,6 +343,9 @@ struct HandleStatus {
     /// Latest model-sync progress; absent until the router pushes a model.
     #[serde(skip_serializing_if = "Option::is_none")]
     sync: Option<SyncStatus>,
+    /// Ordered progress events since the last status poll.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sync_events: Vec<SyncStatus>,
     /// Latest repository listing; absent until the UI asks for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<RepoStatus>,
@@ -366,6 +372,9 @@ struct RepoModelStatus {
     download_error: String,
     /// Manifest sources the PC can fetch the weights from, by priority.
     sources: Vec<ModelSourceStatus>,
+    file: String,
+    sha256: String,
+    pc_received_bytes: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -401,6 +410,9 @@ impl RepoStatus {
                             priority: source.priority,
                         })
                         .collect(),
+                    file: model.file.clone(),
+                    sha256: model.sha256.clone(),
+                    pc_received_bytes: model.pc_received_bytes,
                 })
                 .collect(),
             error: repo.error.clone(),
@@ -511,10 +523,19 @@ fn start_with_engine(json: &str, engine: Option<Box<dyn Engine>>) -> Result<i64,
     // Model downloads run on the Rust side; mirror their progress so the
     // foreground notification can show a progress bar.
     let sync_state: Arc<Mutex<Option<SyncProgress>>> = Arc::new(Mutex::new(None));
+    let sync_events: Arc<Mutex<Vec<SyncProgress>>> = Arc::new(Mutex::new(Vec::new()));
     session_config.sync_progress = {
         let state = sync_state.clone();
+        let events = sync_events.clone();
         ProgressSink::new(move |progress| {
             *state.lock().expect("sync state poisoned") = Some(progress.clone());
+            let mut buf = events.lock().expect("sync events poisoned");
+            // Bound memory when the UI stops polling; terminal frames matter
+            // most, so drop the oldest on overflow.
+            if buf.len() >= 256 {
+                buf.drain(..64);
+            }
+            buf.push(progress.clone());
         })
     };
     let session = Session::new(session_config, engine);
@@ -543,6 +564,7 @@ fn start_with_engine(json: &str, engine: Option<Box<dyn Engine>>) -> Result<i64,
             endpoint,
             device_id,
             sync: sync_state,
+            sync_events,
             repo,
             commands,
             link,
@@ -686,6 +708,12 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_status(
                         .expect("sync state poisoned")
                         .as_ref()
                         .map(SyncStatus::from_progress),
+                    sync_events: std::mem::take(
+                        &mut *running.sync_events.lock().expect("sync events poisoned"),
+                    )
+                    .iter()
+                    .map(SyncStatus::from_progress)
+                    .collect(),
                     repo: running.repo.get().as_ref().map(RepoStatus::from_models),
                 }
             }
@@ -698,6 +726,7 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_status(
                 endpoint: None,
                 device_id: None,
                 sync: None,
+                sync_events: Vec::new(),
                 repo: None,
             },
         }
@@ -740,7 +769,7 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_updateFacts(
 
 /// Parses the `resolvedConfig()` JSON from the `:llm` engine into
 /// `InferenceParams`. Returns `None` for empty or invalid JSON.
-fn parse_inference_params(json: &str) -> Option<InferenceParams> {
+pub(crate) fn parse_inference_params(json: &str) -> Option<InferenceParams> {
     if json.trim().is_empty() {
         return None;
     }
@@ -748,7 +777,12 @@ fn parse_inference_params(json: &str) -> Option<InferenceParams> {
     if !value.is_object() {
         return None;
     }
-    let u32_field = |key: &str| value[key].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+    let u32_field = |key: &str| {
+        value[key]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
+    };
     Some(InferenceParams {
         n_ctx: u32_field("n_ctx"),
         n_threads: u32_field("n_threads"),
@@ -776,7 +810,10 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_reportEngineState(
     model_id: JString,
     engine_config_json: JString,
 ) {
-    let model_id: String = env.get_string(&model_id).map(Into::into).unwrap_or_default();
+    let model_id: String = env
+        .get_string(&model_id)
+        .map(Into::into)
+        .unwrap_or_default();
     let config_json: String = env
         .get_string(&engine_config_json)
         .map(Into::into)
@@ -812,30 +849,36 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_listRepoModels(
     }
 }
 
-/// `wantModel(handle: Long, modelId: String)` - ask the router to sync a model.
+/// `wantModel(handle: Long, modelId: String): Int` - 1 when `ModelWanted` was
+/// queued to the session channel, 0 when the handle is gone or the queue is full
+/// (the caller keeps the task queued and retries rather than losing it).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_bicycle_app_NativeWorker_wantModel(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
     model_id: JString,
-) {
+) -> jint {
     let model_id: String = match env.get_string(&model_id) {
         Ok(value) => value.into(),
-        Err(_) => return,
+        Err(_) => return 0,
     };
     if model_id.trim().is_empty() {
-        return;
+        return 0;
     }
     let handles = HANDLES.lock().expect("handles poisoned");
     if let Some(running) = handles.get(&handle) {
-        let _ =
-            running
-                .commands
-                .try_send(WorkerMessage::session(worker_message::Body::ModelWanted(
-                    ModelWanted { model_id },
-                )));
+        let msg =
+            WorkerMessage::session(worker_message::Body::ModelWanted(ModelWanted { model_id }));
+        return match running.commands.try_send(msg) {
+            Ok(()) => 1,
+            Err(err) => {
+                tracing::warn!(%err, "could not enqueue ModelWanted");
+                0
+            }
+        };
     }
+    0
 }
 
 /// `cancelSync(handle: Long): String` - pause the in-flight model sync.
@@ -1078,6 +1121,9 @@ mod tests {
                     url: "https://example.com/m1.gguf".into(),
                     priority: 1,
                 }],
+                file: "m1.gguf".into(),
+                sha256: String::new(),
+                pc_received_bytes: 0,
             }],
             error: String::new(),
         };

@@ -70,7 +70,15 @@ async fn list_repo_models(State(state): State<AppState>, headers: HeaderMap) -> 
     if !authorized(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    Json(serde_json::json!({ "models": state.repo.entries() })).into_response()
+    let mut entries = state.repo.entries();
+    for entry in &mut entries {
+        if let Some(job) = state.downloads.get(&entry.manifest.id) {
+            entry.download_state = job.state.as_str().to_owned();
+            entry.download_error = job.error.unwrap_or_default();
+            entry.pc_received_bytes = job.received_bytes;
+        }
+    }
+    Json(serde_json::json!({ "models": entries })).into_response()
 }
 
 /// Serve a model's local logo image (a `logo` that is a file name).

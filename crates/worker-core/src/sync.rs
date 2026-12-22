@@ -6,9 +6,10 @@
 //! (docs/worker-protocol.md §6.2).
 
 use std::{
+    collections::HashSet,
     fmt,
-    path::Path,
-    sync::{Arc, Mutex as StdMutex},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
@@ -132,6 +133,66 @@ fn progress(
     }
 }
 
+/// Active `.part` paths across every session/handle in this process.
+///
+/// `Session::syncing` serializes syncs within one session, but stopping a
+/// worker handle or reconnecting can briefly overlap two sessions; only one
+/// writer may ever hold a given `.part` file (interleaved appends corrupt the
+/// GGUF and skew hash offsets).
+static ACTIVE_PARTS: LazyLock<StdMutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| StdMutex::new(HashSet::new()));
+
+struct PartGuard(PathBuf);
+
+impl PartGuard {
+    /// Wait for an in-flight writer on the same `.part` (e.g. from a session
+    /// that just disconnected and is unwinding) to release it, up to 15s.
+    async fn acquire(part_path: &Path) -> Option<Self> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let inserted = ACTIVE_PARTS
+                .lock()
+                .expect("active parts poisoned")
+                .insert(part_path.to_path_buf());
+            if inserted {
+                return Some(Self(part_path.to_path_buf()));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        ACTIVE_PARTS
+            .lock()
+            .expect("active parts poisoned")
+            .remove(&self.0);
+    }
+}
+
+/// Emit one `SyncProgress` to the local sink and to the router on a request id.
+///
+/// Also used outside [`run_sync`] when a `SyncRequest` is rejected before a
+/// task starts: local UI listeners and the router both learn the failure.
+pub(crate) async fn emit_progress_frame(
+    sink: &ProgressSink,
+    out_tx: &mpsc::Sender<WorkerMessage>,
+    request_id: &str,
+    update: SyncProgress,
+) {
+    sink.emit(&update);
+    let frame = WorkerMessage::event(
+        request_id.to_owned(),
+        1,
+        worker_message::Body::SyncProgress(update),
+    );
+    let _ = out_tx.send(frame).await;
+}
+
 /// Run one sync request to completion, reporting `SyncProgress` frames and
 /// refreshing the router's `DeviceStatus` when models change.
 pub(crate) async fn run_sync(
@@ -141,17 +202,24 @@ pub(crate) async fn run_sync(
     cancel: CancellationToken,
     base_status: DeviceStatus,
 ) {
-    let mut reporter = ProgressReporter::new(&ctx, &request_id);
-    let result = sync_model(&request, &ctx, &cancel, &mut reporter).await;
-
     let model_id = request
         .model
         .as_ref()
         .map(|model| model.id.clone())
         .unwrap_or_default();
     let size = request.model.as_ref().map(|m| m.size_bytes).unwrap_or(0);
+    tracing::info!(
+        model = %model_id,
+        size_bytes = size,
+        url = %request.download_url,
+        "model sync started"
+    );
+    let mut reporter = ProgressReporter::new(&ctx, &request_id);
+    let result = sync_model(&request, &ctx, &cancel, &mut reporter).await;
+
     match result {
         Ok(evicted) => {
+            tracing::info!(model = %model_id, "model sync completed");
             reporter
                 .emit(progress(
                     &model_id,
@@ -177,6 +245,7 @@ pub(crate) async fn run_sync(
                 .await;
         }
         Err(SyncFailure::Cancelled) => {
+            tracing::info!(model = %model_id, "model sync cancelled");
             // Release the record, otherwise state.json keeps it `Syncing`.
             if let Some(model) = &request.model {
                 let mut store = ctx.store.lock().expect("model store poisoned");
@@ -196,6 +265,7 @@ pub(crate) async fn run_sync(
                 .await;
         }
         Err(SyncFailure::Failed(message)) => {
+            tracing::warn!(model = %model_id, error = %message, "model sync failed");
             if let Some(model) = &request.model {
                 let mut store = ctx.store.lock().expect("model store poisoned");
                 store.fail_sync(&model.id);
@@ -250,20 +320,48 @@ async fn sync_model(
     let final_path = dir.join(&model.file);
     let part_path = dir.join(format!("{}{PART_SUFFIX}", model.file));
     let checkpoint_path = dir.join(format!("{}{PART_SUFFIX}{HASH_SUFFIX}", model.file));
+    let _part_guard = PartGuard::acquire(&part_path).await.ok_or_else(|| {
+        failed(format!(
+            "{} is already being downloaded by another task",
+            model.id
+        ))
+    })?;
 
     if final_path.is_file() {
-        // Already installed: refresh bookkeeping and report success.
-        let _ = fs::remove_file(&checkpoint_path).await;
-        let mut store = store.lock().expect("model store poisoned");
-        let _ = store.begin_sync(&model.id, model.size_bytes, now_unix());
-        let _ = store.finish_sync(&model.id, now_unix());
-        persist_store(&store);
-        drop(store);
-        let mut installed = installed.lock().expect("installed models poisoned");
-        if !installed.contains(&model.id) {
-            installed.push(model.id.clone());
+        let size_ok = fs::metadata(&final_path)
+            .await
+            .is_ok_and(|meta| meta.len() == model.size_bytes);
+        let verified = size_ok
+            && (fs::read_to_string(dir.join(VERIFIED_MARKER))
+                .await
+                .is_ok_and(|marker| marker.trim() == model.sha256)
+                || store
+                    .lock()
+                    .expect("model store poisoned")
+                    .get(&model.id)
+                    .is_some_and(|record| {
+                        record.state == bicycle_protocol::state::DiskState::Present
+                            && record.sha256_verified
+                            && record.size_bytes == model.size_bytes
+                    }));
+        if verified {
+            // Already installed and verified: refresh bookkeeping and succeed.
+            let _ = fs::remove_file(&checkpoint_path).await;
+            let mut store = store.lock().expect("model store poisoned");
+            let _ = store.begin_sync(&model.id, model.size_bytes, now_unix());
+            let _ = store.finish_sync(&model.id, now_unix());
+            persist_store(&store);
+            drop(store);
+            let mut installed = installed.lock().expect("installed models poisoned");
+            if !installed.contains(&model.id) {
+                installed.push(model.id.clone());
+            }
+            return Ok(Vec::new());
         }
-        return Ok(Vec::new());
+        tracing::warn!(
+            model = %model.id,
+            "final model file on disk has wrong size or no verification record; re-downloading"
+        );
     }
 
     // Reserve quota, evicting the least recently used models.
@@ -287,6 +385,16 @@ async fn sync_model(
             .retain(|id| !evicted.contains(id));
     }
 
+    // A `.part` larger than the model came from overlapping or aborted
+    // writers; resuming from that offset only produces HTTP 416, so restart it.
+    let part_oversized = fs::metadata(&part_path)
+        .await
+        .is_ok_and(|meta| meta.len() > model.size_bytes);
+    if part_oversized {
+        let _ = fs::remove_file(&part_path).await;
+        let _ = fs::remove_file(&checkpoint_path).await;
+    }
+
     let (hasher, received) = fetch(
         request,
         model,
@@ -297,6 +405,10 @@ async fn sync_model(
     )
     .await?;
     if received != model.size_bytes {
+        if received > model.size_bytes {
+            let _ = fs::remove_file(&part_path).await;
+            let _ = fs::remove_file(&checkpoint_path).await;
+        }
         return Err(failed(format!(
             "size mismatch: got {received} bytes, expected {}",
             model.size_bytes
@@ -387,7 +499,15 @@ async fn fetch(
         {
             Ok(done) => return Ok(done),
             Err(SyncFailure::Cancelled) => return Err(SyncFailure::Cancelled),
-            Err(err) => last_error = err,
+            Err(err) => {
+                tracing::warn!(
+                    model = %model.id,
+                    url = %url,
+                    error = %err,
+                    "model download source failed; trying next source"
+                );
+                last_error = err;
+            }
         }
     }
     Err(last_error)
@@ -429,18 +549,23 @@ async fn fetch_from(
     let response = tokio::select! {
         _ = cancel.cancelled() => return Err(SyncFailure::Cancelled),
         result = tokio::time::timeout(STALL_TIMEOUT, req.send()) => match result {
-            Err(_) => return Err(failed("connect timed out")),
-            Ok(Err(err)) => return Err(failed(format!("download: {err}"))),
+            Err(_) => return Err(failed(format!("{url}: connect timed out"))),
+            Ok(Err(err)) => return Err(failed(format!("{url}: download error: {err}"))),
             Ok(Ok(response)) => response,
         },
     };
 
     let status = response.status();
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
+        if offset > model.size_bytes {
+            let _ = fs::remove_file(part_path).await;
+            let _ = fs::remove_file(checkpoint_path).await;
+            return Err(failed(format!("{url}: partial file exceeds manifest size")));
+        }
         return Ok((hasher, offset));
     }
     if !status.is_success() {
-        return Err(failed(format!("download: HTTP {status}")));
+        return Err(failed(format!("{url}: HTTP {status}")));
     }
     let resumed = offset > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT;
     if offset > 0 && !resumed {
@@ -465,8 +590,8 @@ async fn fetch_from(
         let chunk = tokio::select! {
             _ = cancel.cancelled() => return Err(SyncFailure::Cancelled),
             result = tokio::time::timeout(STALL_TIMEOUT, response.chunk()) => match result {
-                Err(_) => return Err(failed("download stalled")),
-                Ok(Err(err)) => return Err(failed(format!("download: {err}"))),
+                Err(_) => return Err(failed(format!("{url}: download stalled"))),
+                Ok(Err(err)) => return Err(failed(format!("{url}: download error: {err}"))),
                 Ok(Ok(None)) => break,
                 Ok(Ok(Some(chunk))) => chunk,
             },
