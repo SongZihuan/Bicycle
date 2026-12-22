@@ -143,4 +143,3 @@ fn qr_svg(text: &str) -> String {
     svg.push_str("</svg>");
     svg
 }
-

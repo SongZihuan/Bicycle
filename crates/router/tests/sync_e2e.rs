@@ -29,6 +29,7 @@ use bicycle_worker_core::{
     engine::MockEngine,
     session::{Session, SessionConfig},
 };
+use sha2::Digest as _;
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -68,7 +69,7 @@ fn write_model(root: &std::path::Path, id: &str, bytes: &[u8]) {
         "quant": "Q4_K_M",
         "file": "mock.gguf",
         "size_bytes": bytes.len(),
-        "sha256": hex::encode(bytes),
+        "sha256": hex::encode(sha2::Sha256::digest(bytes)),
         "n_ctx_max": 4096,
         "n_ctx_default": 2048,
         "sources": [{ "kind": "local", "url": "unused.gguf" }]
@@ -93,7 +94,7 @@ fn write_pending_model(root: &std::path::Path, id: &str, bytes: &[u8], source: &
         "quant": "Q4_K_M",
         "file": "pulled.gguf",
         "size_bytes": bytes.len(),
-        "sha256": hex::encode(bytes),
+        "sha256": hex::encode(sha2::Sha256::digest(bytes)),
         "n_ctx_max": 4096,
         "n_ctx_default": 2048,
         "sources": [{

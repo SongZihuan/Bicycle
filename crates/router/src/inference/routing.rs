@@ -36,7 +36,7 @@ pub const INTENTS: [&str; 6] = [
 ];
 
 /// One-line meaning of an intent, used in the classifier prompt.
-pub fn intent_description(intent: &str) -> &'static str {
+fn intent_description(intent: &str) -> &'static str {
     match intent {
         "small_talk" => "寒暄、闲聊、不需要查资料",
         "kb_question" => "询问文档、制度或知识库中的事实",
@@ -105,7 +105,7 @@ pub async fn resolve(
 }
 
 /// First rule matching `intent` (model + optional node), else the default.
-pub fn choose_route<'a>(config: &'a RoutingConfig, intent: &str) -> Option<(&'a str, Option<&'a str>)> {
+fn choose_route<'a>(config: &'a RoutingConfig, intent: &str) -> Option<(&'a str, Option<&'a str>)> {
     config
         .rules
         .iter()
@@ -210,7 +210,7 @@ pub async fn select_tool(
 
 /// Keep the leading message (the tool protocol prompt) plus the last few
 /// turns: tool selection must stay a short, low-latency prompt.
-pub fn recent_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+fn recent_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
     let skip = messages.len().saturating_sub(4);
     messages
         .iter()
@@ -268,7 +268,7 @@ async fn run_short_generation(
 }
 
 /// Short prompt: the taxonomy plus the user's last sentence.
-pub fn classifier_prompt() -> String {
+fn classifier_prompt() -> String {
     let mut prompt =
         String::from("你是请求分类器。只输出一个标签，不要解释，不要标点。\n可选标签：\n");
     for intent in INTENTS {
@@ -279,7 +279,7 @@ pub fn classifier_prompt() -> String {
 }
 
 /// GBNF that allows exactly one intent label plus trailing whitespace.
-pub fn intent_grammar() -> String {
+fn intent_grammar() -> String {
     let choices = INTENTS
         .iter()
         .map(|intent| format!("\"{intent}\""))
@@ -289,7 +289,7 @@ pub fn intent_grammar() -> String {
 }
 
 /// Exact label match; anything else is a classifier failure.
-pub fn parse_intent(text: &str) -> Option<String> {
+fn parse_intent(text: &str) -> Option<String> {
     let text = text.trim();
     INTENTS
         .iter()
@@ -301,7 +301,7 @@ pub fn parse_intent(text: &str) -> Option<String> {
 ///
 /// Order matters: length first (a long prompt is a long-context task whatever
 /// it says), then code, then file/tool verbs, then knowledge-base terms.
-pub fn heuristic_intent(text: &str) -> String {
+fn heuristic_intent(text: &str) -> String {
     let text = text.trim();
     if text.is_empty() {
         return "other".to_owned();
@@ -376,3 +376,96 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
+#[cfg(test)]
+mod tests {
+    use super::choose_route;
+    use super::classifier_prompt;
+    use super::intent_grammar;
+    use super::parse_intent;
+    use super::recent_messages;
+    use super::*;
+    use crate::config::RoutingConfig;
+    use bicycle_protocol::v1::ChatMessage;
+
+    fn config() -> RoutingConfig {
+        RoutingConfig {
+            enabled: true,
+            default_model: "large".into(),
+            rules: vec![crate::config::RoutingRule {
+                intent: "small_talk".into(),
+                model: "small".into(),
+                device: Some("phone-1".into()),
+            }],
+            ..RoutingConfig::default()
+        }
+    }
+
+    #[test]
+    fn heuristic_covers_the_common_shapes() {
+        assert_eq!(heuristic_intent("你好呀"), "small_talk");
+        assert_eq!(heuristic_intent("年假有几天？"), "kb_question");
+        assert_eq!(heuristic_intent("帮我读一下 notes.txt"), "tool_use");
+        assert_eq!(heuristic_intent("cargo test 报错怎么修"), "code");
+        assert_eq!(
+            heuristic_intent(&"很长的一段话".repeat(500)),
+            "long_context"
+        );
+        assert_eq!(heuristic_intent("   "), "other");
+    }
+
+    #[test]
+    fn grammar_allows_every_intent() {
+        let grammar = intent_grammar();
+        assert!(grammar.starts_with("root ::= ("));
+        for intent in INTENTS {
+            assert!(grammar.contains(&format!("\"{intent}\"")), "{grammar}");
+        }
+    }
+
+    #[test]
+    fn only_exact_labels_parse() {
+        assert_eq!(parse_intent("tool_use\n").as_deref(), Some("tool_use"));
+        assert_eq!(parse_intent("tool_use please"), None);
+        assert_eq!(parse_intent("TOOL_USE"), None);
+        assert_eq!(parse_intent(""), None);
+    }
+
+    #[test]
+    fn rules_win_over_the_default_and_missing_rules_fall_back() {
+        let config = config();
+        assert_eq!(
+            choose_route(&config, "small_talk"),
+            Some(("small", Some("phone-1")))
+        );
+        assert_eq!(choose_route(&config, "code"), Some(("large", None)));
+
+        let empty = RoutingConfig::default();
+        assert_eq!(choose_route(&empty, "small_talk"), None);
+    }
+
+    #[test]
+    fn prompt_lists_the_taxonomy() {
+        let prompt = classifier_prompt();
+        for intent in INTENTS {
+            assert!(prompt.contains(intent), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn tool_selection_keeps_the_protocol_and_the_recent_turns() {
+        let messages: Vec<ChatMessage> = (0..8)
+            .map(|index| ChatMessage {
+                role: if index == 0 { "system" } else { "user" }.to_owned(),
+                content: format!("m{index}"),
+            })
+            .collect();
+        let recent = recent_messages(&messages);
+        assert_eq!(
+            recent
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m0", "m4", "m5", "m6", "m7"]
+        );
+    }
+}

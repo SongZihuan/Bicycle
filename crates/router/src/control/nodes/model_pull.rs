@@ -50,7 +50,7 @@ impl ModelPull {
 }
 
 /// Local IP the OS would use to reach `peer` (no packet is sent).
-pub fn local_ip_towards(peer: SocketAddr) -> Option<IpAddr> {
+fn local_ip_towards(peer: SocketAddr) -> Option<IpAddr> {
     let bind: SocketAddr = if peer.is_ipv4() {
         "0.0.0.0:0".parse().ok()?
     } else {
@@ -63,7 +63,7 @@ pub fn local_ip_towards(peer: SocketAddr) -> Option<IpAddr> {
 
 /// Manifest sources as the phone sees them: lowercase kind, sorted by
 /// priority (the order the PC downloader tries them in).
-pub fn repo_sources(manifest: &ModelManifest) -> Vec<v1::ModelSource> {
+fn repo_sources(manifest: &ModelManifest) -> Vec<v1::ModelSource> {
     let mut sources: Vec<_> = manifest.sources.iter().collect();
     sources.sort_by_key(|source| source.priority);
     sources
@@ -275,3 +275,31 @@ async fn push_sync(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::repo_sources;
+    use bicycle_protocol::manifest::ModelManifest;
+
+    #[test]
+    fn repo_sources_are_sorted_and_named() {
+        let manifest: ModelManifest = serde_json::from_value(serde_json::json!({
+            "id": "m1",
+            "display_name": "Model 1",
+            "file": "m1.gguf",
+            "size_bytes": 10,
+            "sha256": "0".repeat(64),
+            "n_ctx_max": 4096,
+            "sources": [
+                { "kind": "hf", "url": "https://example.com/m1.gguf", "priority": 2 },
+                { "kind": "lan", "url": "http://pc.local:8080/m1.gguf", "priority": 0 },
+                { "kind": "local", "url": "D:/models/m1.gguf", "priority": 1 }
+            ]
+        }))
+        .unwrap();
+        let sources = repo_sources(&manifest);
+        let kinds: Vec<_> = sources.iter().map(|source| source.kind.as_str()).collect();
+        assert_eq!(kinds, ["lan", "local", "hf"]);
+        assert_eq!(sources[0].url, "http://pc.local:8080/m1.gguf");
+        assert_eq!(sources[0].priority, 0);
+    }
+}

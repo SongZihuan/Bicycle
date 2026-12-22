@@ -24,7 +24,7 @@ use bicycle_router::{
     http::{AppState, build_router},
 };
 use serde_json::{Value, json};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -51,7 +51,7 @@ fn write_model(root: &Path, id: &str, source: &Path) -> Vec<u8> {
         "display_name": "Mock Model",
         "file": "mock.gguf",
         "size_bytes": bytes.len(),
-        "sha256": hex::encode(&bytes),
+        "sha256": hex::encode(Sha256::digest(&bytes)),
         "n_ctx_max": 4096,
         "sources": [{ "kind": "local", "url": source.display().to_string() }]
     });

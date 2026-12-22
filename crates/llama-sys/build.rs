@@ -132,15 +132,19 @@ fn build_llama_cpp(llama_dir: &Path, target: &str, ndk: Option<&Path>) -> PathBu
         .define("GGML_CCACHE", "OFF")
         .define(
             "GGML_OPENMP",
-            flag("BICYCLE_LLAMA_OPENMP")
-                .then_some("ON")
-                .unwrap_or("OFF"),
+            if flag("BICYCLE_LLAMA_OPENMP") {
+                "ON"
+            } else {
+                "OFF"
+            },
         )
         .define(
             "GGML_VULKAN",
-            flag("BICYCLE_LLAMA_VULKAN")
-                .then_some("ON")
-                .unwrap_or("OFF"),
+            if flag("BICYCLE_LLAMA_VULKAN") {
+                "ON"
+            } else {
+                "OFF"
+            },
         );
 
     // Vulkan cross-builds need a HOST-side shader generator. Without an
@@ -444,12 +448,11 @@ fn normalize_path(path: PathBuf) -> PathBuf {
 /// Prepend cmake/ninja (Android SDK or Visual Studio) to `PATH` when missing.
 fn ensure_build_tools(android: bool) {
     let mut dirs = Vec::new();
-    if which("cmake").is_none() {
-        if let Some(cmake) = find_cmake(android)
-            && let Some(bin) = cmake.parent()
-        {
-            dirs.push(bin.to_path_buf());
-        }
+    if which("cmake").is_none()
+        && let Some(cmake) = find_cmake(android)
+        && let Some(bin) = cmake.parent()
+    {
+        dirs.push(bin.to_path_buf());
     }
     if which("ninja").is_none()
         && let Some(ninja) = find_ninja()

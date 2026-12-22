@@ -1,17 +1,19 @@
 //! End-to-end failover: a request that fails before its first token is
 //! re-placed on another worker.
 
+mod common;
+
+use common::{install_repo_model, wait_for};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
 use bicycle_router::{
     config::{RepoConfig, RouterConfig},
     control::downloader::DownloadManager,
@@ -47,57 +49,11 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-async fn wait_for(mut check: impl AsyncFnMut() -> bool) {
-    for _ in 0..300 {
-        if check().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("condition not met within 3s");
-}
-
-fn install_repo_model(repo_root: &Path) {
-    let dir = repo_root.join("models").join(MODEL);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("mock.gguf"), b"GGUF").unwrap();
-    let manifest = ModelManifest {
-        id: MODEL.into(),
-        display_name: "Mock Model".into(),
-        family: None,
-        params_b: None,
-        quant: None,
-        file: "mock.gguf".into(),
-        size_bytes: 4,
-        sha256: "0".repeat(64),
-        n_ctx_max: 4096,
-        n_ctx_default: None,
-        chat_template: None,
-        mmproj: None,
-        min_ram_mb: None,
-        min_free_disk_mb: None,
-        llama_cpp_min_build: None,
-        license: None,
-        logo: None,
-        sources: vec![ModelSource {
-            kind: SourceKind::Local,
-            url: "local".into(),
-            priority: 0,
-        }],
-    };
-    manifest.validate().unwrap();
-    std::fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_string(&manifest).unwrap(),
-    )
-    .unwrap();
-}
-
 #[tokio::test]
 async fn retries_on_another_worker_when_the_first_fails_before_tokens() {
     let dir = temp_dir("retry");
     let repo_root = dir.join("repo");
-    install_repo_model(&repo_root);
+    install_repo_model(&repo_root, MODEL);
 
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
     // Two pre-paired workers: the pairing secret is single-use.

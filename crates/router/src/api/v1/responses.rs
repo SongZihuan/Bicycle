@@ -188,7 +188,7 @@ pub async fn responses(
                     completion.usage.prompt_tokens,
                     completion.usage.completion_tokens,
                 );
-                let mut response = Response::new(id, model, now_secs());
+                let mut response = Response::new(id, model, bicycle_protocol::time::now_unix());
                 response.instructions = req.instructions.clone();
                 response.max_output_tokens = req.max_output_tokens;
                 response.temperature = req.temperature;
@@ -347,11 +347,7 @@ async fn collect(
         finish
     };
 
-    let finish_name = match finish {
-        OpenAiFinish::Stop => "stop",
-        OpenAiFinish::Length => "length",
-        _ => "stop",
-    };
+    let finish_name = finish.as_str();
     recorder
         .finish(
             &text,
@@ -394,7 +390,7 @@ fn stream_response(
         let mut emitted = String::new();
 
         // The skeleton announced in `response.created`.
-        let mut response = Response::new(&id, &model, now_secs());
+        let mut response = Response::new(&id, &model, bicycle_protocol::time::now_unix());
         response.status = ResponseStatus::InProgress;
         let send = |event: &ResponseStreamEvent| {
             let data = serde_json::to_string(event).expect("Responses events serialize");
@@ -586,11 +582,7 @@ async fn finish_response(
     usage: bicycle_protocol::openai::Usage,
     recorder: &mut TurnRecorder,
 ) {
-    let finish_name = match finish {
-        OpenAiFinish::Stop => "stop",
-        OpenAiFinish::Length => "length",
-        _ => "stop",
-    };
+    let finish_name = finish.as_str();
     recorder
         .finish(
             emitted,
@@ -661,8 +653,4 @@ async fn fail_response(
             response: response.clone(),
         })))
         .await;
-}
-
-fn now_secs() -> u64 {
-    bicycle_protocol::time::now_unix()
 }

@@ -30,7 +30,10 @@ use crate::{
     },
     api::{
         OpenAiJson,
-        errors::{chat_error_response, openai_error, worker_error, worker_error_body},
+        errors::{
+            aggregate_error_body, aggregate_error_response, chat_error_response, openai_error,
+            worker_error_body,
+        },
         sse::{StopBuffer, sse_json},
     },
     config::ApiConfig,
@@ -304,7 +307,7 @@ pub async fn chat_completions(
             .finish(
                 &outcome.text,
                 MessageStatus::Complete,
-                finish_name(outcome.finish),
+                outcome.finish.as_str(),
                 outcome.usage,
                 None,
             )
@@ -312,7 +315,7 @@ pub async fn chat_completions(
         let mut response = ChatCompletionResponse::new(
             format!("chatcmpl-{}", bicycle_protocol::session::new_request_id()),
             model,
-            now_secs(),
+            bicycle_protocol::time::now_unix(),
         );
         response.choices.push(ChatChoice {
             index: 0,
@@ -354,7 +357,7 @@ pub async fn chat_completions(
     let generation = dispatched.generation;
 
     let id = format!("chatcmpl-{}", generation.request_id);
-    let created = now_secs();
+    let created = bicycle_protocol::time::now_unix();
     if streaming {
         if tools_enabled {
             stream_tool_response(
@@ -535,58 +538,16 @@ async fn collect_completion(
                 .finish(
                     &completion.text,
                     MessageStatus::Complete,
-                    finish_name(completion.finish),
+                    completion.finish.as_str(),
                     completion.usage,
                     None,
                 )
                 .await;
             Ok(completion)
         }
-        Err(chat::AggregateError::Worker {
-            code,
-            message,
-            text,
-        }) => {
-            recorder
-                .finish(&text, MessageStatus::Error, "error", None, Some(&message))
-                .await;
-            Err(worker_error(code, message))
-        }
-        Err(chat::AggregateError::Timeout { text }) => {
-            recorder
-                .finish(
-                    &text,
-                    MessageStatus::Error,
-                    "timeout",
-                    None,
-                    Some("worker_timeout"),
-                )
-                .await;
-            Err(openai_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "timeout",
-                "The worker did not answer in time.",
-                None,
-                Some("worker_timeout"),
-            ))
-        }
-        Err(chat::AggregateError::Disconnected { text }) => {
-            recorder
-                .finish(
-                    &text,
-                    MessageStatus::Error,
-                    "error",
-                    None,
-                    Some("worker_disconnected"),
-                )
-                .await;
-            Err(openai_error(
-                StatusCode::BAD_GATEWAY,
-                "server_error",
-                "The worker connection closed before the request finished.",
-                None,
-                Some("worker_disconnected"),
-            ))
+        Err(err) => {
+            recorder.record_aggregate_error(&err).await;
+            Err(aggregate_error_response(&err))
         }
     }
 }
@@ -609,7 +570,7 @@ fn stream_tool_response(
     token_timeout: Duration,
     session_guard: OwnedMutexGuard<()>,
 ) -> Response {
-    let created = now_secs();
+    let created = bicycle_protocol::time::now_unix();
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
 
     tokio::spawn(async move {
@@ -633,7 +594,7 @@ fn stream_tool_response(
                     .finish(
                         &text,
                         MessageStatus::Complete,
-                        finish_name(finish),
+                        finish.as_str(),
                         completion.usage,
                         None,
                     )
@@ -680,53 +641,9 @@ fn stream_tool_response(
                         .await;
                 }
             }
-            Err(chat::AggregateError::Worker {
-                code,
-                message,
-                text,
-            }) => {
-                recorder
-                    .finish(&text, MessageStatus::Error, "error", None, Some(&message))
-                    .await;
-                let _ = tx
-                    .send(Ok(sse_json(&worker_error_body(code, message))))
-                    .await;
-            }
-            Err(chat::AggregateError::Timeout { text }) => {
-                recorder
-                    .finish(
-                        &text,
-                        MessageStatus::Error,
-                        "timeout",
-                        None,
-                        Some("worker_timeout"),
-                    )
-                    .await;
-                let err = ErrorResponse::new(
-                    "timeout",
-                    "The worker did not answer in time.",
-                    None,
-                    Some("worker_timeout"),
-                );
-                let _ = tx.send(Ok(sse_json(&err))).await;
-            }
-            Err(chat::AggregateError::Disconnected { text }) => {
-                recorder
-                    .finish(
-                        &text,
-                        MessageStatus::Error,
-                        "error",
-                        None,
-                        Some("worker_disconnected"),
-                    )
-                    .await;
-                let err = ErrorResponse::new(
-                    "server_error",
-                    "The worker connection closed before the request finished.",
-                    None,
-                    Some("worker_disconnected"),
-                );
-                let _ = tx.send(Ok(sse_json(&err))).await;
+            Err(err) => {
+                recorder.record_aggregate_error(&err).await;
+                let _ = tx.send(Ok(sse_json(&aggregate_error_body(&err)))).await;
             }
         }
         let _ = tx.send(Ok(Event::default().data(SSE_DONE))).await;
@@ -735,15 +652,6 @@ fn stream_tool_response(
     Sse::new(ReceiverStream::new(rx))
         .keep_alive(KeepAlive::default())
         .into_response()
-}
-
-fn finish_name(finish: OpenAiFinish) -> &'static str {
-    match finish {
-        OpenAiFinish::Stop => "stop",
-        OpenAiFinish::Length => "length",
-        OpenAiFinish::ToolCalls => "tool_calls",
-        OpenAiFinish::ContentFilter => "content_filter",
-    }
 }
 
 /// Forward worker tokens as OpenAI SSE chunks.
@@ -761,7 +669,7 @@ fn stream_response(
     // for as long as the response body is alive.
     session_guard: OwnedMutexGuard<()>,
 ) -> Response {
-    let created = now_secs();
+    let created = bicycle_protocol::time::now_unix();
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
 
     tokio::spawn(async move {
@@ -838,7 +746,7 @@ fn stream_response(
                         .finish(
                             &emitted,
                             MessageStatus::Complete,
-                            finish_name(finish),
+                            finish.as_str(),
                             Some(usage),
                             None,
                         )
@@ -988,8 +896,4 @@ fn role_chunk(id: &str, model: &str, created: u64, include_usage: bool) -> ChatC
         finish_reason: None,
     });
     chunk
-}
-
-pub(crate) fn now_secs() -> u64 {
-    bicycle_protocol::time::now_unix()
 }

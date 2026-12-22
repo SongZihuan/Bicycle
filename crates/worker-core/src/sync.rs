@@ -29,11 +29,11 @@ use crate::{
 };
 
 /// Suffix of an incomplete model file.
-pub const PART_SUFFIX: &str = ".part";
+const PART_SUFFIX: &str = ".part";
 /// Suffix of the resumable hash checkpoint kept next to a `.part` file.
-pub const HASH_SUFFIX: &str = ".hash";
+const HASH_SUFFIX: &str = ".hash";
 /// Marker written after a successful hash check.
-pub const VERIFIED_MARKER: &str = ".verified";
+const VERIFIED_MARKER: &str = ".verified";
 /// Read/write buffer for model data.
 const CHUNK_SIZE: usize = 256 * 1024;
 /// How often the running hash state is persisted while downloading.
@@ -43,13 +43,15 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// A source that sends nothing for this long is abandoned.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+type ProgressCallback = dyn Fn(&SyncProgress) + Send + Sync;
+
 /// Optional platform hook that receives every `SyncProgress` update.
 ///
 /// The Android app uses it to drive the download progress notification; the
 /// frames are still sent to the router, so `ProgressSink::default()` keeps the
 /// previous behavior.
 #[derive(Clone, Default)]
-pub struct ProgressSink(Option<Arc<dyn Fn(&SyncProgress) + Send + Sync>>);
+pub struct ProgressSink(Option<Arc<ProgressCallback>>);
 
 impl ProgressSink {
     pub fn new(callback: impl Fn(&SyncProgress) + Send + Sync + 'static) -> Self {
@@ -71,116 +73,157 @@ impl fmt::Debug for ProgressSink {
     }
 }
 
-/// Run one sync request to completion, reporting `SyncProgress` frames on
-/// `out_tx` and refreshing the router's `DeviceStatus` when models change.
-pub async fn run_sync(
+/// Shared worker handles needed while running one model sync.
+#[derive(Clone)]
+pub(crate) struct SyncContext {
+    pub(crate) store: Arc<StdMutex<ModelStore>>,
+    pub(crate) installed: Arc<StdMutex<Vec<String>>>,
+    pub(crate) out_tx: mpsc::Sender<WorkerMessage>,
+    pub(crate) progress_sink: ProgressSink,
+}
+
+/// Emits numbered `SyncProgress` frames to the router and the local sink.
+struct ProgressReporter {
+    out_tx: mpsc::Sender<WorkerMessage>,
+    request_id: String,
+    sink: ProgressSink,
+    seq: u64,
+}
+
+impl ProgressReporter {
+    fn new(ctx: &SyncContext, request_id: &str) -> Self {
+        Self {
+            out_tx: ctx.out_tx.clone(),
+            request_id: request_id.to_owned(),
+            sink: ctx.progress_sink.clone(),
+            seq: 0,
+        }
+    }
+
+    async fn emit(&mut self, update: SyncProgress) {
+        self.seq += 1;
+        self.sink.emit(&update);
+        let frame = WorkerMessage::event(
+            self.request_id.clone(),
+            self.seq,
+            worker_message::Body::SyncProgress(update),
+        );
+        let _ = self.out_tx.send(frame).await;
+    }
+}
+
+fn progress(
+    model_id: &str,
+    received: u64,
+    total: u64,
+    phase: SyncPhase,
+    error: &str,
+    evicted: Vec<String>,
+    url: &str,
+) -> SyncProgress {
+    SyncProgress {
+        model_id: model_id.to_owned(),
+        received_bytes: received,
+        total_bytes: total,
+        phase: phase as i32,
+        error: error.to_owned(),
+        evicted_models: evicted,
+        url: url.to_owned(),
+    }
+}
+
+/// Run one sync request to completion, reporting `SyncProgress` frames and
+/// refreshing the router's `DeviceStatus` when models change.
+pub(crate) async fn run_sync(
     request_id: String,
     request: SyncRequest,
-    store: Arc<StdMutex<ModelStore>>,
-    installed: Arc<StdMutex<Vec<String>>>,
+    ctx: SyncContext,
     cancel: CancellationToken,
-    out_tx: mpsc::Sender<WorkerMessage>,
-    progress_sink: ProgressSink,
     base_status: DeviceStatus,
 ) {
-    let mut seq = 0u64;
-    let result = sync_model(
-        &request,
-        &store,
-        &installed,
-        &cancel,
-        &out_tx,
-        &progress_sink,
-        &request_id,
-        &mut seq,
-    )
-    .await;
+    let mut reporter = ProgressReporter::new(&ctx, &request_id);
+    let result = sync_model(&request, &ctx, &cancel, &mut reporter).await;
 
     let model_id = request
         .model
         .as_ref()
         .map(|model| model.id.clone())
         .unwrap_or_default();
+    let size = request.model.as_ref().map(|m| m.size_bytes).unwrap_or(0);
     match result {
         Ok(evicted) => {
-            progress(
-                &out_tx,
-                &request_id,
-                &mut seq,
-                &progress_sink,
-                &model_id,
-                request.model.as_ref().map(|m| m.size_bytes).unwrap_or(0),
-                request.model.as_ref().map(|m| m.size_bytes).unwrap_or(0),
-                SyncPhase::Done,
-                "",
-                evicted,
-                &request.download_url,
-            )
-            .await;
+            reporter
+                .emit(progress(
+                    &model_id,
+                    size,
+                    size,
+                    SyncPhase::Done,
+                    "",
+                    evicted,
+                    &request.download_url,
+                ))
+                .await;
 
             // The router only learns about new models through DeviceStatus.
             let mut status = base_status;
-            status.installed_models = installed.lock().expect("installed models poisoned").clone();
-            let _ = out_tx
+            status.installed_models = ctx
+                .installed
+                .lock()
+                .expect("installed models poisoned")
+                .clone();
+            let _ = ctx
+                .out_tx
                 .send(WorkerMessage::session(worker_message::Body::Status(status)))
                 .await;
         }
         Err(SyncFailure::Cancelled) => {
             // Release the record, otherwise state.json keeps it `Syncing`.
             if let Some(model) = &request.model {
-                let mut store = store.lock().expect("model store poisoned");
+                let mut store = ctx.store.lock().expect("model store poisoned");
                 store.fail_sync(&model.id);
                 persist_store(&store);
             }
-            progress(
-                &out_tx,
-                &request_id,
-                &mut seq,
-                &progress_sink,
-                &model_id,
-                0,
-                0,
-                SyncPhase::Failed,
-                "cancelled",
-                Vec::new(),
-                &request.download_url,
-            )
-            .await;
+            reporter
+                .emit(progress(
+                    &model_id,
+                    0,
+                    0,
+                    SyncPhase::Failed,
+                    "cancelled",
+                    Vec::new(),
+                    &request.download_url,
+                ))
+                .await;
         }
         Err(SyncFailure::Failed(message)) => {
             if let Some(model) = &request.model {
-                let mut store = store.lock().expect("model store poisoned");
+                let mut store = ctx.store.lock().expect("model store poisoned");
                 store.fail_sync(&model.id);
                 persist_store(&store);
             }
-            progress(
-                &out_tx,
-                &request_id,
-                &mut seq,
-                &progress_sink,
-                &model_id,
-                0,
-                0,
-                SyncPhase::Failed,
-                &message,
-                Vec::new(),
-                &request.download_url,
-            )
-            .await;
+            reporter
+                .emit(progress(
+                    &model_id,
+                    0,
+                    0,
+                    SyncPhase::Failed,
+                    &message,
+                    Vec::new(),
+                    &request.download_url,
+                ))
+                .await;
         }
     }
 }
 
-pub async fn sync_model(
+async fn sync_model(
     request: &SyncRequest,
-    store: &Arc<StdMutex<ModelStore>>,
-    installed: &Arc<StdMutex<Vec<String>>>,
+    ctx: &SyncContext,
     cancel: &CancellationToken,
-    out_tx: &mpsc::Sender<WorkerMessage>,
-    progress_sink: &ProgressSink,
-    request_id: &str,
-    seq: &mut u64,
+    reporter: &mut ProgressReporter,
 ) -> Result<Vec<String>, SyncFailure> {
+    let store = &ctx.store;
+    let installed = &ctx.installed;
     let model = request
         .model
         .as_ref()
@@ -250,10 +293,7 @@ pub async fn sync_model(
         &part_path,
         &checkpoint_path,
         cancel,
-        out_tx,
-        progress_sink,
-        request_id,
-        seq,
+        reporter,
     )
     .await?;
     if received != model.size_bytes {
@@ -263,22 +303,19 @@ pub async fn sync_model(
         )));
     }
 
-    progress(
-        out_tx,
-        request_id,
-        seq,
-        progress_sink,
-        &model.id,
-        received,
-        model.size_bytes,
-        SyncPhase::Verifying,
-        "",
-        Vec::new(),
-        &request.download_url,
-    )
-    .await;
+    reporter
+        .emit(progress(
+            &model.id,
+            received,
+            model.size_bytes,
+            SyncPhase::Verifying,
+            "",
+            Vec::new(),
+            &request.download_url,
+        ))
+        .await;
 
-    let digest = hex::encode(&hasher.finalize());
+    let digest = hex::encode(hasher.finalize());
     if digest != model.sha256 {
         let _ = fs::remove_file(&part_path).await;
         let _ = fs::remove_file(&checkpoint_path).await;
@@ -316,17 +353,13 @@ pub async fn sync_model(
 /// The running hash is checkpointed every [`HASH_CHECKPOINT_BYTES`], so a
 /// reconnect resumes from the last checkpoint (truncating at most that much
 /// already-downloaded data) instead of hashing the whole prefix again.
-#[allow(clippy::too_many_arguments)]
 async fn fetch(
     request: &SyncRequest,
     model: &bicycle_protocol::v1::ModelInfo,
     part_path: &Path,
     checkpoint_path: &Path,
     cancel: &CancellationToken,
-    out_tx: &mpsc::Sender<WorkerMessage>,
-    progress_sink: &ProgressSink,
-    request_id: &str,
-    seq: &mut u64,
+    reporter: &mut ProgressReporter,
 ) -> Result<(ResumableSha256, u64), SyncFailure> {
     // The router URL carries the device token; external mirrors never do.
     let mut candidates: Vec<(&str, Option<&str>)> = Vec::new();
@@ -348,10 +381,7 @@ async fn fetch(
             part_path,
             checkpoint_path,
             cancel,
-            out_tx,
-            progress_sink,
-            request_id,
-            seq,
+            reporter,
         )
         .await
         {
@@ -369,7 +399,6 @@ fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_from(
     url: &str,
     token: Option<&str>,
@@ -377,10 +406,7 @@ async fn fetch_from(
     part_path: &Path,
     checkpoint_path: &Path,
     cancel: &CancellationToken,
-    out_tx: &mpsc::Sender<WorkerMessage>,
-    progress_sink: &ProgressSink,
-    request_id: &str,
-    seq: &mut u64,
+    reporter: &mut ProgressReporter,
 ) -> Result<(ResumableSha256, u64), SyncFailure> {
     bicycle_protocol::tls::install_crypto_provider();
     let client = reqwest::Client::builder()
@@ -461,74 +487,33 @@ async fn fetch_from(
             last_checkpoint = received;
         }
         if last_emit.elapsed() >= PROGRESS_INTERVAL {
-            progress(
-                out_tx,
-                request_id,
-                seq,
-                progress_sink,
-                &model.id,
-                received,
-                model.size_bytes,
-                SyncPhase::Downloading,
-                "",
-                Vec::new(),
-                url,
-            )
-            .await;
+            reporter
+                .emit(progress(
+                    &model.id,
+                    received,
+                    model.size_bytes,
+                    SyncPhase::Downloading,
+                    "",
+                    Vec::new(),
+                    url,
+                ))
+                .await;
             last_emit = Instant::now();
         }
     }
     dst.flush().await.map_err(io_failure)?;
-    progress(
-        out_tx,
-        request_id,
-        seq,
-        progress_sink,
-        &model.id,
-        received,
-        model.size_bytes,
-        SyncPhase::Downloading,
-        "",
-        Vec::new(),
-        url,
-    )
-    .await;
+    reporter
+        .emit(progress(
+            &model.id,
+            received,
+            model.size_bytes,
+            SyncPhase::Downloading,
+            "",
+            Vec::new(),
+            url,
+        ))
+        .await;
     Ok((hasher, received))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn progress(
-    out_tx: &mpsc::Sender<WorkerMessage>,
-    request_id: &str,
-    seq: &mut u64,
-    progress_sink: &ProgressSink,
-    model_id: &str,
-    received: u64,
-    total: u64,
-    phase: SyncPhase,
-    error: &str,
-    evicted: Vec<String>,
-    url: &str,
-) {
-    *seq += 1;
-    let progress = SyncProgress {
-        model_id: model_id.to_owned(),
-        received_bytes: received,
-        total_bytes: total,
-        phase: phase as i32,
-        error: error.to_owned(),
-        evicted_models: evicted,
-        url: url.to_owned(),
-    };
-    // Local listeners (the Android notification) see the same updates the
-    // router does.
-    progress_sink.emit(&progress);
-    let frame = WorkerMessage::event(
-        request_id,
-        *seq,
-        worker_message::Body::SyncProgress(progress),
-    );
-    let _ = out_tx.send(frame).await;
 }
 
 /// Hasher and byte offset to continue a `.part` download from.
@@ -592,7 +577,7 @@ async fn save_checkpoint(path: &Path, hasher: &ResumableSha256) {
     }
 }
 
-pub fn failed(message: impl Into<String>) -> SyncFailure {
+fn failed(message: impl Into<String>) -> SyncFailure {
     SyncFailure::Failed(message.into())
 }
 
@@ -600,7 +585,7 @@ pub fn failed(message: impl Into<String>) -> SyncFailure {
 ///
 /// Rejects anything with a path separator (or a drive prefix), so a manifest
 /// cannot make the worker write outside the model directory.
-pub fn is_plain_model_file(file: &str) -> bool {
+fn is_plain_model_file(file: &str) -> bool {
     file.ends_with(".gguf") && file.len() > ".gguf".len() && !file.contains(['/', '\\', ':', '\0'])
 }
 
@@ -624,3 +609,497 @@ fn persist_store(store: &ModelStore) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::is_plain_model_file;
+    use super::sync_model;
+    use super::*;
+    use crate::store::ModelStore;
+    use bicycle_protocol::v1::ModelInfo;
+    use bicycle_protocol::v1::{
+        DeviceStatus, SyncPhase, SyncProgress, SyncRequest, worker_message,
+    };
+    use sha2::Digest;
+    use sha2::Sha256;
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::mpsc,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn model_file_names_must_be_plain_gguf() {
+        assert!(is_plain_model_file("qwen2.5-7b-q4_k_m.gguf"));
+        assert!(!is_plain_model_file(""));
+        assert!(!is_plain_model_file(".gguf"));
+        assert!(!is_plain_model_file("model.bin"));
+        assert!(!is_plain_model_file("../evil.gguf"));
+        assert!(!is_plain_model_file("dir/model.gguf"));
+        assert!(!is_plain_model_file("dir\\model.gguf"));
+        assert!(!is_plain_model_file("C:model.gguf"));
+    }
+
+    #[tokio::test]
+    async fn sync_rejects_a_traversal_id_before_touching_disk() {
+        let dir = std::env::temp_dir().join(format!("bicycle-sync-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("models");
+        let store = Arc::new(StdMutex::new(
+            ModelStore::open(root.clone(), 1 << 30).unwrap(),
+        ));
+        let installed = Arc::new(StdMutex::new(Vec::new()));
+        let (out_tx, _out_rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let request = SyncRequest {
+            model: Some(ModelInfo {
+                id: "../../escape".into(),
+                file: "x.gguf".into(),
+                size_bytes: 4,
+                sha256: "0".repeat(64),
+                ..ModelInfo::default()
+            }),
+            ..SyncRequest::default()
+        };
+
+        let escaped = root.join("../../escape");
+        assert!(!escaped.exists());
+        let ctx = SyncContext {
+            store,
+            installed,
+            out_tx,
+            progress_sink: ProgressSink::default(),
+        };
+        let mut reporter = ProgressReporter::new(&ctx, "req");
+        let err = sync_model(&request, &ctx, &cancel, &mut reporter)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SyncFailure::Failed(_)));
+        assert!(
+            !escaped.exists(),
+            "nothing may be written outside the model root"
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // End-to-end sync paths over a local HTTP server
+    // ------------------------------------------------------------------
+
+    fn sync_temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bicycle-sync-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn guess_sha(body: &[u8]) -> String {
+        hex::encode(Sha256::digest(body))
+    }
+
+    fn sync_request(id: &str, file: &str, body: &[u8], url: String) -> SyncRequest {
+        SyncRequest {
+            model: Some(ModelInfo {
+                id: id.into(),
+                display_name: id.into(),
+                file: file.into(),
+                size_bytes: body.len() as u64,
+                sha256: guess_sha(body),
+                ..ModelInfo::default()
+            }),
+            download_url: url,
+            ..SyncRequest::default()
+        }
+    }
+
+    /// Minimal HTTP file server honoring `Range`; records the requested
+    /// offsets and the `Authorization` header (one entry per request) for
+    /// resume and token-leak assertions.
+    async fn spawn_file_server(
+        body: Vec<u8>,
+    ) -> (
+        SocketAddr,
+        Arc<StdMutex<Vec<Option<u64>>>>,
+        Arc<StdMutex<Vec<Option<String>>>>,
+        CancellationToken,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ranges = Arc::new(StdMutex::new(Vec::new()));
+        let auths = Arc::new(StdMutex::new(Vec::new()));
+        let stop = CancellationToken::new();
+        let token = stop.clone();
+        let body = Arc::new(body);
+        let seen = ranges.clone();
+        let seen_auth = auths.clone();
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = token.cancelled() => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((mut stream, _)) = accepted else { break };
+                let body = body.clone();
+                let seen = seen.clone();
+                let seen_auth = seen_auth.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut filled = 0;
+                    while filled < buf.len() && !buf[..filled].windows(4).any(|w| w == b"\r\n\r\n")
+                    {
+                        let n = match stream.read(&mut buf[filled..]).await {
+                            Ok(n) => n,
+                            Err(_) => return,
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        filled += n;
+                    }
+                    let head = String::from_utf8_lossy(&buf[..filled]).to_string();
+                    let header = |wanted: &str| {
+                        head.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case(wanted)
+                                .then(|| value.trim().to_owned())
+                        })
+                    };
+                    let start = header("range").and_then(|value| {
+                        value
+                            .strip_prefix("bytes=")?
+                            .trim_end_matches('-')
+                            .parse::<usize>()
+                            .ok()
+                    });
+                    seen.lock()
+                        .expect("ranges poisoned")
+                        .push(start.map(|s| s as u64));
+                    seen_auth
+                        .lock()
+                        .expect("auths poisoned")
+                        .push(header("authorization"));
+                    let (status, slice, range_header) = match start {
+                        Some(start) if start < body.len() => (
+                            "206 Partial Content",
+                            &body[start..],
+                            format!(
+                                "Content-Range: bytes {start}-{}/{}\r\n",
+                                body.len() - 1,
+                                body.len()
+                            ),
+                        ),
+                        _ => ("200 OK", &body[..], String::new()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{range_header}Connection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(slice).await;
+                });
+            }
+        });
+        (addr, ranges, auths, stop)
+    }
+
+    /// Run a sync and collect the progress frames it reported.
+    async fn run_and_collect(
+        request: SyncRequest,
+        store: Arc<StdMutex<ModelStore>>,
+        installed: Arc<StdMutex<Vec<String>>>,
+        cancel: CancellationToken,
+    ) -> Vec<SyncProgress> {
+        let (tx, mut rx) = mpsc::channel(64);
+        run_sync(
+            "req-1".into(),
+            request,
+            SyncContext {
+                store,
+                installed,
+                out_tx: tx,
+                progress_sink: ProgressSink::default(),
+            },
+            cancel,
+            DeviceStatus::default(),
+        )
+        .await;
+        let mut progresses = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            if let Some(worker_message::Body::SyncProgress(progress)) = frame.body {
+                progresses.push(progress);
+            }
+        }
+        progresses
+    }
+
+    fn phase(progress: &SyncProgress) -> SyncPhase {
+        SyncPhase::try_from(progress.phase).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sync_downloads_and_installs_a_model() {
+        use bicycle_protocol::state::DiskState;
+
+        let body: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let (addr, _, auths, stop) = spawn_file_server(body.clone()).await;
+        let dir = sync_temp_dir("ok");
+        let store = Arc::new(StdMutex::new(
+            ModelStore::open(dir.join("models"), 1 << 30).unwrap(),
+        ));
+        let installed = Arc::new(StdMutex::new(Vec::new()));
+        let url = format!("http://{addr}/demo/demo.gguf");
+        let mut request = sync_request("demo", "demo.gguf", &body, url.clone());
+        request.download_token = "device-secret".into();
+
+        let progresses = run_and_collect(
+            request,
+            store.clone(),
+            installed.clone(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(phase(progresses.last().unwrap()), SyncPhase::Done);
+        assert!(
+            progresses.iter().all(|progress| progress.url == url),
+            "every progress frame reports the URL the bytes come from"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("models/demo/demo.gguf")).unwrap(),
+            body
+        );
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .get("demo")
+                .is_some_and(|record| record.state == DiskState::Present)
+        );
+        assert_eq!(*installed.lock().unwrap(), vec!["demo".to_owned()]);
+        assert_eq!(
+            *auths.lock().unwrap(),
+            vec![Some("Bearer device-secret".to_owned())],
+            "the router URL receives the device token"
+        );
+
+        stop.cancel();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_falls_back_to_mirrors_without_leaking_the_token() {
+        let body: Vec<u8> = (0..8_000u32).map(|i| (i % 251) as u8).collect();
+        let (addr, _, auths, stop) = spawn_file_server(body.clone()).await;
+        let dir = sync_temp_dir("mirror");
+        let store = Arc::new(StdMutex::new(
+            ModelStore::open(dir.join("models"), 1 << 30).unwrap(),
+        ));
+        let installed = Arc::new(StdMutex::new(Vec::new()));
+        let mut request = sync_request(
+            "demo",
+            "demo.gguf",
+            &body,
+            "http://127.0.0.1:1/unreachable".to_owned(),
+        );
+        request.download_token = "device-secret".into();
+        request.mirror_urls = vec![format!("http://{addr}/demo/demo.gguf")];
+
+        let progresses = run_and_collect(request, store, installed, CancellationToken::new()).await;
+
+        assert_eq!(phase(progresses.last().unwrap()), SyncPhase::Done);
+        assert_eq!(
+            std::fs::read(dir.join("models/demo/demo.gguf")).unwrap(),
+            body
+        );
+        assert_eq!(
+            *auths.lock().unwrap(),
+            vec![None],
+            "the device token must never be sent to an external mirror"
+        );
+
+        stop.cancel();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_resumes_a_partial_file_with_range() {
+        let body: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let (addr, ranges, _, stop) = spawn_file_server(body.clone()).await;
+        let dir = sync_temp_dir("resume");
+        let models = dir.join("models");
+        std::fs::create_dir_all(models.join("demo")).unwrap();
+        std::fs::write(models.join("demo/demo.gguf.part"), &body[..7_000]).unwrap();
+        let store = Arc::new(StdMutex::new(ModelStore::open(models, 1 << 30).unwrap()));
+        let installed = Arc::new(StdMutex::new(Vec::new()));
+        let request = sync_request(
+            "demo",
+            "demo.gguf",
+            &body,
+            format!("http://{addr}/demo/demo.gguf"),
+        );
+
+        let progresses = run_and_collect(request, store, installed, CancellationToken::new()).await;
+
+        assert_eq!(phase(progresses.last().unwrap()), SyncPhase::Done);
+        assert_eq!(
+            std::fs::read(dir.join("models/demo/demo.gguf")).unwrap(),
+            body
+        );
+        assert_eq!(
+            *ranges.lock().unwrap(),
+            vec![Some(7_000)],
+            "the worker resumes instead of downloading from zero"
+        );
+
+        stop.cancel();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_rejects_a_sha_mismatch_and_drops_the_part() {
+        use bicycle_protocol::state::DiskState;
+
+        let body: Vec<u8> = (0..5_000u32).map(|i| (i % 251) as u8).collect();
+        let (addr, _, _, stop) = spawn_file_server(body.clone()).await;
+        let dir = sync_temp_dir("sha");
+        let store = Arc::new(StdMutex::new(
+            ModelStore::open(dir.join("models"), 1 << 30).unwrap(),
+        ));
+        let installed = Arc::new(StdMutex::new(Vec::new()));
+        let mut request = sync_request(
+            "demo",
+            "demo.gguf",
+            &body,
+            format!("http://{addr}/demo/demo.gguf"),
+        );
+        // The router advertises a different file.
+        request.model.as_mut().unwrap().sha256 = guess_sha(b"not the body");
+
+        let progresses = run_and_collect(
+            request,
+            store.clone(),
+            installed.clone(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let last = progresses.last().unwrap();
+        assert_eq!(phase(last), SyncPhase::Failed);
+        assert!(last.error.contains("sha256 mismatch"), "{}", last.error);
+        assert!(!dir.join("models/demo/demo.gguf").exists());
+        assert!(!dir.join("models/demo/demo.gguf.part").exists());
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .get("demo")
+                .is_some_and(|record| record.state == DiskState::Failed)
+        );
+        assert!(installed.lock().unwrap().is_empty());
+
+        stop.cancel();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_evicts_lru_models_when_the_quota_is_tight() {
+        let first: Vec<u8> = vec![1u8; 600];
+        let second: Vec<u8> = vec![2u8; 600];
+        let (addr, _, _, stop) = spawn_file_server(first.clone()).await;
+        let dir = sync_temp_dir("quota");
+        let store = Arc::new(StdMutex::new(
+            ModelStore::open(dir.join("models"), 1_000).unwrap(),
+        ));
+        let installed = Arc::new(StdMutex::new(Vec::new()));
+
+        let request = sync_request(
+            "first",
+            "first.gguf",
+            &first,
+            format!("http://{addr}/first/first.gguf"),
+        );
+        let progresses = run_and_collect(
+            request,
+            store.clone(),
+            installed.clone(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(phase(progresses.last().unwrap()), SyncPhase::Done);
+        assert!(dir.join("models/first").exists());
+
+        // A second model only fits after the first one is evicted.
+        let (addr2, _, _, stop2) = spawn_file_server(second.clone()).await;
+        let request = sync_request(
+            "second",
+            "second.gguf",
+            &second,
+            format!("http://{addr2}/second/second.gguf"),
+        );
+        let progresses = run_and_collect(
+            request,
+            store.clone(),
+            installed.clone(),
+            CancellationToken::new(),
+        )
+        .await;
+        let last = progresses.last().unwrap();
+        assert_eq!(phase(last), SyncPhase::Done);
+        assert_eq!(last.evicted_models, vec!["first".to_owned()]);
+        assert!(
+            !dir.join("models/first").exists(),
+            "evicted files are deleted"
+        );
+        assert!(dir.join("models/second").exists());
+        assert_eq!(store.lock().unwrap().get("first").map(|r| r.state), None);
+
+        stop.cancel();
+        stop2.cancel();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_sync_releases_the_store_record() {
+        use bicycle_protocol::state::DiskState;
+
+        let body = vec![7u8; 1_000];
+        let (addr, _, _, stop) = spawn_file_server(body.clone()).await;
+        let dir = sync_temp_dir("cancel");
+        let store = Arc::new(StdMutex::new(
+            ModelStore::open(dir.join("models"), 1 << 30).unwrap(),
+        ));
+        let installed = Arc::new(StdMutex::new(Vec::new()));
+        let request = sync_request(
+            "demo",
+            "demo.gguf",
+            &body,
+            format!("http://{addr}/demo/demo.gguf"),
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let progresses = run_and_collect(request, store.clone(), installed, cancel).await;
+
+        let last = progresses.last().unwrap();
+        assert_eq!(phase(last), SyncPhase::Failed);
+        assert_eq!(last.error, "cancelled");
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .get("demo")
+                .is_some_and(|record| record.state == DiskState::Failed),
+            "a cancelled sync must not stay Syncing"
+        );
+
+        stop.cancel();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

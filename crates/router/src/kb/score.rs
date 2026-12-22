@@ -1,7 +1,7 @@
 //! Vector similarity, BM25 keyword scoring and embedding blob encoding.
 
 /// Scale `vector` to unit length in place (no-op for the zero vector).
-pub fn normalize(vector: &mut [f32]) {
+pub(crate) fn normalize(vector: &mut [f32]) {
     let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > f32::EPSILON {
         for value in vector.iter_mut() {
@@ -11,12 +11,12 @@ pub fn normalize(vector: &mut [f32]) {
 }
 
 /// Dot product; cosine similarity for unit vectors.
-pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// Lowercase ASCII words plus CJK characters and character bigrams.
-pub fn tokenize(text: &str) -> Vec<String> {
+pub(crate) fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut word = String::new();
     for ch in text.chars() {
@@ -51,7 +51,7 @@ fn is_cjk(ch: char) -> bool {
 }
 
 /// Okapi BM25 of each document against the query terms.
-pub fn bm25(query: &[String], documents: &[&str]) -> Vec<f32> {
+pub(crate) fn bm25(query: &[String], documents: &[&str]) -> Vec<f32> {
     const K1: f32 = 1.2;
     const B: f32 = 0.75;
     let tokenized: Vec<Vec<String>> = documents.iter().map(|doc| tokenize(doc)).collect();
@@ -80,7 +80,7 @@ pub fn bm25(query: &[String], documents: &[&str]) -> Vec<f32> {
     scores
 }
 
-pub fn min_max(values: &[f32]) -> (f32, f32) {
+pub(crate) fn min_max(values: &[f32]) -> (f32, f32) {
     values
         .iter()
         .copied()
@@ -90,7 +90,7 @@ pub fn min_max(values: &[f32]) -> (f32, f32) {
 }
 
 /// Min-max to [0, 1]; a flat list scores 0 everywhere.
-pub fn scale01(value: f32, min: f32, max: f32) -> f32 {
+pub(crate) fn scale01(value: f32, min: f32, max: f32) -> f32 {
     if max - min <= f32::EPSILON {
         0.0
     } else {
@@ -98,16 +98,32 @@ pub fn scale01(value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-pub fn vector_to_blob(vector: &[f32]) -> Vec<u8> {
+pub(crate) fn vector_to_blob(vector: &[f32]) -> Vec<u8> {
     vector
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect()
 }
 
-pub fn blob_to_vector(blob: &[u8]) -> Vec<f32> {
+pub(crate) fn blob_to_vector(blob: &[u8]) -> Vec<f32> {
     blob.chunks_exact(4)
         .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         .collect()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::blob_to_vector;
+    use super::vector_to_blob;
+    use super::*;
+
+    #[test]
+    fn vectors_roundtrip_and_normalize() {
+        let mut vector = vec![3.0, 4.0];
+        normalize(&mut vector);
+        assert!((vector[0] - 0.6).abs() < 1e-6);
+        assert!((vector[1] - 0.8).abs() < 1e-6);
+        let blob = vector_to_blob(&vector);
+        assert_eq!(blob_to_vector(&blob), vector);
+    }
+}

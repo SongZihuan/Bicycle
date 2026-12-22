@@ -26,8 +26,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::{
     api::{
         OpenAiJson,
-        errors::{chat_error_response, openai_error, worker_error},
-        sse::StopBuffer,
+        errors::{aggregate_error_response, chat_error_response, openai_error},
+        sse::{StopBuffer, sse_json},
     },
     control::worker_link::Generation,
     conversations::store::MessageStatus,
@@ -205,91 +205,29 @@ async fn collect(
     token_timeout: Duration,
     recorder: &mut TurnRecorder,
 ) -> Result<Completion, Response> {
-    let mut text = String::new();
-    let mut timeout = ttft;
-
-    let (usage, finish) = loop {
-        match chat::next_event(&mut generation, timeout).await {
-            PumpEvent::Started { .. } => timeout = token_timeout,
-            PumpEvent::Token(token) => {
-                timeout = token_timeout;
-                text.push_str(&token);
-            }
-            PumpEvent::Finished { usage, finish } => break (usage, finish),
-            PumpEvent::Failed { code, message } => {
-                recorder
-                    .finish(&text, MessageStatus::Error, "error", None, Some(&message))
-                    .await;
-                return Err(worker_error(code, message));
-            }
-            PumpEvent::Timeout => {
-                recorder
-                    .finish(
-                        &text,
-                        MessageStatus::Error,
-                        "timeout",
-                        None,
-                        Some("worker_timeout"),
-                    )
-                    .await;
-                return Err(openai_error(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "timeout",
-                    "The worker did not answer in time.",
+    match chat::aggregate(&mut generation, stop.as_ref(), ttft, token_timeout).await {
+        Ok(done) => {
+            let finish_name = done.finish.as_str();
+            recorder
+                .finish(
+                    &done.text,
+                    MessageStatus::Complete,
+                    finish_name,
+                    done.usage,
                     None,
-                    Some("worker_timeout"),
-                ));
-            }
-            PumpEvent::Disconnected => {
-                recorder
-                    .finish(
-                        &text,
-                        MessageStatus::Error,
-                        "error",
-                        None,
-                        Some("worker_disconnected"),
-                    )
-                    .await;
-                return Err(openai_error(
-                    StatusCode::BAD_GATEWAY,
-                    "server_error",
-                    "The worker connection closed before the request finished.",
-                    None,
-                    Some("worker_disconnected"),
-                ));
-            }
+                )
+                .await;
+            Ok(Completion {
+                text: done.text,
+                usage: done.usage.unwrap_or_default(),
+                finish: done.finish,
+            })
         }
-    };
-
-    // A client stop sequence wins over the worker's own finish reason.
-    let finish = if let Some(stop) = &stop
-        && let Some(index) = stop.find(&text)
-    {
-        text.truncate(index);
-        OpenAiFinish::Stop
-    } else {
-        finish
-    };
-
-    let finish_name = match finish {
-        OpenAiFinish::Stop => "stop",
-        OpenAiFinish::Length => "length",
-        _ => "stop",
-    };
-    recorder
-        .finish(
-            &text,
-            MessageStatus::Complete,
-            finish_name,
-            Some(usage),
-            None,
-        )
-        .await;
-    Ok(Completion {
-        text,
-        usage,
-        finish,
-    })
+        Err(err) => {
+            recorder.record_aggregate_error(&err).await;
+            Err(aggregate_error_response(&err))
+        }
+    }
 }
 
 /// Forward worker tokens as legacy completion SSE chunks.
@@ -421,11 +359,7 @@ async fn finish_chunk(
     emitted: &str,
     usage: Option<Usage>,
 ) {
-    let finish_name = match finish {
-        OpenAiFinish::Stop => "stop",
-        OpenAiFinish::Length => "length",
-        _ => "stop",
-    };
+    let finish_name = finish.as_str();
     recorder
         .finish(emitted, MessageStatus::Complete, finish_name, usage, None)
         .await;
@@ -447,8 +381,4 @@ async fn fail_chunk(recorder: &mut TurnRecorder, emitted: &str, record_error: &s
             Some(record_error),
         )
         .await;
-}
-
-fn sse_json<T: serde::Serialize>(value: &T) -> Event {
-    Event::default().data(serde_json::to_string(value).expect("completion chunks serialize"))
 }
