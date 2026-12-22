@@ -26,6 +26,15 @@ import { useToast } from "./Toast";
 const ACCEPTED =
   ".md,.markdown,.txt,.json,.csv,.tsv,.toml,.yaml,.yml,.rs,.py,.ts,.tsx,.js,.jsx,.html,.xml,.log,.sql";
 
+/** One document waiting to be embedded and stored. */
+interface PendingDoc {
+  id: string;
+  name: string;
+  content: string;
+  status: "pending" | "uploading" | "done" | "error";
+  error?: string;
+}
+
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -43,6 +52,10 @@ export function Knowledge({ models }: { models: string[] }) {
   const [embeddingModel, setEmbeddingModel] = useState(models[0] ?? "");
   const [docName, setDocName] = useState("");
   const [docContent, setDocContent] = useState("");
+  /** Documents queued for ingestion, uploaded one by one. */
+  const [queue, setQueue] = useState<PendingDoc[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const queueSeq = useRef(0);
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<KbChunkHit[]>([]);
   /** Query behind the current hits; `null` before the first search. */
@@ -173,16 +186,82 @@ export function Knowledge({ models }: { models: string[] }) {
     });
   }
 
-  const upload = () =>
-    run("upload", async () => {
-      if (!selected || !docName.trim() || !docContent.trim()) return;
-      await addKbDocument(selected.id, docName.trim(), docContent);
-      setDocName("");
-      setDocContent("");
-      await loadDocuments(selected.id);
-      await refreshCollections();
-      notify("文档已入库", "ok");
-    });
+  function enqueue(name: string, content: string) {
+    if (!name.trim() || !content.trim()) return;
+    queueSeq.current += 1;
+    setQueue((prev) => [
+      ...prev,
+      {
+        id: `q${queueSeq.current}`,
+        name: name.trim(),
+        content,
+        status: "pending",
+      },
+    ]);
+  }
+
+  async function enqueueFiles(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    for (const file of Array.from(files)) {
+      try {
+        enqueue(file.name, await file.text());
+      } catch (err) {
+        setError(errorText(err));
+      }
+    }
+  }
+
+  async function uploadQueue() {
+    if (!selected || uploading) return;
+    const collectionId = selected.id;
+    const pending = queue.filter(
+      (doc) => doc.status === "pending" || doc.status === "error",
+    );
+    if (pending.length === 0) return;
+    setUploading(true);
+    setBusy("upload");
+    setError(null);
+    let done = 0;
+    let failed = 0;
+    for (const doc of pending) {
+      setQueue((prev) =>
+        prev.map((item) =>
+          item.id === doc.id
+            ? { ...item, status: "uploading", error: undefined }
+            : item,
+        ),
+      );
+      try {
+        await addKbDocument(collectionId, doc.name, doc.content);
+        done += 1;
+        setQueue((prev) =>
+          prev.map((item) =>
+            item.id === doc.id ? { ...item, status: "done" } : item,
+          ),
+        );
+      } catch (err) {
+        failed += 1;
+        const message = errorText(err);
+        setQueue((prev) =>
+          prev.map((item) =>
+            item.id === doc.id
+              ? { ...item, status: "error", error: message }
+              : item,
+          ),
+        );
+      }
+    }
+    await loadDocuments(collectionId);
+    await refreshCollections();
+    // Successful rows leave the queue; failures stay for a retry.
+    setQueue((prev) => prev.filter((item) => item.status !== "done"));
+    setUploading(false);
+    setBusy(null);
+    notify(
+      failed === 0 ? `${done} 个文档已入库` : `${done} 个成功，${failed} 个失败`,
+      failed === 0 ? "ok" : "warn",
+    );
+  }
 
   function removeDocument(document: KbDocument) {
     if (!confirm(`删除文档「${document.name}」？`)) return;
@@ -247,18 +326,6 @@ export function Knowledge({ models }: { models: string[] }) {
       setAnswer(null);
     } finally {
       setAsking(false);
-    }
-  }
-
-  async function readFile(file: File | undefined) {
-    if (!file) return;
-    try {
-      const text = await file.text();
-      setDocName(file.name);
-      setDocContent(text);
-      notify(`已载入 ${file.name}`, "ok");
-    } catch (err) {
-      setError(errorText(err));
     }
   }
 
@@ -593,7 +660,7 @@ export function Knowledge({ models }: { models: string[] }) {
                 <button
                   className="ghost small"
                   onClick={() => fileRef.current?.click()}
-                  disabled={busy !== null}
+                  disabled={uploading}
                 >
                   <Icon name="file" size={13} /> 选择文件
                 </button>
@@ -601,9 +668,10 @@ export function Knowledge({ models }: { models: string[] }) {
                   ref={fileRef}
                   type="file"
                   hidden
+                  multiple
                   accept={ACCEPTED}
                   onChange={(event) => {
-                    void readFile(event.target.files?.[0]);
+                    void enqueueFiles(event.target.files);
                     event.target.value = "";
                   }}
                 />
@@ -615,27 +683,104 @@ export function Knowledge({ models }: { models: string[] }) {
                   onChange={(event) => setDocName(event.target.value)}
                 />
                 <textarea
-                  placeholder="粘贴文本 / Markdown，或把文件拖到这里…"
+                  placeholder="粘贴文本 / Markdown，或把文件拖到这里（可多选）…"
                   value={docContent}
                   onChange={(event) => setDocContent(event.target.value)}
                   onDragOver={(event) => event.preventDefault()}
                   onDrop={(event) => {
                     event.preventDefault();
-                    void readFile(event.dataTransfer.files?.[0]);
+                    void enqueueFiles(event.dataTransfer.files);
                   }}
                 />
                 <div className="kb-upload-foot">
                   <span className="muted tiny">{docContent.length} 字符</span>
                   <button
                     className="small"
-                    onClick={() => void upload()}
-                    disabled={busy !== null || !docName.trim() || !docContent.trim()}
+                    onClick={() => {
+                      enqueue(docName, docContent);
+                      setDocName("");
+                      setDocContent("");
+                    }}
+                    disabled={uploading || !docName.trim() || !docContent.trim()}
                   >
-                    <Icon name="plus" size={13} />
-                    {busy === "upload" ? "入库中…" : "入库"}
+                    <Icon name="plus" size={13} /> 加入队列
                   </button>
                 </div>
               </div>
+
+              {queue.length > 0 && (
+                <div className="kb-queue">
+                  {queue.map((doc) => (
+                    <div key={doc.id} className={`kb-queue-row ${doc.status}`}>
+                      <Icon name="file" size={12} />
+                      <span className="kb-queue-name" title={doc.name}>
+                        {doc.name}
+                      </span>
+                      <span className="muted tiny">{doc.content.length} 字符</span>
+                      <span
+                        className={`badge ${
+                          doc.status === "error"
+                            ? "danger"
+                            : doc.status === "done"
+                              ? "ok"
+                              : ""
+                        }`}
+                      >
+                        {doc.status === "pending"
+                          ? "待入库"
+                          : doc.status === "uploading"
+                            ? "入库中"
+                            : doc.status === "done"
+                              ? "已完成"
+                              : "失败"}
+                      </span>
+                      <button
+                        className="icon-btn"
+                        title="移除"
+                        disabled={doc.status === "uploading"}
+                        onClick={() =>
+                          setQueue((prev) => prev.filter((item) => item.id !== doc.id))
+                        }
+                      >
+                        <Icon name="x" size={11} />
+                      </button>
+                      {doc.error && (
+                        <span className="kb-queue-error tiny">{doc.error}</span>
+                      )}
+                    </div>
+                  ))}
+                  <div className="kb-queue-foot">
+                    <span className="muted tiny">
+                      {
+                        queue.filter(
+                          (doc) => doc.status === "pending" || doc.status === "error",
+                        ).length
+                      }{" "}
+                      个待入库
+                    </span>
+                    <button
+                      className="ghost small"
+                      onClick={() => setQueue([])}
+                      disabled={uploading}
+                    >
+                      清空
+                    </button>
+                    <button
+                      className="small"
+                      onClick={() => void uploadQueue()}
+                      disabled={
+                        uploading ||
+                        !queue.some(
+                          (doc) => doc.status === "pending" || doc.status === "error",
+                        )
+                      }
+                    >
+                      <Icon name="plus" size={13} />
+                      {uploading ? "入库中…" : "全部入库"}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="kb-section">

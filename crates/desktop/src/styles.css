@@ -4056,3 +4056,54 @@ tbody tr:last-child td {
 .composer-workspace select {
   max-width: 170px;
 }
+
+.kb-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.kb-queue-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11.5px;
+}
+
+.kb-queue-row.done {
+  opacity: 0.6;
+}
+
+.kb-queue-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-queue-row .badge {
+  margin-left: auto;
+}
+
+.kb-queue-error {
+  flex-basis: 100%;
+  color: var(--danger);
+}
+
+.kb-queue-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.kb-queue-foot .muted {
+  margin-right: auto;
+}
