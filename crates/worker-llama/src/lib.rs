@@ -98,8 +98,21 @@ pub enum KvCacheType {
     F16,
     /// 8-bit: the phone default, half the memory of f16.
     Q8_0,
-    /// 4-bit: smallest, lowest quality.
+    /// 4-bit: disabled at context creation (causes gibberish on Qwen-class models).
     Q4_0,
+}
+
+/// Clamp KV cache type to types known to preserve model output quality.
+///
+/// Q4_0 K/V quantization is never used for context creation (even when
+/// requested explicitly or stored in older app preferences): it degrades
+/// attention enough to produce gibberish on models such as Qwen2.5. Memory
+/// pressure is handled by shrinking context in auto tuning instead.
+pub(crate) fn normalize_kv_type(kv: KvCacheType) -> KvCacheType {
+    match kv {
+        KvCacheType::Q4_0 => KvCacheType::Q8_0,
+        other => other,
+    }
 }
 
 impl KvCacheType {
@@ -676,6 +689,13 @@ impl Engine for LlamaEngine {
             KvType::F16 => KvCacheType::F16,
             KvType::Q8_0 => KvCacheType::Q8_0,
             KvType::Q4_0 => KvCacheType::Q4_0,
+        };
+        let kv_type = {
+            let normalized = normalize_kv_type(kv_type);
+            if normalized != kv_type {
+                tracing::warn!(%model_id, "q4_0 KV cache is unsupported; using q8_0 instead");
+            }
+            normalized
         };
         let (n_batch, n_ubatch) =
             auto_plan.map_or((N_BATCH, N_UBATCH), |plan| (plan.n_batch, plan.n_ubatch));
@@ -1515,6 +1535,13 @@ mod tests {
     use crate::{Utf8Buffer, reusable_prefix};
 
     use super::*;
+
+    #[test]
+    fn q4_kv_is_normalized_to_q8() {
+        assert_eq!(normalize_kv_type(KvCacheType::Q4_0), KvCacheType::Q8_0);
+        assert_eq!(normalize_kv_type(KvCacheType::Q8_0), KvCacheType::Q8_0);
+        assert_eq!(normalize_kv_type(KvCacheType::F16), KvCacheType::F16);
+    }
 
     #[test]
     fn utf8_buffer_joins_split_sequences() {

@@ -32,10 +32,17 @@ class EnginePrefs(context: Context) {
         get() = prefs.getBoolean(KEY_THREADS_MANUAL, threads > 0)
         set(value) = prefs.edit().putBoolean(KEY_THREADS_MANUAL, value).apply()
 
-    /** KV cache element type: [KV_F16], [KV_Q8_0] or [KV_Q4_0]. */
+    /** KV cache element type: [KV_F16] or [KV_Q8_0] (legacy q4_0 is upgraded to q8_0). */
     var kvType: String
-        get() = prefs.getString(KEY_KV, KV_Q8_0) ?: KV_Q8_0
-        set(value) = prefs.edit().putString(KEY_KV, value).apply()
+        get() {
+            val stored = prefs.getString(KEY_KV, KV_Q8_0) ?: KV_Q8_0
+            // Legacy Q4_0 setting produces broken output on Qwen-class models.
+            return if (stored == KV_Q4_0) KV_Q8_0 else stored
+        }
+        set(value) {
+            val safe = if (value == KV_Q4_0) KV_Q8_0 else value
+            prefs.edit().putString(KEY_KV, safe).apply()
+        }
 
     /** The user pinned [kvType] instead of letting auto choose. */
     var kvManual: Boolean

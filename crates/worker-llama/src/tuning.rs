@@ -184,24 +184,13 @@ fn choose_kv_and_ctx(
     compute: u64,
     target: u32,
 ) -> (KvCacheType, u32) {
+    // Never trade KV precision below Q8_0: Q4_0 KV destroys attention quality
+    // on models like Qwen (gibberish output). Shrink the context instead.
     let q8_fit = context_fit(model, budget, compute, KvCacheType::Q8_0);
     if q8_fit >= target {
-        return (KvCacheType::Q8_0, target);
-    }
-
-    let q4_fit = context_fit(model, budget, compute, KvCacheType::Q4_0);
-    if q4_fit >= target {
-        return (KvCacheType::Q4_0, target);
-    }
-
-    // Neither type holds the whole request. Keep Q8 while it covers at least
-    // half the request; below that the extra context is worth more than the
-    // KV precision.
-    let q8_floor = (target / 2).max(MIN_CTX);
-    if q8_fit >= q8_floor {
-        (KvCacheType::Q8_0, q8_fit.max(MIN_CTX))
+        (KvCacheType::Q8_0, target)
     } else {
-        (KvCacheType::Q4_0, q4_fit.max(MIN_CTX))
+        (KvCacheType::Q8_0, q8_fit.max(MIN_CTX))
     }
 }
 
@@ -278,24 +267,29 @@ mod tests {
     fn oversized_model_falls_back_to_small_context_and_mmap() {
         let plan = plan(8192, llama_7b(), 4 * GIB, false);
 
-        assert_eq!(plan.kv_type, KvCacheType::Q4_0);
+        assert_eq!(plan.kv_type, KvCacheType::Q8_0);
         assert_eq!(plan.n_ctx, MIN_CTX);
         assert_eq!(plan.load_mode, ModelLoadMode::Mmap);
         assert_eq!(plan.n_ubatch, 128);
     }
 
     #[test]
-    fn q4_kv_is_chosen_when_q8_holds_less_than_half() {
-        // 7B on 7GB available: Q8 cannot hold half of 8192, Q4 holds more.
+    fn q4_kv_is_never_planned_even_when_q8_holds_less_than_half() {
+        // 7B on 7GB available: Q8 cannot hold half of 8192, but Q4 is never
+        // used because it produces gibberish on sensitive models. Shrink ctx.
         let plan = plan(8192, llama_7b(), 7 * GIB, false);
 
-        assert_eq!(plan.kv_type, KvCacheType::Q4_0);
+        assert_eq!(plan.kv_type, KvCacheType::Q8_0);
         assert!(
-            plan.n_ctx > 4096,
-            "Q4 should buy more than half: {}",
+            plan.n_ctx >= MIN_CTX,
+            "context keeps the floor: {}",
             plan.n_ctx
         );
-        assert!(plan.n_ctx < 8192);
+        assert!(
+            plan.n_ctx < 8192,
+            "context shrinks to fit Q8 KV: {}",
+            plan.n_ctx
+        );
     }
 
     #[test]
