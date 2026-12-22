@@ -100,10 +100,7 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
     let advertise_ip = advertise_host
         .parse::<std::net::Ipv4Addr>()
         .ok()
-        .or_else(|| match local_ip_address::local_ip() {
-            Ok(std::net::IpAddr::V4(ip)) => Some(ip),
-            _ => None,
-        });
+        .or_else(crate::control::nodes::discovery::default_route_ip);
 
     // mDNS: advertise the worker endpoint so phones can find this PC. Kept
     // alive for the whole run; failure only loses automatic discovery.

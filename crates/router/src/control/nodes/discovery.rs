@@ -273,17 +273,30 @@ pub fn advertise_host(config: &crate::config::RouterConfig) -> String {
     auto_host().unwrap_or_else(|| "127.0.0.1".to_owned())
 }
 
+/// Default-route local IP chosen by the OS routing table.
+///
+/// Binding and `connect`ing a UDP socket only makes the kernel pick the source
+/// address for the route; no packet is ever sent. `192.0.2.1` is TEST-NET-1
+/// (RFC 5737), which is never a local subnet address, so the lookup always
+/// exercises the default route.
+pub(crate) fn default_route_ip() -> Option<std::net::Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    socket.connect(("192.0.2.1", 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) => Some(ip),
+        std::net::IpAddr::V6(_) => None,
+    }
+}
+
 /// Best guess for the address a phone on the LAN can reach.
 ///
 /// The default-route address wins when it is a private IPv4 (the usual Wi-Fi
 /// case). VPN adapters (e.g. `198.18.0.0/15`) are skipped in favour of a
 /// private interface address.
 fn auto_host() -> Option<String> {
-    // The library reports the address of the default route: the interface a
-    // phone on the same network reaches.
-    let routed = local_ip_address::local_ip().ok();
+    let routed = default_route_ip();
 
-    if let Some(std::net::IpAddr::V4(ip)) = routed
+    if let Some(ip) = routed
         && ip.is_private()
         && !ip.is_link_local()
     {
@@ -356,6 +369,13 @@ mod tests {
     use crate::control::access::pairing::RouterIdentity;
     use bicycle_protocol::version::PROTOCOL_VERSION;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn default_route_ip_returns_ipv4_or_none() {
+        if let Some(ip) = default_route_ip() {
+            assert!(!ip.is_unspecified());
+        }
+    }
 
     fn identity() -> RouterIdentity {
         RouterIdentity {
