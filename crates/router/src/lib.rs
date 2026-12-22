@@ -1,45 +1,29 @@
 //! PC-side control plane for Bicycle.
 //!
-//! Responsibilities (see `docs/architecture.md` §5.1):
+//! Layering (see `docs/architecture.md`):
 //!
-//! - own the model repository (PC is the single source of truth),
-//! - keep the device registry of paired phones,
-//! - serve model files to phones over the LAN,
-//! - expose an OpenAI-compatible API to local clients,
-//! - schedule requests onto phone workers (V2).
+//! - [`control`]: pairing & API keys (`access`), model catalog/downloads (`models`),
+//!   discovery, registry, worker links and scheduling (`nodes`).
+//! - [`inference`]: model placement, generation streaming, embeddings and routing policy.
+//! - [`conversations`]: durable chat history and turn services.
+//! - [`kb`]: document chunk storage, vector retrieval and RAG services.
+//! - [`agent`]: router-side tool loop, MCP client and tool audit trail.
+//! - [`api`]: HTTP transport adapters (`/v1`, `/control`, model file server).
+//!
+//! [`http`] preserves the historical `http::{AppState, build_router}` path used
+//! by the desktop shell and integration tests.
 
 pub mod agent;
-pub mod anthropic_api;
-pub mod api_keys;
-pub mod api_keys_api;
-pub mod audit;
-pub mod chat;
-pub mod completions_api;
+pub mod api;
 pub mod config;
-pub mod control_api;
-pub mod conversations_api;
-pub mod discovery;
-pub mod downloader;
-pub mod embeddings_api;
-pub mod grammar;
+pub mod control;
+pub mod conversations;
 pub mod http;
+pub mod inference;
 pub mod kb;
-pub mod kb_api;
-pub mod local_worker;
+pub mod state;
+
 pub mod logging;
 pub mod logos;
-pub mod mcp;
-pub mod pairing;
 mod private_file;
-pub mod registry;
-pub mod repo;
-pub mod responses_api;
-pub mod routing;
-pub mod scheduler;
 pub mod server;
-pub mod session;
-pub mod session_api;
-pub mod tools;
-pub mod worker_link;
-pub mod workspace;
-pub mod workspace_api;

@@ -14,14 +14,14 @@ use axum::{
 };
 use bicycle_router::{
     config::RouterConfig,
-    downloader::DownloadManager,
+    control::downloader::DownloadManager,
+    control::pairing::PairingManager,
+    control::registry::DeviceRegistry,
+    control::repo::ModelRepository,
+    control::scheduler::Scheduler,
+    control::worker_link::WorkerLink,
+    conversations::store::SessionStore,
     http::{AppState, build_router},
-    pairing::PairingManager,
-    registry::DeviceRegistry,
-    repo::ModelRepository,
-    scheduler::Scheduler,
-    session::SessionStore,
-    worker_link::WorkerLink,
 };
 use bicycle_worker_core::{
     engine::MockEngine,
@@ -133,7 +133,7 @@ async fn overview_auth_and_worker_model_control() {
 
     // A paired but offline phone must still show up in the overview.
     let mut registry = DeviceRegistry::load(dir.join("devices.json")).unwrap();
-    registry.upsert(bicycle_router::registry::DeviceEntry {
+    registry.upsert(bicycle_router::control::registry::DeviceEntry {
         id: "phone-off".into(),
         name: "Offline Pixel".into(),
         fingerprint: "sha256:ab".into(),
@@ -180,12 +180,12 @@ async fn overview_auth_and_worker_model_control() {
         workers: connections.clone(),
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::mcp::McpManager::default()),
+        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
         audit: std::sync::Arc::new(
-            bicycle_router::audit::AuditLog::open_in_memory()
+            bicycle_router::agent::audit::AuditLog::open_in_memory()
                 .await
                 .unwrap(),
         ),

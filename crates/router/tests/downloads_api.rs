@@ -14,14 +14,14 @@ use axum::{
 };
 use bicycle_router::{
     config::{RepoConfig, RouterConfig},
-    downloader::DownloadManager,
+    control::downloader::DownloadManager,
+    control::pairing::PairingManager,
+    control::registry::DeviceRegistry,
+    control::repo::ModelRepository,
+    control::scheduler::Scheduler,
+    control::worker_link::ConnectionManager,
+    conversations::store::SessionStore,
     http::{AppState, build_router},
-    pairing::PairingManager,
-    registry::DeviceRegistry,
-    repo::ModelRepository,
-    scheduler::Scheduler,
-    session::SessionStore,
-    worker_link::ConnectionManager,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -133,12 +133,12 @@ async fn download_lifecycle_over_the_control_api() {
         workers: ConnectionManager::new(),
         scheduler: Arc::new(tokio::sync::Mutex::new(Scheduler::default())),
         pairing,
-        api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::mcp::McpManager::default()),
+        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
         audit: std::sync::Arc::new(
-            bicycle_router::audit::AuditLog::open_in_memory()
+            bicycle_router::agent::audit::AuditLog::open_in_memory()
                 .await
                 .unwrap(),
         ),

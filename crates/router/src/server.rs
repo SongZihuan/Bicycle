@@ -21,18 +21,18 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_rustls::TlsAcceptor;
 
 use crate::{
-    api_keys::ApiKeyStore,
+    api::build_router,
     config::RouterConfig,
-    discovery::{MdnsBroadcast, SERVICE_TYPE, UDP_DISCOVERY_PORT, UdpResponder},
-    downloader::DownloadManager,
-    http::{AppState, build_router},
-    // local_worker, // paused: the PC only routes for now
-    pairing::PairingManager,
-    registry::DeviceRegistry,
-    repo::ModelRepository,
-    scheduler::Scheduler,
-    session::{DB_FILE, SessionRuntimes, SessionStore},
-    worker_link::WorkerLink,
+    control::api_keys::ApiKeyStore,
+    control::discovery::{MdnsBroadcast, SERVICE_TYPE, UDP_DISCOVERY_PORT, UdpResponder},
+    control::downloader::DownloadManager,
+    control::pairing::PairingManager,
+    control::registry::DeviceRegistry,
+    control::repo::ModelRepository,
+    control::scheduler::Scheduler,
+    control::worker_link::WorkerLink,
+    conversations::store::{DB_FILE, SessionRuntimes, SessionStore},
+    state::AppState,
 };
 
 /// Start every router service. Runs until the HTTP listener fails.
@@ -93,7 +93,7 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
 
     // Address phones dial for this PC. mDNS publishes it as an A record only:
     // an IPv6 address resolved by the phone cannot reach the IPv4 worker port.
-    let advertise_host = crate::control_api::advertise_host(&config);
+    let advertise_host = crate::control::nodes::discovery::advertise_host(&config);
     let advertise_ip = advertise_host
         .parse::<std::net::Ipv4Addr>()
         .ok()
@@ -143,7 +143,7 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
 
     // Worker link: phones dial this gRPC endpoint and stay connected.
     let scheduler = Arc::new(AsyncMutex::new(Scheduler::default()));
-    let model_pull = crate::worker_link::ModelPull {
+    let model_pull = crate::control::nodes::worker_link::ModelPull {
         repo: repo.clone(),
         downloads: downloads.clone(),
         advertise_host,
@@ -205,9 +205,9 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
             .await
             .context("open knowledge base")?,
     );
-    let mcp = Arc::new(crate::mcp::McpManager::connect(&config.mcp).await);
+    let mcp = Arc::new(crate::agent::mcp::McpManager::connect(&config.mcp).await);
     let audit = Arc::new(
-        crate::audit::AuditLog::open(config.data_dir.join(crate::audit::DB_FILE))
+        crate::agent::audit::AuditLog::open(config.data_dir.join(crate::agent::audit::DB_FILE))
             .await
             .context("open tool audit log")?,
     );

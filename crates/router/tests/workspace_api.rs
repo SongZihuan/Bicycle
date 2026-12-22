@@ -14,14 +14,14 @@ use axum::{
 };
 use bicycle_router::{
     config::{AgentConfig, RepoConfig, RouterConfig},
-    downloader::DownloadManager,
+    control::downloader::DownloadManager,
+    control::pairing::PairingManager,
+    control::registry::DeviceRegistry,
+    control::repo::ModelRepository,
+    control::scheduler::Scheduler,
+    control::worker_link::WorkerLink,
+    conversations::store::SessionStore,
     http::{AppState, build_router},
-    pairing::PairingManager,
-    registry::DeviceRegistry,
-    repo::ModelRepository,
-    scheduler::Scheduler,
-    session::SessionStore,
-    worker_link::WorkerLink,
 };
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
@@ -112,11 +112,11 @@ async fn workspace_files_are_listed_and_read_inside_the_sandbox() {
         workers: link.connections,
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        mcp: Arc::new(bicycle_router::mcp::McpManager::default()),
+        mcp: Arc::new(bicycle_router::agent::mcp::McpManager::default()),
         audit: Arc::new(
-            bicycle_router::audit::AuditLog::open_in_memory()
+            bicycle_router::agent::audit::AuditLog::open_in_memory()
                 .await
                 .unwrap(),
         ),

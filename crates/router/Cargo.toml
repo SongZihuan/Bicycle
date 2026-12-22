@@ -6,12 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# In-process PC worker (compiles the bundled llama.cpp C++ engine). Off by default:
+# the router is a control plane and routes to phone workers.
+local-worker = ["dep:bicycle-worker-core", "dep:bicycle-worker-llama"]
+
 [dependencies]
 anyhow = { workspace = true }
 axum = { workspace = true }
 bicycle-protocol = { workspace = true }
-bicycle-worker-core = { path = "../worker-core" }
-bicycle-worker-llama = { path = "../worker-llama" }
+bicycle-worker-core = { path = "../worker-core", optional = true }
+bicycle-worker-llama = { path = "../worker-llama", optional = true }
 if-addrs = "0.16"
 local-ip-address = "0.6.15"
 mdns-sd = { workspace = true }
@@ -37,11 +43,16 @@ tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+bicycle-worker-core = { path = "../worker-core" }
 async-openai = { workspace = true, features = ["chat-completion", "completions", "embedding", "model", "rustls-no-provider"] }
 tower = { workspace = true, features = ["util"] }
 
 # The KB eval runner is a test binary with its own CLI (`--base-url`, `--gate`,
 # …), so libtest must not swallow the arguments.
+[[test]]
+name = "local_worker"
+required-features = ["local-worker"]
+
 [[test]]
 name = "kb_eval"
 harness = false

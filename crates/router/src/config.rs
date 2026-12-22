@@ -339,7 +339,7 @@ impl Default for RoutingConfig {
 /// One routing rule: an intent label mapped to a model and optionally a node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingRule {
-    /// One of [`crate::routing::INTENTS`].
+    /// One of [`crate::inference::routing::INTENTS`].
     pub intent: String,
     /// Model that runs requests of this intent.
     pub model: String,

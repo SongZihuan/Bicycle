@@ -17,4 +17,5 @@ android/local.properties
 # Release signing material: never commit the keystore or its passwords.
 android/keystore/
 android/keystore.properties
-
+docs/agent-crate-extraction.md
+AGENTS.md

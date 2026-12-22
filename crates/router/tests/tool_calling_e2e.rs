@@ -15,14 +15,14 @@ use axum::{
 use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
 use bicycle_router::{
     config::{RepoConfig, RouterConfig},
-    downloader::DownloadManager,
+    control::downloader::DownloadManager,
+    control::pairing::PairingManager,
+    control::registry::DeviceRegistry,
+    control::repo::ModelRepository,
+    control::scheduler::Scheduler,
+    control::worker_link::{ConnectionManager, WorkerLink},
+    conversations::store::SessionStore,
     http::{AppState, build_router},
-    pairing::PairingManager,
-    registry::DeviceRegistry,
-    repo::ModelRepository,
-    scheduler::Scheduler,
-    session::SessionStore,
-    worker_link::{ConnectionManager, WorkerLink},
 };
 use bicycle_worker_core::{
     engine::MockEngine,
@@ -201,11 +201,11 @@ async fn fixture(name: &str, reply: &[&str]) -> Fixture {
         workers: connections,
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::mcp::McpManager::default()),
+        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
         audit: std::sync::Arc::new(
-            bicycle_router::audit::AuditLog::open_in_memory()
+            bicycle_router::agent::audit::AuditLog::open_in_memory()
                 .await
                 .unwrap(),
         ),
