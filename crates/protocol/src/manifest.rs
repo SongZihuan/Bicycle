@@ -111,6 +111,23 @@ impl ModelManifest {
         .then_some(logo)
     }
 
+    /// Resolve the context length to pass when loading this model.
+    ///
+    /// An explicit caller `requested` value wins, then `n_ctx_default` from
+    /// `catalog.json`, then the router/worker `fallback`. The result is always
+    /// capped by `n_ctx_max`.
+    pub fn resolve_n_ctx(&self, requested: Option<u32>, fallback: u32) -> u32 {
+        let ctx = requested
+            .filter(|n| *n > 0)
+            .or(self.n_ctx_default.filter(|n| *n > 0))
+            .unwrap_or(fallback);
+        if self.n_ctx_max > 0 {
+            ctx.min(self.n_ctx_max)
+        } else {
+            ctx
+        }
+    }
+
     /// Validate all invariants required by the repository and workers.
     pub fn validate(&self) -> Result<(), ManifestError> {
         if !is_valid_id(&self.id) {
@@ -312,6 +329,26 @@ mod tests {
         m.logo = Some("https://example.com/qwen.svg".into());
         m.validate().unwrap();
         assert_eq!(m.logo_file(), None, "a URL is not a local file");
+    }
+
+    #[test]
+    fn resolve_n_ctx_prefers_request_then_default_then_fallback_capped_by_max() {
+        let m = sample(); // n_ctx_default = 8192, n_ctx_max = 32768
+        assert_eq!(m.resolve_n_ctx(Some(4096), 16384), 4096);
+        assert_eq!(m.resolve_n_ctx(None, 16384), 8192);
+        assert_eq!(m.resolve_n_ctx(Some(0), 16384), 8192);
+        assert_eq!(m.resolve_n_ctx(None, 65536), 8192); // default wins over fallback
+        assert_eq!(m.resolve_n_ctx(Some(65536), 16384), 32768); // capped by n_ctx_max
+
+        let mut no_default = m.clone();
+        no_default.n_ctx_default = None;
+        assert_eq!(no_default.resolve_n_ctx(None, 16384), 16384);
+        assert_eq!(no_default.resolve_n_ctx(None, 65536), 32768);
+
+        let mut small = m.clone();
+        small.n_ctx_max = 2048;
+        small.n_ctx_default = Some(4096);
+        assert_eq!(small.resolve_n_ctx(None, 8192), 2048);
     }
 
     #[test]

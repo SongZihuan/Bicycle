@@ -383,7 +383,8 @@ impl LlamaEngine {
         self.tuning = tuning;
     }
 
-    /// Offload this many layers to the GPU backend (0 = CPU only).
+    /// Offload this many layers to the GPU backend (`0` = CPU only, `<0` =
+    /// auto: offload all when a GPU backend is available).
     pub fn with_gpu_layers(mut self, n_gpu_layers: i32) -> Self {
         self.n_gpu_layers = n_gpu_layers;
         self
@@ -586,6 +587,13 @@ impl Engine for LlamaEngine {
         let path = CString::new(path.to_string_lossy().as_bytes())
             .map_err(|_| EngineError::Other("model path contains NUL".into()))?;
 
+        // A negative `with_gpu_layers` value means "auto": offload everything
+        // when a GPU backend is compiled in, run on CPU otherwise.
+        let engine_gpu_layers = if self.n_gpu_layers < 0 {
+            if gpu_offload { ALL_GPU_LAYERS } else { 0 }
+        } else {
+            self.n_gpu_layers
+        };
         // An explicit app value wins over auto; absent values keep the
         // engine's own defaults.
         let gpu_layers = if config.n_gpu_layers > 0 {
@@ -600,7 +608,7 @@ impl Engine for LlamaEngine {
                 0
             }
         } else {
-            self.n_gpu_layers
+            engine_gpu_layers
         };
         // `Auto` means "let the engine decide", not "pin llama.cpp's auto".
         let load_mode_override = self
@@ -670,6 +678,14 @@ impl Engine for LlamaEngine {
         } else {
             config.n_ctx
         };
+        // Respect the model's training context window even when memory auto
+        // tuning is off: running past n_ctx_train degrades attention quality.
+        let train_cap = if facts.n_ctx_train >= tuning::MIN_CTX {
+            facts.n_ctx_train
+        } else {
+            u32::MAX
+        };
+        let requested_ctx = requested_ctx.min(train_cap);
         let auto_plan =
             auto.then(|| tuning::plan(requested_ctx, facts, available.unwrap_or(0), gpu_offload));
         let ctx_cap = self.tuning.n_ctx_cap.filter(|cap| *cap > 0);
@@ -679,7 +695,8 @@ impl Engine for LlamaEngine {
             (Some(plan), None) => plan.n_ctx,
             (None, Some(cap)) => requested_ctx.min(cap),
             (None, None) => requested_ctx,
-        };
+        }
+        .min(train_cap);
         let kv_type = match config.kv_type {
             KvType::Unspecified => self
                 .tuning
@@ -699,12 +716,16 @@ impl Engine for LlamaEngine {
         };
         let (n_batch, n_ubatch) =
             auto_plan.map_or((N_BATCH, N_UBATCH), |plan| (plan.n_batch, plan.n_ubatch));
+        let max_gpu_layers = i32::try_from(facts.n_layer.saturating_add(1)).unwrap_or(i32::MAX);
         let mut applied_gpu_layers =
             if self.tuning.n_gpu_layers.is_some() || config.n_gpu_layers > 0 {
                 gpu_layers
             } else {
                 auto_plan.map_or(gpu_layers, |plan| plan.n_gpu_layers)
             };
+        if applied_gpu_layers > max_gpu_layers {
+            applied_gpu_layers = max_gpu_layers;
+        }
 
         // SAFETY: `model` is loaded and owned here; params are plain values.
         let mut ctx = unsafe {
@@ -765,27 +786,29 @@ impl Engine for LlamaEngine {
                 )
             };
         }
-        if ctx.is_null() && n_ctx > tuning::MIN_CTX {
-            let smaller = (n_ctx / 2).max(tuning::MIN_CTX);
+        // Never fall back to Q4_0 KV here: Q4_0 cache causes gibberish on
+        // models such as Qwen (see normalize_kv_type). Keep Q8_0 (or the F16
+        // fallback above) and halve the context instead.
+        let mut retry_ctx = n_ctx;
+        while ctx.is_null() && retry_ctx > tuning::MIN_CTX {
+            retry_ctx = (retry_ctx / 2).max(tuning::MIN_CTX);
             tracing::warn!(
                 %model_id,
-                n_ctx = smaller,
-                "context allocation failed; retrying smaller with q4_0 KV"
+                n_ctx = retry_ctx,
+                kv = ?effective_kv,
+                "context allocation failed; retrying with smaller context"
             );
             ctx = unsafe {
                 init_context(
                     model,
-                    smaller,
+                    retry_ctx,
                     n_batch,
                     n_ubatch,
                     threads,
                     threads_batch,
-                    KvCacheType::Q4_0,
+                    effective_kv,
                 )
             };
-            if !ctx.is_null() {
-                effective_kv = KvCacheType::Q4_0;
-            }
         }
         if ctx.is_null() {
             // SAFETY: `model` is still owned here.

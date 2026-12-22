@@ -108,7 +108,8 @@ pub async fn remove_device(
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoadBody {
     pub model_id: String,
-    /// Defaults to `worker.default_ctx` from the router config.
+    /// Defaults to the catalog `n_ctx_default` (or `worker.default_ctx`),
+    /// capped by catalog `n_ctx_max`.
     #[serde(default)]
     pub n_ctx: Option<u32>,
 }
@@ -135,7 +136,9 @@ pub async fn load_worker(
         return Err(RouterError::bad_request("model_id is required"));
     }
 
-    let n_ctx = body.n_ctx.unwrap_or(state.config.worker.default_ctx);
+    let n_ctx = state
+        .repo
+        .load_n_ctx(&body.model_id, body.n_ctx, state.config.worker.default_ctx);
     // Keep the worker out of routing for the whole operation: the scheduler
     // only learns the new model when the worker reports it.
     let _switch = state.scheduler.lock().await.begin_switch(&device_id);
@@ -295,7 +298,8 @@ pub struct SwitchBody {
     /// Let the worker sync the model first when it is missing.
     #[serde(default)]
     pub auto_sync: bool,
-    /// Context size for the target; defaults to `worker.default_ctx`.
+    /// Context size for the target; defaults to catalog `n_ctx_default` (or
+    /// `worker.default_ctx`), capped by catalog `n_ctx_max`.
     #[serde(default)]
     pub n_ctx: Option<u32>,
 }
@@ -349,7 +353,11 @@ pub async fn switch_worker(
                 model_id: body.model_id.clone(),
                 on_busy,
                 auto_sync: body.auto_sync,
-                n_ctx: body.n_ctx.unwrap_or(state.config.worker.default_ctx),
+                n_ctx: state.repo.load_n_ctx(
+                    &body.model_id,
+                    body.n_ctx,
+                    state.config.worker.default_ctx,
+                ),
             }),
         )
         .await?;

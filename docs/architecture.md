@@ -751,7 +751,7 @@ switch_busy_policy = "drain"
 [local_worker]
 enabled = true
 device_id = "pc-local"
-n_gpu_layers = 0
+n_gpu_layers = -1
 quota_gb = 200
 ```
 

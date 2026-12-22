@@ -392,6 +392,12 @@ async fn load_model_on_worker(
     device_id: &str,
     model_id: &str,
 ) -> Result<(), ChatError> {
+    // Use the model's catalog default context (bounded by n_ctx_max) instead
+    // of 0, which made the worker inherit a previous model's context or the
+    // engine's hardcoded fallback.
+    let n_ctx = ctx
+        .repo
+        .load_n_ctx(model_id, None, ctx.config.worker.default_ctx);
     let mut generation = ctx
         .workers
         .dispatch(
@@ -402,8 +408,7 @@ async fn load_model_on_worker(
                 // Wait for in-flight work instead of killing other sessions.
                 on_busy: BusyPolicy::Queue as i32,
                 auto_sync: false,
-                // 0 keeps the context already in use (or the engine default).
-                n_ctx: 0,
+                n_ctx,
             }),
         )
         .await?;

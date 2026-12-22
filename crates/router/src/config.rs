@@ -151,7 +151,9 @@ pub struct LocalWorkerConfig {
     pub device_id: String,
     /// Display name; empty uses `<router_name> (PC)`.
     pub name: String,
-    /// Layers offloaded to the GPU backend.
+    /// Layers offloaded to the GPU backend. `<0` (default) = auto (all layers
+    /// when a GPU backend such as Metal is available), `0` = CPU only, `>0` =
+    /// exact layer count.
     pub n_gpu_layers: i32,
     /// Safety bound for the worker's model store, GiB.
     pub quota_gb: u64,
@@ -163,7 +165,7 @@ impl Default for LocalWorkerConfig {
             enabled: true,
             device_id: "pc-local".into(),
             name: String::new(),
-            n_gpu_layers: 0,
+            n_gpu_layers: -1,
             quota_gb: 200,
         }
     }

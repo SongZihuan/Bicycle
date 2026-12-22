@@ -13,7 +13,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
     config::RouterConfig,
-    control::{scheduler::Scheduler, worker_link::ConnectionManager},
+    control::{repo::ModelRepository, scheduler::Scheduler, worker_link::ConnectionManager},
 };
 
 /// Dependencies needed to place and run model generations and embeddings.
@@ -23,4 +23,5 @@ pub struct InferenceContext {
     pub config: Arc<RouterConfig>,
     pub workers: ConnectionManager,
     pub scheduler: Arc<AsyncMutex<Scheduler>>,
+    pub repo: Arc<ModelRepository>,
 }

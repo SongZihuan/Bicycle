@@ -104,6 +104,7 @@ impl From<&AppState> for InferenceContext {
             config: state.config.clone(),
             workers: state.workers.clone(),
             scheduler: state.scheduler.clone(),
+            repo: state.repo.clone(),
         }
     }
 }

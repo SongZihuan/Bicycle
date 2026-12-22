@@ -116,6 +116,16 @@ impl ModelRepository {
         self.read().get(id).cloned()
     }
 
+    /// Context size to request when loading `id` on a worker: explicit
+    /// `requested` > catalog `n_ctx_default` > `fallback`, capped by
+    /// `n_ctx_max`. Unknown models use `requested` or `fallback`.
+    pub fn load_n_ctx(&self, id: &str, requested: Option<u32>, fallback: u32) -> u32 {
+        match self.get(id) {
+            Some(manifest) => manifest.resolve_n_ctx(requested, fallback),
+            None => requested.filter(|n| *n > 0).unwrap_or(fallback),
+        }
+    }
+
     pub fn list(&self) -> Vec<ModelManifest> {
         self.read().values().cloned().collect()
     }
@@ -576,6 +586,24 @@ mod tests {
                 .iter()
                 .any(|model| model["id"] == first_id.as_str())
         );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn load_n_ctx_uses_catalog_defaults_for_known_models() {
+        let root = temp_dir("load-ctx");
+        let repo = ModelRepository::open(root.clone()).unwrap();
+        let mut manifest = sample_manifest("demo", "demo.gguf");
+        manifest.n_ctx_max = 16384;
+        manifest.n_ctx_default = Some(4096);
+        repo.upsert(manifest);
+
+        assert_eq!(repo.load_n_ctx("demo", None, 8192), 4096);
+        assert_eq!(repo.load_n_ctx("demo", Some(2048), 8192), 2048);
+        assert_eq!(repo.load_n_ctx("demo", Some(32768), 8192), 16384);
+        assert_eq!(repo.load_n_ctx("missing", None, 8192), 8192);
+        assert_eq!(repo.load_n_ctx("missing", Some(1024), 8192), 1024);
 
         std::fs::remove_dir_all(root).unwrap();
     }
