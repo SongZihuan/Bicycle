@@ -8,13 +8,14 @@ pub mod public;
 pub mod sse;
 pub mod v1;
 
-use crate::api::errors::openai_error;
+pub use errors::RouterError;
+
+use crate::api::errors::OpenAiError;
 use crate::config::ApiConfig;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request},
     http::{HeaderValue, Method, StatusCode, header},
-    response::Response,
 };
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
@@ -70,7 +71,7 @@ where
     S: Send + Sync,
     T: serde::de::DeserializeOwned,
 {
-    type Rejection = Response;
+    type Rejection = OpenAiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         use axum::extract::rejection::JsonRejection;
@@ -91,7 +92,7 @@ where
                     JsonRejection::BytesRejection(inner) => (inner.status(), "payload_too_large"),
                     _ => (err.status(), "invalid_request"),
                 };
-                openai_error(
+                OpenAiError::new(
                     status,
                     "invalid_request_error",
                     err.body_text(),

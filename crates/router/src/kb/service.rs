@@ -134,11 +134,11 @@ pub enum KbServiceError {
     ModelNotFound { model: String, openai: bool },
     #[error("{message}")]
     CollectionNotFound { message: String, openai: bool },
-    #[error("{0}")]
+    #[error(transparent)]
     Kb(#[from] KbError),
-    #[error("{0}")]
-    Chat(ChatError),
-    #[error("{0}")]
+    #[error(transparent)]
+    Chat(#[from] ChatError),
+    #[error(transparent)]
     Embed(#[from] EmbedError),
     #[error("Another knowledge base query is already running for this collection.")]
     SessionBusy,
@@ -148,12 +148,6 @@ pub enum KbServiceError {
     Timeout,
     #[error("The worker connection closed.")]
     Disconnected,
-}
-
-impl From<ChatError> for KbServiceError {
-    fn from(err: ChatError) -> Self {
-        Self::Chat(err)
-    }
 }
 
 fn bad_input(message: impl Into<String>) -> KbServiceError {
@@ -312,7 +306,7 @@ pub async fn query(
             Ok(None) => {}
             Err(err) => {
                 return Err(KbServiceError::InvalidInput {
-                    message: err,
+                    message: err.to_string(),
                     param: Some("model"),
                     code: Some("routing_failed"),
                 });

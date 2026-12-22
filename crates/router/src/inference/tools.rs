@@ -37,15 +37,47 @@ pub enum Envelope {
     ToolCall { name: String, arguments: Value },
 }
 
+/// Why a `tools` array failed validation.
+#[derive(Debug, thiserror::Error)]
+pub enum ToolSpecError {
+    #[error("`tools` must be an array")]
+    NotArray,
+    #[error("unsupported tool type {kind:?}")]
+    UnsupportedType { kind: String },
+    #[error("tool entry is missing `function`")]
+    MissingFunction,
+    #[error("`function.name` is required")]
+    MissingFunctionName,
+    #[error("tool `name` is required")]
+    MissingToolName,
+    #[error("invalid tool name {name:?}")]
+    InvalidName { name: String },
+    #[error("duplicate tool name {name:?}")]
+    DuplicateName { name: String },
+}
+
+/// Why a `tool_choice` value failed validation.
+#[derive(Debug, thiserror::Error)]
+pub enum ToolChoiceError {
+    #[error("unsupported {label} {value:?}")]
+    Unsupported { label: &'static str, value: String },
+    #[error("{field} is required")]
+    MissingField { field: &'static str },
+    #[error("`tool_choice` names unknown tool {name:?}")]
+    UnknownTool { name: String },
+    #[error("invalid `tool_choice`: {value}")]
+    Invalid { value: String },
+}
+
 /// Parse the OpenAI `tools` array; empty/absent means no tools.
-pub fn parse_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, String> {
+pub fn parse_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, ToolSpecError> {
     let Some(value) = value else {
         return Ok(Vec::new());
     };
     if value.is_null() {
         return Ok(Vec::new());
     }
-    let entries = value.as_array().ok_or("`tools` must be an array")?;
+    let entries = value.as_array().ok_or(ToolSpecError::NotArray)?;
     let mut specs: Vec<ToolSpec> = Vec::new();
     for entry in entries {
         let kind = entry
@@ -53,24 +85,30 @@ pub fn parse_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, String> {
             .and_then(Value::as_str)
             .unwrap_or("function");
         if kind != "function" {
-            return Err(format!("unsupported tool type {kind:?}"));
+            return Err(ToolSpecError::UnsupportedType {
+                kind: kind.to_owned(),
+            });
         }
         let function = entry
             .get("function")
-            .ok_or("tool entry is missing `function`")?;
+            .ok_or(ToolSpecError::MissingFunction)?;
         let name = function
             .get("name")
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
-            .ok_or("`function.name` is required")?;
+            .ok_or(ToolSpecError::MissingFunctionName)?;
         if !name
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
         {
-            return Err(format!("invalid tool name {name:?}"));
+            return Err(ToolSpecError::InvalidName {
+                name: name.to_owned(),
+            });
         }
         if specs.iter().any(|spec| spec.name == name) {
-            return Err(format!("duplicate tool name {name:?}"));
+            return Err(ToolSpecError::DuplicateName {
+                name: name.to_owned(),
+            });
         }
         let description = function
             .get("description")
@@ -91,7 +129,10 @@ pub fn parse_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, String> {
 }
 
 /// Parse `tool_choice` against the offered tools.
-pub fn parse_tool_choice(value: Option<&Value>, tools: &[ToolSpec]) -> Result<ToolChoice, String> {
+pub fn parse_tool_choice(
+    value: Option<&Value>,
+    tools: &[ToolSpec],
+) -> Result<ToolChoice, ToolChoiceError> {
     let Some(value) = value else {
         return Ok(ToolChoice::Auto);
     };
@@ -101,20 +142,29 @@ pub fn parse_tool_choice(value: Option<&Value>, tools: &[ToolSpec]) -> Result<To
             "auto" => Ok(ToolChoice::Auto),
             "none" => Ok(ToolChoice::None),
             "required" => Ok(ToolChoice::Required),
-            other => Err(format!("unsupported `tool_choice` {other:?}")),
+            other => Err(ToolChoiceError::Unsupported {
+                label: "`tool_choice`",
+                value: other.to_owned(),
+            }),
         },
         Value::Object(_) => {
             let name = value
                 .get("function")
                 .and_then(|function| function.get("name"))
                 .and_then(Value::as_str)
-                .ok_or("`tool_choice.function.name` is required")?;
+                .ok_or(ToolChoiceError::MissingField {
+                    field: "`tool_choice.function.name`",
+                })?;
             if !tools.iter().any(|tool| tool.name == name) {
-                return Err(format!("`tool_choice` names unknown tool {name:?}"));
+                return Err(ToolChoiceError::UnknownTool {
+                    name: name.to_owned(),
+                });
             }
             Ok(ToolChoice::Function(name.to_owned()))
         }
-        other => Err(format!("invalid `tool_choice`: {other}")),
+        other => Err(ToolChoiceError::Invalid {
+            value: other.to_string(),
+        }),
     }
 }
 

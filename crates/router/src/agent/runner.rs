@@ -23,12 +23,37 @@ use bicycle_protocol::{
 use serde_json::Value;
 
 use crate::{
-    agent::tools::{self, Envelope, ToolSpec},
+    agent::{
+        mcp::McpError,
+        tools::{self, Envelope, ToolSpec},
+        workspace::WorkspaceError,
+    },
     inference::chat::{self, AggregateError, ChatError},
     inference::{InferenceContext, routing},
-    kb::{DEFAULT_TOP_K, MAX_TOP_K},
+    kb::{DEFAULT_TOP_K, KbError, MAX_TOP_K, service::KbServiceError},
     state::AppState,
 };
+/// Why a router-side tool execution failed.
+///
+/// Display text is fed back to the model and persisted in the audit log.
+#[derive(Debug, thiserror::Error)]
+pub enum ToolError {
+    #[error("tool {name:?} is not permitted by the [agent] configuration")]
+    NotPermitted { name: String },
+    #[error("unknown tool {name:?}")]
+    UnknownTool { name: String },
+    #[error("{field} is required")]
+    MissingArgument { field: &'static str },
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
+    #[error(transparent)]
+    Kb(#[from] KbError),
+    #[error(transparent)]
+    KbQuery(#[from] KbServiceError),
+    #[error(transparent)]
+    Mcp(#[from] McpError),
+}
+
 /// What one agent run ended with.
 #[derive(Debug)]
 pub struct AgentOutcome {
@@ -166,12 +191,14 @@ async fn execute_tool_round(
     name: &str,
     arguments: &Value,
     known: bool,
-) -> Result<String, String> {
+) -> Result<String, ToolError> {
     let started = Instant::now();
     let result = if known {
         execute_tool(state, name, arguments, workspace).await
     } else {
-        Err(format!("unknown tool {name:?}"))
+        Err(ToolError::UnknownTool {
+            name: name.to_owned(),
+        })
     };
     audit(
         state,
@@ -206,18 +233,20 @@ pub async fn execute_tool(
     name: &str,
     arguments: &Value,
     workspace: &Path,
-) -> Result<String, String> {
+) -> Result<String, ToolError> {
     if !state.config.agent.permits(name) {
-        return Err(format!(
-            "tool {name:?} is not permitted by the [agent] configuration"
-        ));
+        return Err(ToolError::NotPermitted {
+            name: name.to_owned(),
+        });
     }
     match name {
         "read_file" => read_file(workspace, arguments),
         "kb_search" => kb_search(state, arguments).await,
         other => match state.mcp.call(other, arguments).await {
-            Some(result) => result,
-            None => Err(format!("unknown tool {other:?}")),
+            Some(result) => result.map_err(ToolError::Mcp),
+            None => Err(ToolError::UnknownTool {
+                name: other.to_owned(),
+            }),
         },
     }
 }
@@ -248,29 +277,34 @@ async fn session_workspace(state: &AppState, session_id: &str) -> PathBuf {
         &state.config.agent.workspace_roots,
         &relative,
     )
-    .unwrap_or(root)
+    .unwrap_or_else(|err| {
+        tracing::warn!(session_id, %err, "cannot resolve session workspace; using default root");
+        root
+    })
 }
 
 /// Read a UTF-8-ish file confined to `root`.
-fn read_file(root: &Path, arguments: &Value) -> Result<String, String> {
+fn read_file(root: &Path, arguments: &Value) -> Result<String, ToolError> {
     let path = arguments
         .get("path")
         .and_then(Value::as_str)
-        .ok_or("`path` is required")?;
-    crate::agent::workspace::read_text(root, path).map(|file| file.content)
+        .ok_or(ToolError::MissingArgument { field: "`path`" })?;
+    Ok(crate::agent::workspace::read_text(root, path)?.content)
 }
 
 /// Embed the query on a worker and search one collection.
-async fn kb_search(state: &AppState, arguments: &Value) -> Result<String, String> {
+async fn kb_search(state: &AppState, arguments: &Value) -> Result<String, ToolError> {
     let collection_id = arguments
         .get("collection_id")
         .and_then(Value::as_str)
-        .ok_or("`collection_id` is required")?;
+        .ok_or(ToolError::MissingArgument {
+            field: "`collection_id`",
+        })?;
     let query = arguments
         .get("query")
         .and_then(Value::as_str)
         .filter(|query| !query.trim().is_empty())
-        .ok_or("`query` is required")?;
+        .ok_or(ToolError::MissingArgument { field: "`query`" })?;
     let top_k = arguments
         .get("top_k")
         .and_then(Value::as_u64)
@@ -280,13 +314,10 @@ async fn kb_search(state: &AppState, arguments: &Value) -> Result<String, String
     let collection = state
         .kb
         .get_collection(collection_id)
-        .await
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| format!("collection {collection_id:?} not found"))?;
+        .await?
+        .ok_or_else(|| ToolError::Kb(KbError::CollectionNotFound(collection_id.to_owned())))?;
     let kb_ctx = crate::kb::service::KbContext::from(state);
-    let hits = crate::kb::service::retrieve(&kb_ctx, &collection, query, top_k)
-        .await
-        .map_err(|err| err.to_string())?;
+    let hits = crate::kb::service::retrieve(&kb_ctx, &collection, query, top_k).await?;
     if hits.is_empty() {
         return Ok("（没有检索到相关内容）".to_owned());
     }
@@ -314,7 +345,7 @@ async fn audit(
     session_id: &str,
     name: &str,
     arguments: &Value,
-    result: &Result<String, String>,
+    result: &Result<String, ToolError>,
     elapsed: Duration,
 ) {
     match result {
@@ -332,14 +363,14 @@ async fn audit(
             tool = name,
             arguments = %arguments,
             ok = false,
-            error,
+            error = %error,
             elapsed_ms = elapsed.as_millis() as u64,
             "tool failed"
         ),
     }
     let (ok, outcome) = match result {
-        Ok(output) => (true, output.as_str()),
-        Err(error) => (false, error.as_str()),
+        Ok(output) => (true, output.clone()),
+        Err(error) => (false, error.to_string()),
     };
     if let Err(err) = state
         .audit
@@ -347,7 +378,7 @@ async fn audit(
             name,
             &arguments.to_string(),
             ok,
-            outcome,
+            &outcome,
             elapsed.as_millis() as i64,
             Some(session_id),
         )
@@ -388,12 +419,31 @@ mod tests {
             &root,
             &serde_json::json!({ "path": format!("../{}", outside.file_name().unwrap().to_string_lossy()) }),
         );
-        assert!(escaped.unwrap_err().contains("escapes"));
+        assert!(escaped.unwrap_err().to_string().contains("escapes"));
 
         let missing = read_file(&root, &serde_json::json!({ "path": "nope.txt" }));
         assert!(missing.is_err());
 
         std::fs::remove_dir_all(root).ok();
         std::fs::remove_file(outside).ok();
+    }
+
+    #[test]
+    fn tool_error_preserves_domain_error_chain() {
+        let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let err = ToolError::Workspace(WorkspaceError::OpenPath {
+            path: "secret.txt".to_owned(),
+            source: io_err,
+        });
+        assert_eq!(err.to_string(), "cannot open \"secret.txt\": denied");
+        // Transparent variants pass the chain through to the underlying `io::Error`.
+        let root = std::error::Error::source(&err).expect("io error is exposed");
+        assert_eq!(
+            root.downcast_ref::<std::io::Error>().map(|err| err.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+
+        let mcp: ToolError = McpError::Closed.into();
+        assert_eq!(mcp.to_string(), "MCP server closed the connection");
     }
 }

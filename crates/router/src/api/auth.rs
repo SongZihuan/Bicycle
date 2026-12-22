@@ -9,7 +9,7 @@ use axum::{
 };
 
 use crate::{
-    api::errors::{openai_error, unauthorized},
+    api::{RouterError, errors::openai_error},
     control::{
         api_keys::{ApiPrincipal, SCOPE_CONVERSATIONS, SCOPE_INFERENCE},
         pairing::constant_time_eq,
@@ -93,7 +93,7 @@ fn provided_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.to_str().ok())
 }
 
-pub(crate) fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+pub(crate) fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), RouterError> {
     let expected = &state.pairing.identity().token;
     let provided = headers
         .get(header::AUTHORIZATION)
@@ -101,6 +101,6 @@ pub(crate) fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Res
         .and_then(|value| value.strip_prefix("Bearer "));
     match provided {
         Some(token) if constant_time_eq(token, expected) => Ok(()),
-        _ => Err(unauthorized()),
+        _ => Err(RouterError::Unauthorized),
     }
 }

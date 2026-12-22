@@ -7,20 +7,19 @@ use axum::{
     Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
 };
-use bicycle_protocol::openai::ErrorResponse;
 
 use crate::{
-    api::auth::authorize,
+    api::{RouterError, auth::authorize},
     control::api_keys::{ApiKeyView, CreateKeyRequest, CreatedKey, UpdateKeyRequest},
     state::AppState,
 };
+
 /// `GET /control/api-keys`
 pub async fn list_keys(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ApiKeyView>>, Response> {
+) -> Result<Json<Vec<ApiKeyView>>, RouterError> {
     authorize(&state, &headers)?;
     Ok(Json(state.api_keys.list()))
 }
@@ -30,13 +29,13 @@ pub async fn get_key(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<ApiKeyView>, Response> {
+) -> Result<Json<ApiKeyView>, RouterError> {
     authorize(&state, &headers)?;
     state
         .api_keys
         .get(&id)
         .map(Json)
-        .ok_or_else(|| not_found(&id))
+        .ok_or_else(|| RouterError::api_key_not_found(&id))
 }
 
 /// `POST /control/api-keys` with `{ name, scopes?, expires_at? }`.
@@ -44,9 +43,9 @@ pub async fn create_key(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<CreateKeyRequest>,
-) -> Result<(StatusCode, Json<CreatedKey>), Response> {
+) -> Result<(StatusCode, Json<CreatedKey>), RouterError> {
     authorize(&state, &headers)?;
-    let created = state.api_keys.create(&request).map_err(key_error)?;
+    let created = state.api_keys.create(&request)?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -56,14 +55,13 @@ pub async fn update_key(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<UpdateKeyRequest>,
-) -> Result<Json<ApiKeyView>, Response> {
+) -> Result<Json<ApiKeyView>, RouterError> {
     authorize(&state, &headers)?;
     state
         .api_keys
-        .update(&id, &request)
-        .map_err(key_error)?
+        .update(&id, &request)?
         .map(Json)
-        .ok_or_else(|| not_found(&id))
+        .ok_or_else(|| RouterError::api_key_not_found(&id))
 }
 
 /// `DELETE /control/api-keys/{id}`
@@ -71,10 +69,10 @@ pub async fn delete_key(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, Response> {
+) -> Result<Json<serde_json::Value>, RouterError> {
     authorize(&state, &headers)?;
-    if !state.api_keys.delete(&id).map_err(key_error)? {
-        return Err(not_found(&id));
+    if !state.api_keys.delete(&id)? {
+        return Err(RouterError::api_key_not_found(&id));
     }
     Ok(Json(serde_json::json!({ "deleted": id })))
 }
@@ -84,45 +82,11 @@ pub async fn rotate_key(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<CreatedKey>, Response> {
+) -> Result<Json<CreatedKey>, RouterError> {
     authorize(&state, &headers)?;
     state
         .api_keys
-        .rotate(&id)
-        .map_err(key_error)?
+        .rotate(&id)?
         .map(Json)
-        .ok_or_else(|| not_found(&id))
-}
-
-fn not_found(id: &str) -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        Json(ErrorResponse::new(
-            "invalid_request_error",
-            format!("api key {id:?} not found"),
-            None,
-            Some("api_key_not_found"),
-        )),
-    )
-        .into_response()
-}
-
-fn key_error(err: crate::control::access::api_keys::ApiKeyError) -> Response {
-    let (status, kind, code) = match err {
-        crate::control::access::api_keys::ApiKeyError::UnknownScope(_) => (
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "invalid_scope",
-        ),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "internal_error",
-        ),
-    };
-    (
-        status,
-        Json(ErrorResponse::new(kind, err.to_string(), None, Some(code))),
-    )
-        .into_response()
+        .ok_or_else(|| RouterError::api_key_not_found(&id))
 }

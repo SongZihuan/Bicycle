@@ -93,7 +93,7 @@ async fn serve_model_logo(State(state): State<AppState>, Path(id): Path<String>)
                     bytes,
                 )
                     .into_response(),
-                Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+                Err(err) => internal_text(err),
             };
         }
         Ok(None) => {}
@@ -151,7 +151,7 @@ async fn serve_model_file(
                 | crate::control::models::repo::RepoError::FileMismatch { .. } => {
                     StatusCode::NOT_FOUND
                 }
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
+                _ => return internal_text(err),
             };
             return (status, err.to_string()).into_response();
         }
@@ -159,11 +159,11 @@ async fn serve_model_file(
 
     let mut file = match tokio::fs::File::open(&path).await {
         Ok(file) => file,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => return internal_text(err),
     };
     let len = match file.metadata().await {
         Ok(meta) => meta.len(),
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => return internal_text(err),
     };
 
     let Some(range_header) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
@@ -173,7 +173,7 @@ async fn serve_model_file(
     match parse_range(range_header, len) {
         Ok(range) => {
             if let Err(err) = file.seek(std::io::SeekFrom::Start(range.start)).await {
-                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+                return internal_text(err);
             }
             let body = Body::from_stream(ReaderStream::with_capacity(
                 file.take(range.len()),
@@ -198,6 +198,12 @@ async fn serve_model_file(
         )
             .into_response(),
     }
+}
+
+/// Log the underlying I/O error server-side and return a generic 500 body.
+fn internal_text(err: impl std::fmt::Display) -> Response {
+    tracing::error!(%err, "public file/logo request failed");
+    (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
 }
 
 fn stream_full(file: tokio::fs::File, len: u64) -> Response {

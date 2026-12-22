@@ -68,25 +68,33 @@ pub struct RoutingDecision {
 /// labeled and mapped through the rules; an error means routing was disabled,
 /// no rule matched and no `default_model` is configured, or the request could
 /// not be labeled. Callers turn that into a structured 400.
+/// Why `"auto"` model routing failed.
+#[derive(Debug, thiserror::Error)]
+pub enum RoutingError {
+    #[error("model {AUTO_MODEL:?} needs [routing] enabled = true")]
+    Disabled,
+    #[error("no routing rule matches intent {intent:?} and no default_model is set")]
+    NoRuleMatch { intent: String },
+}
+
 pub async fn resolve(
     ctx: &InferenceContext,
     user_text: &str,
     requested_model: &str,
-) -> Result<Option<RoutingDecision>, String> {
+) -> Result<Option<RoutingDecision>, RoutingError> {
     if requested_model != AUTO_MODEL {
         return Ok(None);
     }
     let config = &ctx.config.routing;
     if !config.enabled {
-        return Err(format!(
-            "model {AUTO_MODEL:?} needs [routing] enabled = true"
-        ));
+        return Err(RoutingError::Disabled);
     }
     let started = std::time::Instant::now();
     let (intent, classifier) = classify(ctx, user_text).await;
-    let (model, device) = choose_route(config, &intent).ok_or_else(|| {
-        format!("no routing rule matches intent {intent:?} and no default_model is set")
-    })?;
+    let (model, device) =
+        choose_route(config, &intent).ok_or_else(|| RoutingError::NoRuleMatch {
+            intent: intent.clone(),
+        })?;
     Ok(Some(RoutingDecision {
         intent,
         model: model.to_owned(),

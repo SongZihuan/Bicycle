@@ -10,13 +10,12 @@ use axum::{
     Json,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     agent::workspace::{self, MAX_LISTED_FILES, WorkspaceFile, WorkspaceFileContent},
-    api::auth::authorize,
+    api::{RouterError, auth::authorize},
     state::AppState,
 };
 #[derive(Debug, Deserialize)]
@@ -71,14 +70,14 @@ pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
-) -> Result<Json<WorkspaceListing>, Response> {
+) -> Result<Json<WorkspaceListing>, RouterError> {
     authorize(&state, &headers)?;
     let root = workspace_root(&state, query.root.as_deref())?;
     let limit = query
         .limit
         .unwrap_or(MAX_LISTED_FILES)
         .clamp(1, MAX_LISTED_FILES);
-    let mut files = workspace::list(&root, limit).map_err(bad_request)?;
+    let mut files = workspace::list(&root, limit)?;
     let truncated = files.len() >= limit;
     if let Some(needle) = query
         .q
@@ -97,12 +96,10 @@ pub async fn file(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<FileQuery>,
-) -> Result<Json<WorkspaceFileContent>, Response> {
+) -> Result<Json<WorkspaceFileContent>, RouterError> {
     authorize(&state, &headers)?;
     let root = workspace_root(&state, query.root.as_deref())?;
-    workspace::read_text(&root, &query.path)
-        .map(Json)
-        .map_err(bad_request)
+    Ok(Json(workspace::read_text(&root, &query.path)?))
 }
 
 /// `GET /control/workspace/dirs`: selectable workspace directories.
@@ -112,11 +109,11 @@ pub async fn file(
 pub async fn dirs(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<DirsResponse>, Response> {
+) -> Result<Json<DirsResponse>, RouterError> {
     authorize(&state, &headers)?;
     let root = state.config.data_dir.join("workspace");
     let mut directories = Vec::new();
-    for sub in workspace::list_dirs(&root, 400).map_err(bad_request)? {
+    for sub in workspace::list_dirs(&root, 400)? {
         directories.push(WorkspaceDir {
             label: if sub.is_empty() {
                 "/（根目录）".to_owned()
@@ -149,14 +146,13 @@ pub async fn create_dir(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<CreateDirRequest>,
-) -> Result<(StatusCode, Json<serde_json::Value>), Response> {
+) -> Result<(StatusCode, Json<serde_json::Value>), RouterError> {
     authorize(&state, &headers)?;
     if request.path.trim().is_empty() {
-        return Err(bad_request("`path` must not be empty".into()));
+        return Err(RouterError::bad_request("`path` must not be empty"));
     }
-    let root = workspace::resolve_dir(&state.config.data_dir.join("workspace"), "")
-        .map_err(bad_request)?;
-    let created = workspace::resolve_dir(&root, request.path.trim()).map_err(bad_request)?;
+    let root = workspace::resolve_dir(&state.config.data_dir.join("workspace"), "")?;
+    let created = workspace::resolve_dir(&root, request.path.trim())?;
     let relative = created
         .strip_prefix(&root)
         .unwrap_or(&created)
@@ -170,19 +166,10 @@ pub async fn create_dir(
 
 /// The selected workspace: the sandbox root, one of its subdirectories, or an
 /// authorized external directory.
-fn workspace_root(state: &AppState, root: Option<&str>) -> Result<PathBuf, Response> {
-    workspace::resolve_workspace(
+fn workspace_root(state: &AppState, root: Option<&str>) -> Result<PathBuf, RouterError> {
+    Ok(workspace::resolve_workspace(
         &state.config.data_dir.join("workspace"),
         &state.config.agent.workspace_roots,
         root.unwrap_or(""),
-    )
-    .map_err(bad_request)
-}
-
-fn bad_request(message: String) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(serde_json::json!({ "error": message })),
-    )
-        .into_response()
+    )?)
 }

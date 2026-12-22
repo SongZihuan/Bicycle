@@ -1,6 +1,6 @@
 //! `GET /control/overview` and overview view types.
 
-use axum::{Json, extract::State, http::HeaderMap, response::Response};
+use axum::{Json, extract::State, http::HeaderMap};
 use serde::Serialize;
 
 use bicycle_protocol::{
@@ -9,7 +9,10 @@ use bicycle_protocol::{
     version::PROTOCOL_VERSION,
 };
 
-use crate::{api::auth::authorize, state::AppState};
+use crate::{
+    api::{RouterError, auth::authorize},
+    state::AppState,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Overview {
@@ -79,7 +82,7 @@ pub struct ModelView {
 pub async fn overview(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Overview>, Response> {
+) -> Result<Json<Overview>, RouterError> {
     authorize(&state, &headers)?;
 
     let statuses = state.workers.list().await;

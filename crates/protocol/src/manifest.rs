@@ -86,7 +86,7 @@ pub struct ModelManifest {
 impl ModelManifest {
     /// Parse and validate a manifest from JSON.
     pub fn from_json(json: &str) -> Result<Self, ManifestError> {
-        let manifest: Self = serde_json::from_str(json).map_err(ManifestError::Json)?;
+        let manifest: Self = serde_json::from_str(json)?;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -184,7 +184,7 @@ pub fn is_valid_sha256(sha: &str) -> bool {
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestError {
     #[error("invalid JSON: {0}")]
-    Json(serde_json::Error),
+    Json(#[from] serde_json::Error),
     #[error("id must match [a-z0-9][a-z0-9._-]{{0,127}}, got {0:?}")]
     InvalidId(String),
     #[error("display_name must not be empty")]

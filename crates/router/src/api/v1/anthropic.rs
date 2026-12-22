@@ -48,14 +48,22 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
     }
     let tool_specs = match anthropic_tools(req.tools.as_ref()) {
         Ok(specs) => specs,
-        Err(message) => {
-            return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", message);
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                err.to_string(),
+            );
         }
     };
     let tool_choice = match anthropic_tool_choice(req.tool_choice.as_ref(), &tool_specs) {
         Ok(choice) => choice,
-        Err(message) => {
-            return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", message);
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                err.to_string(),
+            );
         }
     };
     if tool_specs.is_empty()
@@ -305,29 +313,33 @@ fn tool_result_text(value: &Value) -> String {
 }
 
 /// Parse Anthropic `tools` (`name`, `description`, `input_schema`).
-fn anthropic_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, String> {
+fn anthropic_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, tools::ToolSpecError> {
     let Some(value) = value else {
         return Ok(Vec::new());
     };
     if value.is_null() {
         return Ok(Vec::new());
     }
-    let entries = value.as_array().ok_or("`tools` must be an array")?;
+    let entries = value.as_array().ok_or(tools::ToolSpecError::NotArray)?;
     let mut specs: Vec<ToolSpec> = Vec::new();
     for entry in entries {
         let name = entry
             .get("name")
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
-            .ok_or("tool `name` is required")?;
+            .ok_or(tools::ToolSpecError::MissingToolName)?;
         if !name
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
         {
-            return Err(format!("invalid tool name {name:?}"));
+            return Err(tools::ToolSpecError::InvalidName {
+                name: name.to_owned(),
+            });
         }
         if specs.iter().any(|spec| spec.name == name) {
-            return Err(format!("duplicate tool name {name:?}"));
+            return Err(tools::ToolSpecError::DuplicateName {
+                name: name.to_owned(),
+            });
         }
         specs.push(ToolSpec {
             name: name.to_owned(),
@@ -346,7 +358,10 @@ fn anthropic_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, String> {
 }
 
 /// Parse Anthropic `tool_choice` (`auto`, `none`, `any`, `tool`).
-fn anthropic_tool_choice(value: Option<&Value>, tools: &[ToolSpec]) -> Result<ToolChoice, String> {
+fn anthropic_tool_choice(
+    value: Option<&Value>,
+    tools: &[ToolSpec],
+) -> Result<ToolChoice, tools::ToolChoiceError> {
     let Some(value) = value else {
         return Ok(ToolChoice::Auto);
     };
@@ -355,16 +370,22 @@ fn anthropic_tool_choice(value: Option<&Value>, tools: &[ToolSpec]) -> Result<To
         "none" => Ok(ToolChoice::None),
         "any" => Ok(ToolChoice::Required),
         "tool" => {
-            let name = value
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or("`tool_choice.name` is required")?;
+            let name = value.get("name").and_then(Value::as_str).ok_or(
+                tools::ToolChoiceError::MissingField {
+                    field: "`tool_choice.name`",
+                },
+            )?;
             if !tools.iter().any(|tool| tool.name == name) {
-                return Err(format!("`tool_choice` names unknown tool {name:?}"));
+                return Err(tools::ToolChoiceError::UnknownTool {
+                    name: name.to_owned(),
+                });
             }
             Ok(ToolChoice::Function(name.to_owned()))
         }
-        other => Err(format!("unsupported `tool_choice.type` {other:?}")),
+        other => Err(tools::ToolChoiceError::Unsupported {
+            label: "`tool_choice.type`",
+            value: other.to_owned(),
+        }),
     }
 }
 

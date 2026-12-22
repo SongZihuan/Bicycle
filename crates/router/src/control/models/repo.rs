@@ -16,7 +16,7 @@ use std::{
     sync::RwLock,
 };
 
-use bicycle_protocol::manifest::{ModelManifest, ModelSource};
+use bicycle_protocol::manifest::{ManifestError, ModelManifest, ModelSource};
 use serde::{Deserialize, Serialize};
 
 pub const MODELS_DIR: &str = "models";
@@ -166,9 +166,9 @@ impl ModelRepository {
         for manifest in entries {
             manifest
                 .validate()
-                .map_err(|err| RepoError::InvalidManifest {
+                .map_err(|source| RepoError::InvalidManifest {
                     id: manifest.id.clone(),
-                    reason: err.to_string(),
+                    source,
                 })?;
             let dir = self.root.join(MODELS_DIR).join(&manifest.id);
             std::fs::create_dir_all(&dir)?;
@@ -306,8 +306,12 @@ pub enum RepoError {
     Io(#[from] std::io::Error),
     #[error("invalid catalog json: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("invalid catalog manifest {id:?}: {reason}")]
-    InvalidManifest { id: String, reason: String },
+    #[error("invalid catalog manifest {id:?}: {source}")]
+    InvalidManifest {
+        id: String,
+        #[source]
+        source: ManifestError,
+    },
     #[error("model not found: {0}")]
     ModelNotFound(String),
     #[error("file {file:?} does not belong to model {id:?}")]

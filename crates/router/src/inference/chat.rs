@@ -41,9 +41,9 @@ pub struct Dispatched {
 /// Why placing a request failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {
-    #[error("{0}")]
+    #[error(transparent)]
     Route(#[from] RouteError),
-    #[error("{0}")]
+    #[error(transparent)]
     Link(#[from] LinkError),
     #[error("{message}")]
     Worker { code: i32, message: String },
@@ -586,19 +586,18 @@ pub struct Aggregated {
 
 /// Why aggregating a generation failed; the partial text is kept so callers
 /// can persist what the client would have seen.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum AggregateError {
+    #[error("{message}")]
     Worker {
         code: i32,
         message: String,
         text: String,
     },
-    Timeout {
-        text: String,
-    },
-    Disconnected {
-        text: String,
-    },
+    #[error("the worker did not answer in time")]
+    Timeout { text: String },
+    #[error("the worker connection closed")]
+    Disconnected { text: String },
 }
 
 impl AggregateError {

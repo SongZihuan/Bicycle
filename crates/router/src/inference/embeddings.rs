@@ -16,9 +16,9 @@ use crate::{
 /// Domain failure of an embedding dispatch (independent of chat generation).
 #[derive(Debug, thiserror::Error)]
 pub enum EmbedError {
-    #[error("{0}")]
+    #[error(transparent)]
     Route(#[from] RouteError),
-    #[error("{0}")]
+    #[error(transparent)]
     Link(#[from] LinkError),
     #[error("{message}")]
     Worker { code: i32, message: String },

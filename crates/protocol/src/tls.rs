@@ -132,8 +132,7 @@ impl TlsIdentity {
     /// rustls server configuration with HTTP/2 ALPN.
     pub fn server_config(&self) -> Result<ServerConfig, TlsError> {
         let certs = certs_from_pem(&self.cert_pem)?;
-        let key = PrivatePkcs8KeyDer::from_pem_slice(self.key_pem.as_bytes())
-            .map_err(|err| TlsError::Pem(err.to_string()))?;
+        let key = PrivatePkcs8KeyDer::from_pem_slice(self.key_pem.as_bytes())?;
         let mut config = ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
@@ -170,9 +169,7 @@ pub fn pinned_client_config(pinned: &str) -> Result<ClientConfig, TlsError> {
 }
 
 fn certs_from_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
-    CertificateDer::pem_slice_iter(pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| TlsError::Pem(err.to_string()))
+    Ok(CertificateDer::pem_slice_iter(pem.as_bytes()).collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Certificate verifier that pins the peer by SHA-256 fingerprint instead of
@@ -255,7 +252,7 @@ pub enum TlsError {
     #[error("rustls: {0}")]
     Rustls(#[from] rustls::Error),
     #[error("invalid PEM: {0}")]
-    Pem(String),
+    Pem(#[from] rustls::pki_types::pem::Error),
     #[error("no certificate found")]
     MissingCertificate,
     #[error("invalid certificate fingerprint {0:?}")]

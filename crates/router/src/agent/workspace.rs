@@ -5,7 +5,10 @@
 //! canonical root and rejected when it escapes it, so a symlink or `../` can
 //! never reach the rest of the disk.
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    io,
+    path::{Component, Path, PathBuf},
+};
 
 use serde::Serialize;
 
@@ -13,6 +16,47 @@ use serde::Serialize;
 pub const MAX_FILE_BYTES: usize = 256 * 1024;
 /// Files returned by one listing.
 pub const MAX_LISTED_FILES: usize = 2000;
+
+/// Failures while resolving or reading inside a sandboxed workspace.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspaceError {
+    #[error("path {path:?} escapes the workspace")]
+    PathEscape { path: String },
+    #[error("workspace {path:?} is outside the allowed roots (add it to [agent] workspace_roots)")]
+    OutsideAllowedRoots { path: String },
+    #[error("{path:?} is not a file")]
+    NotAFile { path: String },
+    #[error("{path:?} is not a directory")]
+    NotADirectory { path: String },
+    #[error("cannot create workspace: {source}")]
+    CreateRoot {
+        #[source]
+        source: io::Error,
+    },
+    #[error("cannot open workspace: {source}")]
+    OpenRoot {
+        #[source]
+        source: io::Error,
+    },
+    #[error("cannot create {relative:?}: {source}")]
+    CreateDir {
+        relative: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("cannot open {path:?}: {source}")]
+    OpenPath {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("cannot read {path:?}: {source}")]
+    ReadFile {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+}
 
 /// One file in a workspace listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -32,40 +76,49 @@ pub struct WorkspaceFileContent {
 }
 
 /// Validate a workspace-relative path: no absolute prefix, drive or `..`.
-pub fn validate_relative(path: &str) -> Result<(), String> {
+pub fn validate_relative(path: &str) -> Result<(), WorkspaceError> {
     let relative = Path::new(path);
     if relative.is_absolute()
         || relative
             .components()
             .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
     {
-        return Err(format!("path {path:?} escapes the workspace"));
+        return Err(WorkspaceError::PathEscape {
+            path: path.to_owned(),
+        });
     }
     Ok(())
 }
 
-fn canonical_root(root: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(root).map_err(|err| format!("cannot create workspace: {err}"))?;
+fn canonical_root(root: &Path) -> Result<PathBuf, WorkspaceError> {
+    std::fs::create_dir_all(root).map_err(|source| WorkspaceError::CreateRoot { source })?;
     root.canonicalize()
-        .map_err(|err| format!("cannot open workspace: {err}"))
+        .map_err(|source| WorkspaceError::OpenRoot { source })
 }
 
 /// Resolve `path` inside `root`, creating the root when needed.
 ///
 /// Rejects absolute paths, `..`, and anything that canonicalizes outside the
 /// root (symlinks included), as well as non-files.
-pub fn resolve_file(root: &Path, path: &str) -> Result<PathBuf, String> {
+pub fn resolve_file(root: &Path, path: &str) -> Result<PathBuf, WorkspaceError> {
     validate_relative(path)?;
     let root = canonical_root(root)?;
     let target = root
         .join(path)
         .canonicalize()
-        .map_err(|err| format!("cannot open {path:?}: {err}"))?;
+        .map_err(|source| WorkspaceError::OpenPath {
+            path: path.to_owned(),
+            source,
+        })?;
     if !target.starts_with(&root) {
-        return Err(format!("path {path:?} escapes the workspace"));
+        return Err(WorkspaceError::PathEscape {
+            path: path.to_owned(),
+        });
     }
     if !target.is_file() {
-        return Err(format!("{path:?} is not a file"));
+        return Err(WorkspaceError::NotAFile {
+            path: path.to_owned(),
+        });
     }
     Ok(target)
 }
@@ -74,19 +127,29 @@ pub fn resolve_file(root: &Path, path: &str) -> Result<PathBuf, String> {
 ///
 /// The returned path is canonical and always inside `root`, so callers can use
 /// it as the sandbox root for a session-scoped workspace.
-pub fn resolve_dir(root: &Path, relative: &str) -> Result<PathBuf, String> {
+pub fn resolve_dir(root: &Path, relative: &str) -> Result<PathBuf, WorkspaceError> {
     validate_relative(relative)?;
     let root = canonical_root(root)?;
     let target = root.join(relative);
-    std::fs::create_dir_all(&target).map_err(|err| format!("cannot create {relative:?}: {err}"))?;
+    std::fs::create_dir_all(&target).map_err(|source| WorkspaceError::CreateDir {
+        relative: relative.to_owned(),
+        source,
+    })?;
     let target = target
         .canonicalize()
-        .map_err(|err| format!("cannot open {relative:?}: {err}"))?;
+        .map_err(|source| WorkspaceError::OpenPath {
+            path: relative.to_owned(),
+            source,
+        })?;
     if !target.starts_with(&root) {
-        return Err(format!("path {relative:?} escapes the workspace"));
+        return Err(WorkspaceError::PathEscape {
+            path: relative.to_owned(),
+        });
     }
     if !target.is_dir() {
-        return Err(format!("{relative:?} is not a directory"));
+        return Err(WorkspaceError::NotADirectory {
+            path: relative.to_owned(),
+        });
     }
     Ok(target)
 }
@@ -102,16 +165,21 @@ pub fn resolve_workspace(
     default_root: &Path,
     extra_roots: &[PathBuf],
     selector: &str,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, WorkspaceError> {
     let selector = selector.trim();
     if !Path::new(selector).is_absolute() {
         return resolve_dir(default_root, selector);
     }
     let target = Path::new(selector)
         .canonicalize()
-        .map_err(|err| format!("cannot open {selector:?}: {err}"))?;
+        .map_err(|source| WorkspaceError::OpenPath {
+            path: selector.to_owned(),
+            source,
+        })?;
     if !target.is_dir() {
-        return Err(format!("{selector:?} is not a directory"));
+        return Err(WorkspaceError::NotADirectory {
+            path: selector.to_owned(),
+        });
     }
     let default_root = canonical_root(default_root)?;
     let allowed = std::iter::once(default_root.as_path())
@@ -122,13 +190,13 @@ pub fn resolve_workspace(
             return Ok(target);
         }
     }
-    Err(format!(
-        "workspace {selector:?} is outside the allowed roots (add it to [agent] workspace_roots)"
-    ))
+    Err(WorkspaceError::OutsideAllowedRoots {
+        path: selector.to_owned(),
+    })
 }
 
 /// Recursively list directories under `root`; the root itself is `""`.
-pub fn list_dirs(root: &Path, limit: usize) -> Result<Vec<String>, String> {
+pub fn list_dirs(root: &Path, limit: usize) -> Result<Vec<String>, WorkspaceError> {
     let root = canonical_root(root)?;
     let limit = limit.clamp(1, 500);
     let mut dirs = vec![String::new()];
@@ -164,9 +232,12 @@ pub fn list_dirs(root: &Path, limit: usize) -> Result<Vec<String>, String> {
 }
 
 /// Read one workspace file as (lossy) UTF-8, truncated to [`MAX_FILE_BYTES`].
-pub fn read_text(root: &Path, path: &str) -> Result<WorkspaceFileContent, String> {
+pub fn read_text(root: &Path, path: &str) -> Result<WorkspaceFileContent, WorkspaceError> {
     let target = resolve_file(root, path)?;
-    let bytes = std::fs::read(&target).map_err(|err| format!("cannot read {path:?}: {err}"))?;
+    let bytes = std::fs::read(&target).map_err(|source| WorkspaceError::ReadFile {
+        path: path.to_owned(),
+        source,
+    })?;
     let truncated = bytes.len() > MAX_FILE_BYTES;
     let cut = if truncated {
         let mut cut = MAX_FILE_BYTES;
@@ -191,11 +262,8 @@ pub fn read_text(root: &Path, path: &str) -> Result<WorkspaceFileContent, String
 /// Recursively list regular files, sorted by path.
 ///
 /// Hidden entries and symlinks are skipped; `limit` caps the result.
-pub fn list(root: &Path, limit: usize) -> Result<Vec<WorkspaceFile>, String> {
-    std::fs::create_dir_all(root).map_err(|err| format!("cannot create workspace: {err}"))?;
-    let root = root
-        .canonicalize()
-        .map_err(|err| format!("cannot open workspace: {err}"))?;
+pub fn list(root: &Path, limit: usize) -> Result<Vec<WorkspaceFile>, WorkspaceError> {
+    let root = canonical_root(root)?;
     let limit = limit.clamp(1, MAX_LISTED_FILES);
     let mut files = Vec::new();
     let mut stack = vec![root.clone()];
@@ -348,5 +416,25 @@ mod tests {
         for dir in [root, project, outside] {
             std::fs::remove_dir_all(dir).ok();
         }
+    }
+
+    #[test]
+    fn workspace_errors_keep_io_error_sources() {
+        let dir = temp_dir("sources");
+        let missing = read_text(&dir, "missing.txt").unwrap_err();
+        let source = std::error::Error::source(&missing).expect("io error is a source");
+        assert_eq!(
+            source.downcast_ref::<io::Error>().map(|err| err.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+
+        // A file where the workspace directory should be fails `create_dir_all`.
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let root_err = resolve_file(&blocker, "notes.txt").unwrap_err();
+        assert!(matches!(root_err, WorkspaceError::CreateRoot { .. }));
+        assert!(std::error::Error::source(&root_err).is_some());
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }

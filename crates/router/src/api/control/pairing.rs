@@ -5,17 +5,13 @@ use crate::control::nodes::discovery::advertise_host;
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    http::HeaderMap,
 };
 use qrcodegen::{QrCode, QrCodeEcc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    api::{
-        auth::authorize,
-        errors::{ControlError, conflict},
-    },
+    api::{RouterError, auth::authorize},
     state::AppState,
 };
 
@@ -44,7 +40,7 @@ pub struct PairingView {
 pub async fn pairing(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<PairingView>, Response> {
+) -> Result<Json<PairingView>, RouterError> {
     authorize(&state, &headers)?;
     Ok(Json(pairing_view(&state)))
 }
@@ -53,17 +49,9 @@ pub async fn pairing(
 pub async fn rotate_pairing(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<PairingView>, Response> {
+) -> Result<Json<PairingView>, RouterError> {
     authorize(&state, &headers)?;
-    state.pairing.consume_pairing_secret().map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ControlError {
-                error: err.to_string(),
-            }),
-        )
-            .into_response()
-    })?;
+    state.pairing.consume_pairing_secret()?;
     Ok(Json(pairing_view(&state)))
 }
 
@@ -71,7 +59,7 @@ pub async fn rotate_pairing(
 pub async fn pairing_requests(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<PairingRequest>>, Response> {
+) -> Result<Json<Vec<PairingRequest>>, RouterError> {
     authorize(&state, &headers)?;
     Ok(Json(state.pairing.approvals().list()))
 }
@@ -87,10 +75,10 @@ pub async fn decide_pairing_request(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<PairingDecisionBody>,
-) -> Result<Json<serde_json::Value>, Response> {
+) -> Result<Json<serde_json::Value>, RouterError> {
     authorize(&state, &headers)?;
     if !state.pairing.approvals().decide(&id, body.approve) {
-        return Err(conflict(&format!(
+        return Err(RouterError::conflict(format!(
             "pairing request {id:?} is no longer pending"
         )));
     }

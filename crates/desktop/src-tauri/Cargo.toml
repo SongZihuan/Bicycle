@@ -10,6 +10,7 @@ license.workspace = true
 bicycle-router = { workspace = true }
 serde = { workspace = true }
 tauri = { workspace = true }
+tracing = { workspace = true }
 
 [build-dependencies]
 tauri-build = { workspace = true }

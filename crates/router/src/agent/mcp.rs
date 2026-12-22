@@ -11,6 +11,7 @@
 
 use std::{
     collections::BTreeMap,
+    io,
     process::Stdio,
     sync::{
         Arc,
@@ -37,7 +38,31 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
-type Pending = BTreeMap<u64, oneshot::Sender<Result<Value, String>>>;
+type Pending = BTreeMap<u64, oneshot::Sender<Result<Value, McpError>>>;
+
+/// Failure from an MCP server, transport or tool call.
+#[derive(Debug, thiserror::Error)]
+pub enum McpError {
+    /// Tool reported `isError: true`; payload is the tool's own output text.
+    #[error("{0}")]
+    ToolFailed(String),
+    #[error("cannot start {command:?}: {source}")]
+    Spawn {
+        command: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("child has no {0}")]
+    MissingPipe(&'static str),
+    #[error("MCP server closed the connection")]
+    Closed,
+    #[error("MCP `{method}` timed out")]
+    Timeout { method: String },
+    #[error("MCP error {code}: {message}")]
+    Rpc { code: i64, message: String },
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
 
 /// One connected server in the `/control/mcp` snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -119,7 +144,7 @@ impl McpManager {
     ///
     /// `None` means no connected server owns that name; `Some(Err(..))` is a
     /// transport or tool error reported by the server.
-    pub async fn call(&self, name: &str, arguments: &Value) -> Option<Result<String, String>> {
+    pub async fn call(&self, name: &str, arguments: &Value) -> Option<Result<String, McpError>> {
         for server in &self.servers {
             let Some((_, tool_name)) = server.tools.iter().find(|(spec, _)| spec.name == name)
             else {
@@ -141,7 +166,7 @@ impl McpManager {
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
                     {
-                        Err(text)
+                        Err(McpError::ToolFailed(text))
                     } else {
                         Ok(text)
                     }
@@ -167,7 +192,7 @@ struct McpServer {
 }
 
 impl McpServer {
-    async fn spawn(name: &str, config: &crate::config::McpServerConfig) -> Result<Self, String> {
+    async fn spawn(name: &str, config: &crate::config::McpServerConfig) -> Result<Self, McpError> {
         let mut command = Command::new(&config.command);
         command
             .args(&config.args)
@@ -179,12 +204,13 @@ impl McpServer {
         if let Some(cwd) = &config.cwd {
             command.current_dir(cwd);
         }
-        let mut child = command
-            .spawn()
-            .map_err(|err| format!("cannot start {:?}: {err}", config.command))?;
-        let stdin = child.stdin.take().ok_or("child has no stdin")?;
-        let stdout = child.stdout.take().ok_or("child has no stdout")?;
-        let stderr = child.stderr.take().ok_or("child has no stderr")?;
+        let mut child = command.spawn().map_err(|source| McpError::Spawn {
+            command: config.command.clone(),
+            source,
+        })?;
+        let stdin = child.stdin.take().ok_or(McpError::MissingPipe("stdin"))?;
+        let stdout = child.stdout.take().ok_or(McpError::MissingPipe("stdout"))?;
+        let stderr = child.stderr.take().ok_or(McpError::MissingPipe("stderr"))?;
 
         let pending: Arc<Mutex<Pending>> = Arc::new(Mutex::new(BTreeMap::new()));
         let reader = tokio::spawn(read_loop(BufReader::new(stdout), pending.clone()));
@@ -264,7 +290,12 @@ struct Connection {
 }
 
 impl Connection {
-    async fn request(&self, method: &str, params: Value, wait: Duration) -> Result<Value, String> {
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        wait: Duration,
+    ) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -280,30 +311,41 @@ impl Connection {
         }
         match timeout(wait, rx).await {
             Ok(Ok(Ok(result))) => Ok(result),
-            Ok(Ok(Err(message))) => Err(message),
-            Ok(Err(_)) => Err("MCP server closed the connection".into()),
+            Ok(Ok(Err(err))) => Err(err),
+            Ok(Err(_)) => Err(McpError::Closed),
             Err(_) => {
                 self.pending.lock().await.remove(&id);
-                Err(format!("MCP `{method}` timed out"))
+                Err(McpError::Timeout {
+                    method: method.to_owned(),
+                })
             }
         }
     }
 
-    async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+    async fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
         self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
             .await
     }
 
-    async fn send(&self, message: &Value) -> Result<(), String> {
+    async fn send(&self, message: &Value) -> Result<(), McpError> {
         let mut line = message.to_string();
         line.push('\n');
         let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|err| err.to_string())?;
-        stdin.flush().await.map_err(|err| err.to_string())
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.flush().await?;
+        Ok(())
     }
+}
+
+/// Convert a JSON-RPC error object into a structured error.
+fn rpc_error(value: &Value) -> McpError {
+    let code = value.get("code").and_then(Value::as_i64).unwrap_or(0);
+    let message = value
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string());
+    McpError::Rpc { code, message }
 }
 
 /// Resolve responses by id until the server's stdout closes.
@@ -322,14 +364,14 @@ async fn read_loop(stdout: BufReader<ChildStdout>, pending: Arc<Mutex<Pending>>)
             continue;
         };
         let outcome = match message.get("error") {
-            Some(error) => Err(error.to_string()),
+            Some(error) => Err(rpc_error(error)),
             None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
         };
         let _ = sender.send(outcome);
     }
     let leftover = std::mem::take(&mut *pending.lock().await);
     for (_, sender) in leftover {
-        let _ = sender.send(Err("MCP server closed the connection".into()));
+        let _ = sender.send(Err(McpError::Closed));
     }
 }
 
@@ -432,5 +474,19 @@ done
         assert_eq!(result.unwrap(), "echo: hi");
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn tool_failures_stay_verbatim_and_rpc_errors_are_structured() {
+        let tool_err = McpError::ToolFailed("权限不足".to_owned());
+        assert_eq!(tool_err.to_string(), "权限不足");
+        assert!(std::error::Error::source(&tool_err).is_none());
+
+        let err = rpc_error(&json!({ "code": -32601, "message": "method not found" }));
+        assert!(matches!(
+            &err,
+            McpError::Rpc { code: -32601, message } if message == "method not found"
+        ));
+        assert_eq!(err.to_string(), "MCP error -32601: method not found");
     }
 }

@@ -3,12 +3,15 @@
 use axum::{
     Json,
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    http::HeaderMap,
 };
 use serde::Deserialize;
 
-use crate::{agent::audit::AuditEntry, api::auth::authorize, state::AppState};
+use crate::{
+    agent::audit::AuditEntry,
+    api::{RouterError, auth::authorize},
+    state::AppState,
+};
 
 /// Query parameters of `GET /control/audit`.
 #[derive(Debug, Deserialize)]
@@ -24,20 +27,9 @@ pub async fn list_audit(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<AuditQuery>,
-) -> Result<Json<Vec<AuditEntry>>, Response> {
+) -> Result<Json<Vec<AuditEntry>>, RouterError> {
     authorize(&state, &headers)?;
     let limit = query.limit.unwrap_or(50);
     let offset = query.offset.unwrap_or(0);
-    state
-        .audit
-        .list(limit, offset)
-        .await
-        .map(Json)
-        .map_err(|err| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": err.to_string() })),
-            )
-                .into_response()
-        })
+    Ok(Json(state.audit.list(limit, offset).await?))
 }

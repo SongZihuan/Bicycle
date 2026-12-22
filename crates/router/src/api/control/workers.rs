@@ -7,10 +7,7 @@ use axum::{
     Json,
     extract::{Path, State},
     http::HeaderMap,
-    response::{
-        Response,
-        sse::{Event, Sse},
-    },
+    response::sse::{Event, Sse},
 };
 use bicycle_protocol::v1::{
     self, BusyPolicy as WireBusyPolicy, LoadOptions, LoadRequest, ModelInfo, RuntimeState,
@@ -20,10 +17,7 @@ use bicycle_protocol::v1::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    api::{
-        auth::authorize,
-        errors::{bad_request, conflict, device_not_found, internal, link_error, model_not_found},
-    },
+    api::{RouterError, auth::authorize},
     control::discovery::advertise_host,
     control::worker_link::RequestKind,
     inference::chat::mark_worker_model,
@@ -55,23 +49,25 @@ pub async fn rename_device(
     Path(device_id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<RenameDeviceBody>,
-) -> Result<Json<DeviceView>, Response> {
+) -> Result<Json<DeviceView>, RouterError> {
     authorize(&state, &headers)?;
     let name = body.name.trim();
     if name.is_empty() {
-        return Err(bad_request("name is required"));
+        return Err(RouterError::bad_request("name is required"));
     }
     if name.chars().count() > 64 {
-        return Err(bad_request("name is too long (max 64 characters)"));
+        return Err(RouterError::bad_request(
+            "name is too long (max 64 characters)",
+        ));
     }
     {
         let mut registry = state.registry.lock().expect("registry poisoned");
         let entry = registry
             .get_mut(&device_id)
-            .ok_or_else(|| device_not_found(&device_id))?;
+            .ok_or_else(|| RouterError::device_not_found(&device_id))?;
         entry.name = name.to_owned();
         entry.name_locked = true;
-        registry.save().map_err(|err| internal(err.to_string()))?;
+        registry.save()?;
     }
     Ok(Json(DeviceView {
         device_id,
@@ -90,14 +86,14 @@ pub async fn remove_device(
     State(state): State<AppState>,
     Path(device_id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<RemovedDeviceView>, Response> {
+) -> Result<Json<RemovedDeviceView>, RouterError> {
     authorize(&state, &headers)?;
     {
         let mut registry = state.registry.lock().expect("registry poisoned");
         if registry.remove(&device_id).is_none() {
-            return Err(device_not_found(&device_id));
+            return Err(RouterError::device_not_found(&device_id));
         }
-        registry.save().map_err(|err| internal(err.to_string()))?;
+        registry.save()?;
     }
     state.workers.unregister(&device_id).await;
     state.scheduler.lock().await.remove_worker(&device_id);
@@ -132,10 +128,10 @@ pub async fn load_worker(
     Path(device_id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<LoadBody>,
-) -> Result<Json<ControlOutcome>, Response> {
+) -> Result<Json<ControlOutcome>, RouterError> {
     authorize(&state, &headers)?;
     if body.model_id.trim().is_empty() {
-        return Err(bad_request("model_id is required"));
+        return Err(RouterError::bad_request("model_id is required"));
     }
 
     let n_ctx = body.n_ctx.unwrap_or(state.config.worker.default_ctx);
@@ -155,8 +151,7 @@ pub async fn load_worker(
                 }),
             }),
         )
-        .await
-        .map_err(link_error)?;
+        .await?;
 
     let mut outcome = ControlOutcome {
         device_id,
@@ -217,7 +212,7 @@ pub async fn unload_worker(
     State(state): State<AppState>,
     Path(device_id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<ControlOutcome>, Response> {
+) -> Result<Json<ControlOutcome>, RouterError> {
     authorize(&state, &headers)?;
 
     // Unloading changes the active model: no request may be placed meanwhile.
@@ -229,8 +224,7 @@ pub async fn unload_worker(
             RequestKind::Load,
             router_message::Body::Unload(UnloadRequest {}),
         )
-        .await
-        .map_err(link_error)?;
+        .await?;
 
     let mut outcome = ControlOutcome {
         device_id,
@@ -326,10 +320,10 @@ pub async fn switch_worker(
     Path(device_id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<SwitchBody>,
-) -> Result<Json<SwitchOutcome>, Response> {
+) -> Result<Json<SwitchOutcome>, RouterError> {
     authorize(&state, &headers)?;
     if body.model_id.trim().is_empty() {
-        return Err(bad_request("model_id is required"));
+        return Err(RouterError::bad_request("model_id is required"));
     }
 
     // auto_sync: the worker cannot download by itself (the router owns the
@@ -357,8 +351,7 @@ pub async fn switch_worker(
                 n_ctx: body.n_ctx.unwrap_or(state.config.worker.default_ctx),
             }),
         )
-        .await
-        .map_err(link_error)?;
+        .await?;
 
     let mut outcome = SwitchOutcome {
         device_id,
@@ -428,10 +421,10 @@ pub async fn delete_worker_model(
     Path(device_id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<DeleteModelBody>,
-) -> Result<Json<ControlOutcome>, Response> {
+) -> Result<Json<ControlOutcome>, RouterError> {
     authorize(&state, &headers)?;
     if body.model_id.trim().is_empty() {
-        return Err(bad_request("model_id is required"));
+        return Err(RouterError::bad_request("model_id is required"));
     }
 
     let mut generation = state
@@ -443,8 +436,7 @@ pub async fn delete_worker_model(
                 model_id: body.model_id.clone(),
             }),
         )
-        .await
-        .map_err(link_error)?;
+        .await?;
 
     let mut outcome = ControlOutcome {
         device_id: device_id.clone(),
@@ -540,7 +532,7 @@ pub async fn sync_worker(
     Path(device_id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<SyncBody>,
-) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, Response> {
+) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, RouterError> {
     authorize(&state, &headers)?;
     let request = build_sync_request(
         &state,
@@ -557,8 +549,7 @@ pub async fn sync_worker(
             RequestKind::Sync,
             router_message::Body::Sync(request),
         )
-        .await
-        .map_err(link_error)?;
+        .await?;
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
     tokio::spawn(async move {
@@ -629,20 +620,24 @@ fn build_sync_request(
     model_id: &str,
     wifi_only: bool,
     charging_only: bool,
-) -> Result<SyncRequest, Response> {
+) -> Result<SyncRequest, RouterError> {
     let manifest = state
         .repo
         .get(model_id)
-        .ok_or_else(|| model_not_found(model_id))?;
+        .ok_or_else(|| RouterError::model_not_found(model_id))?;
     if !state.repo.is_downloaded(&manifest) {
-        return Err(conflict("the model is not downloaded on the PC yet"));
+        return Err(RouterError::conflict(
+            "the model is not downloaded on the PC yet",
+        ));
     }
     let download_token = {
         let registry = state.registry.lock().expect("registry poisoned");
         registry
             .get(device_id)
             .map(|device| device.token.clone())
-            .ok_or_else(|| conflict(&format!("device {device_id:?} is not paired yet")))?
+            .ok_or_else(|| {
+                RouterError::conflict(format!("device {device_id:?} is not paired yet"))
+            })?
     };
     let download_url = format!(
         "http://{}:{}/models/{}/{}",
@@ -695,7 +690,7 @@ async fn sync_before_switch(
     state: &AppState,
     device_id: &str,
     model_id: &str,
-) -> Result<(), Response> {
+) -> Result<(), RouterError> {
     let request = build_sync_request(state, device_id, model_id, false, false)?;
     let mut generation = state
         .workers
@@ -704,11 +699,12 @@ async fn sync_before_switch(
             RequestKind::Sync,
             router_message::Body::Sync(request),
         )
-        .await
-        .map_err(link_error)?;
+        .await?;
     loop {
         let Some(frame) = generation.next().await else {
-            return Err(conflict("worker disconnected during the model sync"));
+            return Err(RouterError::conflict(
+                "worker disconnected during the model sync",
+            ));
         };
         match frame.body {
             Some(worker_message::Body::SyncProgress(progress)) => {
@@ -720,12 +716,14 @@ async fn sync_before_switch(
                         } else {
                             progress.error
                         };
-                        return Err(conflict(&message));
+                        return Err(RouterError::conflict(message));
                     }
                     _ => {}
                 }
             }
-            Some(worker_message::Body::Error(err)) => return Err(conflict(&err.message)),
+            Some(worker_message::Body::Error(err)) => {
+                return Err(RouterError::conflict(err.message));
+            }
             _ => {}
         }
     }

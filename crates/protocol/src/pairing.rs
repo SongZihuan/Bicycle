@@ -84,7 +84,7 @@ impl PairingPayload {
     /// Parse and validate a scanned QR string or a [`Self::to_pair_url`] link.
     pub fn from_qr_string(value: &str) -> Result<Self, PairingError> {
         let text = decode_pair_url(value.trim())?;
-        let payload: Self = serde_json::from_str(&text).map_err(PairingError::Json)?;
+        let payload: Self = serde_json::from_str(&text)?;
         payload.validate()?;
         Ok(payload)
     }
@@ -156,7 +156,7 @@ pub fn is_valid_fingerprint(value: &str) -> bool {
 #[derive(Debug, thiserror::Error)]
 pub enum PairingError {
     #[error("invalid pairing payload: {0}")]
-    Json(serde_json::Error),
+    Json(#[from] serde_json::Error),
     #[error("invalid pairing link: {0}")]
     Url(String),
     #[error("unsupported protocol version {0}")]

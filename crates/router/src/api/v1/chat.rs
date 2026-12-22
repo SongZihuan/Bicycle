@@ -75,7 +75,7 @@ pub async fn chat_completions(
                 return openai_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
-                    err,
+                    err.to_string(),
                     Some("model"),
                     Some("routing_failed"),
                 );
@@ -112,11 +112,11 @@ pub async fn chat_completions(
     }
     let mut tool_specs = match tools::parse_tools(req.tools.as_ref()) {
         Ok(specs) => specs,
-        Err(message) => {
+        Err(err) => {
             return openai_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                message,
+                err.to_string(),
                 Some("tools"),
                 Some("invalid_parameter"),
             );
@@ -128,11 +128,11 @@ pub async fn chat_completions(
     }
     let tool_choice = match tools::parse_tool_choice(req.tool_choice.as_ref(), &tool_specs) {
         Ok(choice) => choice,
-        Err(message) => {
+        Err(err) => {
             return openai_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                message,
+                err.to_string(),
                 Some("tool_choice"),
                 Some("invalid_parameter"),
             );
@@ -152,11 +152,11 @@ pub async fn chat_completions(
     }
     let response_grammar = match response_format_grammar(req.response_format.as_ref()) {
         Ok(grammar) => grammar,
-        Err(message) => {
+        Err(err) => {
             return openai_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                message,
+                err.to_string(),
                 Some("response_format"),
                 Some("invalid_parameter"),
             );
@@ -202,10 +202,11 @@ pub async fn chat_completions(
                 );
             }
             Err(err) => {
+                tracing::error!(%err, session_id, "cannot load conversation session");
                 return openai_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "server_error",
-                    err.to_string(),
+                    "Internal server error.",
                     None,
                     Some("internal_error"),
                 );
@@ -483,8 +484,21 @@ fn worker_message_text(message: &bicycle_protocol::openai::ChatMessage) -> Strin
     text
 }
 
+/// Failure to build a GBNF grammar from `response_format`.
+#[derive(Debug, thiserror::Error)]
+enum ResponseFormatError {
+    #[error("`json_schema` is required")]
+    MissingSchema,
+    #[error("invalid JSON schema: {0}")]
+    Schema(#[from] grammar::GrammarError),
+    #[error("unsupported `response_format.type` {ty:?}")]
+    UnsupportedType { ty: String },
+}
+
 /// Worker grammar implied by the OpenAI `response_format` field.
-fn response_format_grammar(format: Option<&serde_json::Value>) -> Result<Option<String>, String> {
+fn response_format_grammar(
+    format: Option<&serde_json::Value>,
+) -> Result<Option<String>, ResponseFormatError> {
     let Some(format) = format else {
         return Ok(None);
     };
@@ -496,12 +510,14 @@ fn response_format_grammar(format: Option<&serde_json::Value>) -> Result<Option<
                 .get("json_schema")
                 .and_then(|wrapper| wrapper.get("schema"))
                 .or_else(|| format.get("json_schema"))
-                .ok_or("`json_schema` is required")?;
+                .ok_or(ResponseFormatError::MissingSchema)?;
             grammar::json_schema_grammar(schema)
                 .map(Some)
-                .map_err(|err| format!("invalid JSON schema: {err}"))
+                .map_err(ResponseFormatError::Schema)
         }
-        Some(other) => Err(format!("unsupported `response_format.type` {other:?}")),
+        Some(other) => Err(ResponseFormatError::UnsupportedType {
+            ty: other.to_owned(),
+        }),
     }
 }
 

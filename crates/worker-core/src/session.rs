@@ -296,12 +296,21 @@ impl SessionConfig {
 pub enum SessionError {
     #[error("invalid endpoint: {0}")]
     Config(String),
+    #[error("invalid endpoint: {0}")]
+    Endpoint(#[source] tonic::transport::Error),
+    #[error("invalid TLS configuration: {0}")]
+    Tls(#[source] bicycle_protocol::tls::TlsError),
     #[error("transport: {0}")]
     Transport(#[from] tonic::transport::Error),
     #[error("grpc: {0}")]
     Status(#[from] tonic::Status),
     #[error("handshake failed: {0}")]
     Handshake(String),
+    #[error("protocol mismatch: router={router_version}, worker={worker_version}")]
+    ProtocolMismatch {
+        router_version: u32,
+        worker_version: u32,
+    },
     #[error("router closed the session")]
     Disconnected,
 }
@@ -848,7 +857,7 @@ impl Session {
     async fn connect_channel(&self) -> Result<tonic::transport::Channel, SessionError> {
         let Some(fingerprint) = &self.config.tls_fingerprint else {
             let endpoint = tonic::transport::Endpoint::from_shared(self.config.endpoint.clone())
-                .map_err(|err| SessionError::Config(err.to_string()))?
+                .map_err(SessionError::Endpoint)?
                 .connect_timeout(CONNECT_TIMEOUT)
                 .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
                 .keep_alive_timeout(KEEPALIVE_TIMEOUT);
@@ -856,14 +865,14 @@ impl Session {
         };
 
         let (host, port) = split_endpoint(&self.config.endpoint)?;
-        let tls = bicycle_protocol::tls::pinned_client_config(fingerprint)
-            .map_err(|err| SessionError::Config(err.to_string()))?;
+        let tls =
+            bicycle_protocol::tls::pinned_client_config(fingerprint).map_err(SessionError::Tls)?;
         let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
         // The URI scheme stays `http`: the connector below performs the TLS
         // handshake itself, and tonic rejects `https` URIs unless its own TLS
         // layer is configured.
         let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{host}:{port}"))
-            .map_err(|err| SessionError::Config(err.to_string()))?
+            .map_err(SessionError::Endpoint)?
             .connect_timeout(CONNECT_TIMEOUT)
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_timeout(KEEPALIVE_TIMEOUT);
@@ -892,18 +901,17 @@ impl Session {
     ) -> Result<(u32, Option<String>), SessionError> {
         let ack = tokio::time::timeout(HELLO_TIMEOUT, inbound.message())
             .await
-            .map_err(|_| SessionError::Handshake("hello timeout".into()))?
-            .map_err(|err| SessionError::Handshake(err.to_string()))?
+            .map_err(|_| SessionError::Handshake("hello timeout".into()))??
             .ok_or_else(|| SessionError::Handshake("router closed the stream".into()))?;
 
         let Some(router_message::Body::HelloAck(ack)) = ack.body else {
             return Err(SessionError::Handshake("expected hello ack".into()));
         };
         if ack.protocol_version != PROTOCOL_VERSION {
-            return Err(SessionError::Handshake(format!(
-                "protocol mismatch: router={}, worker={PROTOCOL_VERSION}",
-                ack.protocol_version
-            )));
+            return Err(SessionError::ProtocolMismatch {
+                router_version: ack.protocol_version,
+                worker_version: PROTOCOL_VERSION,
+            });
         }
         tracing::info!(router = %ack.router_name, "connected to router");
         let issued = (!ack.issued_device_token.is_empty()).then_some(ack.issued_device_token);
@@ -925,8 +933,10 @@ impl Session {
         let Some(path) = &self.config.device_token_file else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(parent) = path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!(%err, dir = %parent.display(), "failed to create device token directory");
         }
         match std::fs::write(path, token) {
             Ok(()) => tracing::info!(path = %path.display(), "device token saved"),
@@ -1228,8 +1238,10 @@ impl Session {
         if !installed || store.active_model() == Some(model_id) {
             return;
         }
-        if store.set_active(Some(model_id)).is_ok() {
-            let _ = store.save();
+        if store.set_active(Some(model_id)).is_ok()
+            && let Err(err) = store.save()
+        {
+            tracing::warn!(%err, "cannot save model store default model");
         }
     }
 
@@ -1330,7 +1342,10 @@ fn nonce() -> Vec<u8> {
 /// UI and hammer the router.
 fn is_permanent(err: &SessionError) -> bool {
     match err {
-        SessionError::Config(_) => true,
+        SessionError::Config(_)
+        | SessionError::Endpoint(_)
+        | SessionError::Tls(_)
+        | SessionError::ProtocolMismatch { .. } => true,
         SessionError::Status(status) => matches!(
             status.code(),
             tonic::Code::Unauthenticated
@@ -1539,6 +1554,14 @@ mod tests {
         assert!(is_permanent(&SessionError::Status(
             tonic::Status::failed_precondition("protocol version mismatch"),
         )));
+        // The same status received during the handshake must also be permanent.
+        assert!(is_permanent(&SessionError::Status(
+            tonic::Status::unauthenticated("bad token during hello"),
+        )));
+        assert!(is_permanent(&SessionError::ProtocolMismatch {
+            router_version: 99,
+            worker_version: PROTOCOL_VERSION,
+        }));
         // Transient failures keep retrying.
         assert!(!is_permanent(&SessionError::Status(
             tonic::Status::unavailable("router restarting"),

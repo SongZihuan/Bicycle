@@ -1059,7 +1059,12 @@ fn map_pairing_error(err: PairingError) -> Status {
     match err {
         PairingError::VersionMismatch { .. } => Status::failed_precondition(err.to_string()),
         PairingError::Unauthorized => Status::unauthenticated("invalid credential"),
-        other => Status::permission_denied(other.to_string()),
+        PairingError::PairingExpired => Status::unauthenticated("pairing secret expired"),
+        PairingError::FingerprintMismatch => Status::permission_denied(err.to_string()),
+        internal @ (PairingError::Io(_) | PairingError::Json(_)) => {
+            tracing::error!(%internal, "pairing state store failed");
+            Status::internal("pairing service unavailable")
+        }
     }
 }
 

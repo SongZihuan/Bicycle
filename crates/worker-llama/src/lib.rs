@@ -1175,12 +1175,18 @@ pub(crate) unsafe fn render_prompt(
 
     let roles: Vec<CString> = messages
         .iter()
-        .map(|m| CString::new(m.role.as_bytes()).unwrap_or_default())
-        .collect();
+        .map(|m| {
+            CString::new(m.role.as_bytes())
+                .map_err(|_| EngineError::Other("message role contains NUL".into()))
+        })
+        .collect::<Result<_, _>>()?;
     let contents: Vec<CString> = messages
         .iter()
-        .map(|m| CString::new(m.content.as_bytes()).unwrap_or_default())
-        .collect();
+        .map(|m| {
+            CString::new(m.content.as_bytes())
+                .map_err(|_| EngineError::Other("message content contains NUL".into()))
+        })
+        .collect::<Result<_, _>>()?;
     let chat: Vec<sys::llama_chat_message> = roles
         .iter()
         .zip(&contents)

@@ -33,7 +33,7 @@ fn router_access(state: tauri::State<'_, AccessInfo>) -> RouterAccess {
     }
 }
 
-fn main() {
+fn main() -> tauri::Result<()> {
     tauri::Builder::default()
         .setup(|app| {
             // The desktop app hosts the router in-process: one window, one
@@ -51,12 +51,11 @@ fn main() {
 
             tauri::async_runtime::spawn(async move {
                 if let Err(err) = server::run(config).await {
-                    eprintln!("bicycle router stopped: {err:#}");
+                    tracing::error!("bicycle router stopped: {err:#}");
                 }
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![router_access])
         .run(tauri::generate_context!())
-        .expect("error while running Bicycle");
 }

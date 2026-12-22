@@ -30,7 +30,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind, is_valid_id};
+use bicycle_protocol::manifest::{
+    ManifestError, ModelManifest, ModelSource, SourceKind, is_valid_id,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -345,9 +347,9 @@ impl DownloadManager {
     ) -> Result<DownloadSnapshot, DownloadError> {
         manifest
             .validate()
-            .map_err(|err| DownloadError::InvalidManifest {
+            .map_err(|source| DownloadError::InvalidManifest {
                 id: manifest.id.clone(),
-                reason: err.to_string(),
+                source,
             })?;
         if let Some(url) = source
             && !manifest
@@ -464,7 +466,7 @@ impl DownloadManager {
         if !is_valid_id(model_id) {
             return Err(DownloadError::InvalidManifest {
                 id: model_id.to_owned(),
-                reason: "invalid model id".to_owned(),
+                source: ManifestError::InvalidId(model_id.to_owned()),
             });
         }
 
@@ -1240,8 +1242,12 @@ pub enum DownloadError {
     UnknownSource(String),
     #[error("repository quota exceeded: {needed} bytes needed, {free} bytes free")]
     Quota { needed: u64, free: u64 },
-    #[error("invalid manifest for {id:?}: {reason}")]
-    InvalidManifest { id: String, reason: String },
+    #[error("invalid manifest for {id:?}: {source}")]
+    InvalidManifest {
+        id: String,
+        #[source]
+        source: ManifestError,
+    },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
@@ -1251,16 +1257,20 @@ pub enum DownloadError {
 }
 
 /// Failure of one source attempt.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum FetchError {
+    #[error("download cancelled")]
     Cancelled,
+    #[error("{0}")]
     Failed(String),
 }
 
 /// Terminal failure of a whole job.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum JobError {
+    #[error("download cancelled")]
     Cancelled,
+    #[error("{0}")]
     Failed(String),
 }
 

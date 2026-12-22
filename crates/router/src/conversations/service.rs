@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::{
     config::RouterConfig,
     control::repo::ModelRepository,
-    conversations::store::{MessageStatus, SessionRuntimes, SessionStore},
+    conversations::store::{MessageStatus, SessionError, SessionRuntimes, SessionStore},
     inference::{
         InferenceContext,
         chat::{self, ChatError, TurnRecorder},
@@ -102,10 +102,10 @@ pub enum SendMessageError {
     ModelNotFound(String),
     #[error("another request is already running for this session")]
     SessionBusy,
-    #[error("{0}")]
-    Store(String),
-    #[error("{0}")]
-    Dispatch(ChatError),
+    #[error(transparent)]
+    Store(#[from] SessionError),
+    #[error(transparent)]
+    Dispatch(#[from] ChatError),
 }
 
 /// Validate and start a turn, returning the domain event stream.
@@ -124,8 +124,7 @@ pub async fn send_message_stream(
     let session = ctx
         .sessions
         .get(id)
-        .await
-        .map_err(|e| SendMessageError::Store(e.to_string()))?
+        .await?
         .ok_or_else(|| SendMessageError::SessionNotFound(id.to_owned()))?;
     let model_id = body
         .model_id
@@ -155,11 +154,7 @@ pub async fn send_message_stream(
 
     // The store is the source of truth for the prompt: the UI only sends the
     // new message.
-    let history = ctx
-        .sessions
-        .history(id, chat::MAX_HISTORY_MESSAGES)
-        .await
-        .map_err(|e| SendMessageError::Store(e.to_string()))?;
+    let history = ctx.sessions.history(id, chat::MAX_HISTORY_MESSAGES).await?;
     let messages: Vec<ChatMessage> = history
         .into_iter()
         .map(|message| ChatMessage {
@@ -197,7 +192,7 @@ pub async fn send_message_stream(
                     Some(&err.to_string()),
                 )
                 .await;
-            return Err(SendMessageError::Dispatch(err));
+            return Err(err.into());
         }
     };
     recorder.set_device(&dispatched.device_id);

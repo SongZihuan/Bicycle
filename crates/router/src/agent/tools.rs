@@ -11,7 +11,8 @@
 //! re-exported here so existing `agent::tools` callers keep working.
 
 pub use crate::inference::tools::{
-    Envelope, ToolChoice, ToolSpec, parse_envelope, parse_tool_choice, parse_tools, tool_call,
+    Envelope, ToolChoice, ToolChoiceError, ToolSpec, ToolSpecError, parse_envelope,
+    parse_tool_choice, parse_tools, tool_call,
 };
 
 /// System prompt describing the envelope and the available tools.

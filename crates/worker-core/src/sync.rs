@@ -129,7 +129,7 @@ pub async fn run_sync(
             if let Some(model) = &request.model {
                 let mut store = store.lock().expect("model store poisoned");
                 store.fail_sync(&model.id);
-                let _ = store.save();
+                persist_store(&store);
             }
             progress(
                 &out_tx,
@@ -150,7 +150,7 @@ pub async fn run_sync(
             if let Some(model) = &request.model {
                 let mut store = store.lock().expect("model store poisoned");
                 store.fail_sync(&model.id);
-                let _ = store.save();
+                persist_store(&store);
             }
             progress(
                 &out_tx,
@@ -213,7 +213,7 @@ async fn sync_model(
         let mut store = store.lock().expect("model store poisoned");
         let _ = store.begin_sync(&model.id, model.size_bytes, now_unix());
         let _ = store.finish_sync(&model.id, now_unix());
-        let _ = store.save();
+        persist_store(&store);
         drop(store);
         let mut installed = installed.lock().expect("installed models poisoned");
         if !installed.contains(&model.id) {
@@ -228,7 +228,7 @@ async fn sync_model(
         let evicted = store
             .begin_sync(&model.id, model.size_bytes, now_unix())
             .map_err(|err| failed(err.to_string()))?;
-        let _ = store.save();
+        persist_store(&store);
         evicted
     };
     for id in &evicted {
@@ -299,7 +299,7 @@ async fn sync_model(
         store
             .finish_sync(&model.id, now_unix())
             .map_err(|err| failed(err.to_string()))?;
-        let _ = store.save();
+        persist_store(&store);
     }
     {
         let mut installed = installed.lock().expect("installed models poisoned");
@@ -621,10 +621,19 @@ fn io_failure(err: std::io::Error) -> SyncFailure {
 }
 
 /// Why a sync stopped.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SyncFailure {
+    #[error("sync cancelled")]
     Cancelled,
+    #[error("{0}")]
     Failed(String),
+}
+
+/// Persist store metadata, warning on failure instead of losing state silently.
+fn persist_store(store: &ModelStore) {
+    if let Err(err) = store.save() {
+        tracing::warn!(%err, "cannot save model store state");
+    }
 }
 
 #[cfg(test)]

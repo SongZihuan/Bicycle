@@ -9,6 +9,17 @@ use serde_json::Value;
 
 use crate::inference::tools::{ToolChoice, ToolSpec};
 
+/// Why a JSON Schema could not be compiled into a GBNF grammar.
+#[derive(Debug, thiserror::Error)]
+pub enum GrammarError {
+    #[error("`enum` must not be empty")]
+    EmptyEnum,
+    #[error("`{keyword}` must not be empty")]
+    EmptyAlternatives { keyword: &'static str },
+    #[error("unsupported schema type {ty:?}")]
+    UnsupportedType { ty: String },
+}
+
 /// Base JSON rules shared by every generated grammar.
 ///
 /// Kept free of a `root` rule so callers can define their own entry point.
@@ -40,7 +51,7 @@ pub fn json_value_grammar() -> String {
 /// `boolean`, `null`), `properties`/`required`, `items`, `enum`, `const`,
 /// `anyOf`/`oneOf`. Anything else degrades to a generic JSON value rather
 /// than rejecting the request.
-pub fn json_schema_grammar(schema: &Value) -> Result<String, String> {
+pub fn json_schema_grammar(schema: &Value) -> Result<String, GrammarError> {
     let mut builder = SchemaBuilder::default();
     let root = builder.schema(schema)?;
     Ok(format!(
@@ -112,7 +123,7 @@ impl SchemaBuilder {
         name
     }
 
-    fn schema(&mut self, schema: &Value) -> Result<String, String> {
+    fn schema(&mut self, schema: &Value) -> Result<String, GrammarError> {
         if let Some(constant) = schema.get("const") {
             return Ok(self.add(literal(
                 &serde_json::to_string(constant).expect("JSON is serializable"),
@@ -120,7 +131,7 @@ impl SchemaBuilder {
         }
         if let Some(values) = schema.get("enum").and_then(Value::as_array) {
             if values.is_empty() {
-                return Err("`enum` must not be empty".into());
+                return Err(GrammarError::EmptyEnum);
             }
             let alternatives = values
                 .iter()
@@ -132,7 +143,7 @@ impl SchemaBuilder {
         for key in ["anyOf", "oneOf"] {
             if let Some(options) = schema.get(key).and_then(Value::as_array) {
                 if options.is_empty() {
-                    return Err(format!("`{key}` must not be empty"));
+                    return Err(GrammarError::EmptyAlternatives { keyword: key });
                 }
                 let alternatives = options
                     .iter()
@@ -158,13 +169,15 @@ impl SchemaBuilder {
                 )))
             }
             Some("object") => self.object(schema),
-            Some(other) => Err(format!("unsupported schema type {other:?}")),
+            Some(other) => Err(GrammarError::UnsupportedType {
+                ty: other.to_owned(),
+            }),
             None if schema.get("properties").is_some() => self.object(schema),
             None => Ok("json-value".into()),
         }
     }
 
-    fn object(&mut self, schema: &Value) -> Result<String, String> {
+    fn object(&mut self, schema: &Value) -> Result<String, GrammarError> {
         let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
             return Ok("json-object".into());
         };

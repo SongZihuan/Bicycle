@@ -6,19 +6,13 @@ use axum::{
     Json,
     extract::{Path, State},
     http::HeaderMap,
-    response::{
-        Response,
-        sse::{Event, Sse},
-    },
+    response::sse::{Event, Sse},
 };
 use serde::{Deserialize, Serialize};
 use tokio_stream::{StreamExt as _, wrappers::BroadcastStream};
 
 use crate::{
-    api::{
-        auth::authorize,
-        errors::{download_error, model_not_found},
-    },
+    api::{RouterError, auth::authorize},
     control::downloader::{DownloadSnapshot, SourceProbe},
     state::AppState,
 };
@@ -34,7 +28,7 @@ pub struct DownloadListView {
 pub async fn list_downloads(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<DownloadListView>, Response> {
+) -> Result<Json<DownloadListView>, RouterError> {
     authorize(&state, &headers)?;
     Ok(Json(DownloadListView {
         downloads: state.downloads.list(),
@@ -47,7 +41,7 @@ pub async fn list_downloads(
 pub async fn download_events(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, Response> {
+) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, RouterError> {
     authorize(&state, &headers)?;
     let stream =
         BroadcastStream::new(state.downloads.subscribe()).filter_map(|event| match event {
@@ -66,7 +60,7 @@ pub async fn download_events(
 pub async fn clear_downloads(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, Response> {
+) -> Result<Json<serde_json::Value>, RouterError> {
     authorize(&state, &headers)?;
     Ok(Json(
         serde_json::json!({ "cleared": state.downloads.clear_finished() }),
@@ -82,18 +76,18 @@ pub async fn start_download(
     Path(model_id): Path<String>,
     headers: HeaderMap,
     body: Option<Json<StartDownloadBody>>,
-) -> Result<Json<DownloadSnapshot>, Response> {
+) -> Result<Json<DownloadSnapshot>, RouterError> {
     authorize(&state, &headers)?;
     let manifest = state
         .repo
         .get(&model_id)
-        .ok_or_else(|| model_not_found(&model_id))?;
+        .ok_or_else(|| RouterError::model_not_found(&model_id))?;
     let source = body.and_then(|Json(body)| body.source);
-    state
-        .downloads
-        .start_with_source(manifest, source.as_deref())
-        .map(Json)
-        .map_err(download_error)
+    Ok(Json(
+        state
+            .downloads
+            .start_with_source(manifest, source.as_deref())?,
+    ))
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -109,12 +103,12 @@ pub async fn probe_model_sources(
     State(state): State<AppState>,
     Path(model_id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<SourceProbeView>, Response> {
+) -> Result<Json<SourceProbeView>, RouterError> {
     authorize(&state, &headers)?;
     let manifest = state
         .repo
         .get(&model_id)
-        .ok_or_else(|| model_not_found(&model_id))?;
+        .ok_or_else(|| RouterError::model_not_found(&model_id))?;
     let results = state.downloads.probe_sources(&manifest).await;
     Ok(Json(SourceProbeView { model_id, results }))
 }
@@ -130,13 +124,13 @@ pub async fn cancel_download(
     State(state): State<AppState>,
     Path(model_id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<DownloadSnapshot>, Response> {
+) -> Result<Json<DownloadSnapshot>, RouterError> {
     authorize(&state, &headers)?;
     state
         .downloads
         .cancel(&model_id)
         .map(Json)
-        .ok_or_else(|| model_not_found(&model_id))
+        .ok_or_else(|| RouterError::model_not_found(&model_id))
 }
 
 /// `DELETE /control/models/{model_id}`: remove model files from the PC repository.
@@ -146,7 +140,7 @@ pub async fn delete_model(
     State(state): State<AppState>,
     Path(model_id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, Response> {
+) -> Result<Json<serde_json::Value>, RouterError> {
     authorize(&state, &headers)?;
     let referenced: Vec<String> = state
         .workers
@@ -161,10 +155,6 @@ pub async fn delete_model(
             ids
         })
         .collect();
-    state
-        .downloads
-        .delete(&model_id, &referenced)
-        .await
-        .map_err(download_error)?;
+    state.downloads.delete(&model_id, &referenced).await?;
     Ok(Json(serde_json::json!({ "deleted": model_id })))
 }
