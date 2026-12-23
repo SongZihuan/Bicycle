@@ -8,8 +8,9 @@ use axum::{
 };
 use bicycle_protocol::{
     openai::{
-        EmbeddingObject, EmbeddingValue, EmbeddingsRequest, EmbeddingsResponse, EmbeddingsUsage,
-        OBJECT_EMBEDDING, OBJECT_LIST,
+        Base64Embedding, Base64EmbeddingVector, CreateBase64EmbeddingResponse,
+        CreateEmbeddingResponse, Embedding, EmbeddingUsage, OBJECT_EMBEDDING, OBJECT_LIST,
+        embedding_is_tokens, embedding_texts, encode_base64, wants_base64,
     },
     v1::EmbedRequest,
 };
@@ -26,7 +27,7 @@ use crate::{
 /// `POST /v1/embeddings`: embed one or many inputs.
 pub async fn embeddings(
     State(state): State<AppState>,
-    OpenAiJson(req): OpenAiJson<EmbeddingsRequest>,
+    OpenAiJson(req): OpenAiJson<bicycle_protocol::openai::EmbeddingsRequest>,
 ) -> Response {
     if state.repo.get(&req.model).is_none() {
         return openai_error(
@@ -37,7 +38,7 @@ pub async fn embeddings(
             Some("model_not_found"),
         );
     }
-    if req.input.is_tokens() {
+    if embedding_is_tokens(&req.input) {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -46,7 +47,7 @@ pub async fn embeddings(
             Some("unsupported_parameter"),
         );
     }
-    let Some(inputs) = req.texts() else {
+    let Some(inputs) = embedding_texts(&req.input) else {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -56,10 +57,11 @@ pub async fn embeddings(
         );
     };
 
-    let as_base64 = req.wants_base64();
+    let as_base64 = wants_base64(&req);
     let dimensions = req.dimensions;
+    let model_name = req.model.clone();
     let worker_request = EmbedRequest {
-        model_id: req.model.clone(),
+        model_id: req.model,
         inputs,
     };
 
@@ -68,32 +70,60 @@ pub async fn embeddings(
         Err(err) => return embed_error_response(err),
     };
 
-    let data = embed_response
-        .embeddings
-        .into_iter()
-        .map(|frame| {
-            let mut vector = frame.vector;
-            if let Some(dimensions) = dimensions
-                && vector.len() > dimensions as usize
-            {
-                vector.truncate(dimensions as usize);
-            }
-            EmbeddingObject {
-                object: OBJECT_EMBEDDING.to_owned(),
-                index: frame.index,
-                embedding: EmbeddingValue::from_vector(vector, as_base64),
-            }
+    let prompt_tokens = embed_response.prompt_tokens;
+    let usage = EmbeddingUsage {
+        prompt_tokens,
+        total_tokens: prompt_tokens,
+    };
+    if as_base64 {
+        let data = embed_response
+            .embeddings
+            .into_iter()
+            .map(|frame| {
+                let mut vector = frame.vector;
+                if let Some(dimensions) = dimensions
+                    && vector.len() > dimensions as usize
+                {
+                    vector.truncate(dimensions as usize);
+                }
+                Base64Embedding {
+                    object: OBJECT_EMBEDDING.to_owned(),
+                    index: frame.index,
+                    embedding: Base64EmbeddingVector(encode_base64(&vector)),
+                }
+            })
+            .collect();
+        Json(CreateBase64EmbeddingResponse {
+            object: OBJECT_LIST.to_owned(),
+            model: model_name,
+            data,
+            usage,
         })
-        .collect();
-
-    Json(EmbeddingsResponse {
-        object: OBJECT_LIST.to_owned(),
-        data,
-        model: req.model,
-        usage: EmbeddingsUsage {
-            prompt_tokens: embed_response.prompt_tokens,
-            total_tokens: embed_response.prompt_tokens,
-        },
-    })
-    .into_response()
+        .into_response()
+    } else {
+        let data = embed_response
+            .embeddings
+            .into_iter()
+            .map(|frame| {
+                let mut vector = frame.vector;
+                if let Some(dimensions) = dimensions
+                    && vector.len() > dimensions as usize
+                {
+                    vector.truncate(dimensions as usize);
+                }
+                Embedding {
+                    object: OBJECT_EMBEDDING.to_owned(),
+                    index: frame.index,
+                    embedding: vector,
+                }
+            })
+            .collect();
+        Json(CreateEmbeddingResponse {
+            object: OBJECT_LIST.to_owned(),
+            model: model_name,
+            data,
+            usage,
+        })
+        .into_response()
+    }
 }

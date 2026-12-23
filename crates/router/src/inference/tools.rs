@@ -5,7 +5,7 @@
 //! ([`crate::inference::grammar`]) and small-model tool selection
 //! ([`crate::inference::routing`]) depend on it too.
 
-use bicycle_protocol::openai::{FunctionCall, ToolCall};
+use bicycle_protocol::openai::{ChatCompletionMessageToolCall, FunctionCall, ToolCall};
 use serde_json::Value;
 
 pub use bicycle_llm::agent::tools::{
@@ -145,14 +145,14 @@ pub fn parse_tool_choice(
 
 /// Convert an envelope tool call to the OpenAI wire shape.
 pub fn tool_call(name: &str, arguments: &Value) -> ToolCall {
-    ToolCall {
+    ChatCompletionMessageToolCall {
         id: format!("call_{}", bicycle_protocol::session::new_request_id()),
-        kind: "function".into(),
         function: FunctionCall {
             name: name.to_owned(),
             arguments: arguments.to_string(),
         },
     }
+    .into()
 }
 
 /// Put the tool protocol at the very front of the prompt, merging into an
@@ -296,8 +296,10 @@ mod tests {
     #[test]
     fn tool_calls_have_unique_ids() {
         let call = tool_call("read_file", &json!({ "path": "a" }));
+        let super::ToolCall::Function(call) = call else {
+            panic!("expected function tool call");
+        };
         assert!(call.id.starts_with("call_"));
-        assert_eq!(call.kind, "function");
         assert_eq!(call.function.name, "read_file");
         assert_eq!(call.function.arguments, r#"{"path":"a"}"#);
     }

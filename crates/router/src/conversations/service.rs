@@ -7,12 +7,9 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use bicycle_protocol::{
-    openai::Usage,
-    v1::{
-        ChatMessage, ErrorCode, FinishReason, GenerateRequest, SamplingParams, gen_event,
-        worker_message,
-    },
+use bicycle_protocol::v1::{
+    ChatMessage, ErrorCode, FinishReason, GenerateRequest, SamplingParams, gen_event,
+    worker_message,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -302,7 +299,10 @@ pub async fn send_message_stream(
                         }
                     }
                     Some(gen_event::Event::Finished(stats)) => {
-                        let usage = Usage::new(stats.prompt_tokens, stats.completion_tokens);
+                        let usage = bicycle_protocol::openai::usage(
+                            stats.prompt_tokens,
+                            stats.completion_tokens,
+                        );
                         let finish = finish_name(stats.finish_reason);
                         let assistant_id = recorder
                             .finish(&emitted, MessageStatus::Complete, finish, Some(usage), None)

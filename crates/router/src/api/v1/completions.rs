@@ -15,8 +15,9 @@ use axum::{
 };
 use bicycle_protocol::{
     openai::{
-        CompletionChoice, CompletionChunk, CompletionResponse, CompletionsRequest,
-        FinishReason as OpenAiFinish, SSE_DONE, Stop, Usage,
+        CompletionsRequest, FinishReason as OpenAiFinish, SSE_DONE, Stop, Usage, completion_choice,
+        completion_chunk_finish, completion_chunk_text, completion_chunk_usage,
+        completion_response, finish_reason_name, prompt_is_tokens, prompt_single,
     },
     v1::{ChatMessage, GenerateRequest, SamplingParams},
 };
@@ -48,8 +49,8 @@ pub async fn completions(
             Some("model_not_found"),
         );
     }
-    let Some(prompt) = req.prompt.single() else {
-        let message = if req.prompt.is_tokens() {
+    let Some(prompt) = prompt_single(&req.prompt) else {
+        let message = if prompt_is_tokens(&req.prompt) {
             "Token ID prompts are not supported; send text instead."
         } else {
             "Batch prompts (`prompt` arrays with more than one entry) are not supported."
@@ -175,13 +176,12 @@ pub async fn completions(
     } else {
         match collect(generation, stop, ttft, token_timeout, &mut recorder).await {
             Ok(completion) => {
-                let mut response = CompletionResponse::new(id, model, created);
-                response.choices.push(CompletionChoice {
-                    text: completion.text,
-                    index: 0,
-                    finish_reason: Some(completion.finish),
-                    logprobs: None,
-                });
+                let mut response = completion_response(&id, &model, created);
+                response.choices.push(completion_choice(
+                    completion.text,
+                    0,
+                    Some(completion.finish),
+                ));
                 response.usage = Some(completion.usage);
                 Json(response).into_response()
             }
@@ -207,13 +207,13 @@ async fn collect(
 ) -> Result<Completion, Response> {
     match chat::aggregate(&mut generation, stop.as_ref(), ttft, token_timeout).await {
         Ok(done) => {
-            let finish_name = done.finish.as_str();
+            let finish_name = finish_reason_name(done.finish);
             recorder
                 .finish(
                     &done.text,
                     MessageStatus::Complete,
                     finish_name,
-                    done.usage,
+                    done.usage.clone(),
                     None,
                 )
                 .await;
@@ -265,10 +265,9 @@ fn stream_response(
                     if !text.is_empty() {
                         emitted.push_str(&text);
                         if tx
-                            .send(Ok(sse_json(
-                                &CompletionChunk::text(&id, &model, created, text)
-                                    .with_include_usage(include_usage),
-                            )))
+                            .send(Ok(sse_json(&completion_chunk_text(
+                                &id, &model, created, text,
+                            ))))
                             .await
                             .is_err()
                         {
@@ -284,10 +283,12 @@ fn stream_response(
                             .finish(&emitted, MessageStatus::Complete, "stop", None, None)
                             .await;
                         let _ = tx
-                            .send(Ok(sse_json(
-                                &CompletionChunk::finish(&id, &model, created, OpenAiFinish::Stop)
-                                    .with_include_usage(include_usage),
-                            )))
+                            .send(Ok(sse_json(&completion_chunk_finish(
+                                &id,
+                                &model,
+                                created,
+                                OpenAiFinish::Stop,
+                            ))))
                             .await;
                         break;
                     }
@@ -297,10 +298,9 @@ fn stream_response(
                     if !tail.is_empty() {
                         emitted.push_str(&tail);
                         let _ = tx
-                            .send(Ok(sse_json(
-                                &CompletionChunk::text(&id, &model, created, tail)
-                                    .with_include_usage(include_usage),
-                            )))
+                            .send(Ok(sse_json(&completion_chunk_text(
+                                &id, &model, created, tail,
+                            ))))
                             .await;
                     }
                     finish_chunk(
@@ -311,12 +311,12 @@ fn stream_response(
                         finish,
                         &mut recorder,
                         &emitted,
-                        Some(usage),
+                        Some(usage.clone()),
                     )
                     .await;
                     if include_usage {
                         let _ = tx
-                            .send(Ok(sse_json(&CompletionChunk::usage(
+                            .send(Ok(sse_json(&completion_chunk_usage(
                                 &id, &model, created, usage,
                             ))))
                             .await;
@@ -359,12 +359,12 @@ async fn finish_chunk(
     emitted: &str,
     usage: Option<Usage>,
 ) {
-    let finish_name = finish.as_str();
+    let finish_name = finish_reason_name(finish);
     recorder
         .finish(emitted, MessageStatus::Complete, finish_name, usage, None)
         .await;
     let _ = tx
-        .send(Ok(sse_json(&CompletionChunk::finish(
+        .send(Ok(sse_json(&completion_chunk_finish(
             id, model, created, finish,
         ))))
         .await;

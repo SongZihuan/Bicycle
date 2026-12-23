@@ -367,7 +367,7 @@ async fn stream_replays_final_answer_with_usage() {
         Some(bicycle_protocol::openai::FinishReason::Stop)
     );
     assert!(chunks[3].choices.is_empty());
-    let usage = chunks[3].usage.expect("final usage chunk");
+    let usage = chunks[3].usage.as_ref().expect("final usage chunk");
     assert!(usage.prompt_tokens > 0 && usage.completion_tokens > 0);
     assert_eq!(
         usage.total_tokens,

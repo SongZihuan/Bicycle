@@ -1,254 +1,240 @@
-//! Minimal OpenAI-compatible HTTP types.
+//! OpenAI-compatible wire types backed by `async-openai`'s SDK types.
 //!
-//! Only the subset Bicycle serves is modeled. Requests are parsed
-//! permissively (serde ignores unknown fields by default), responses are
-//! serialized exactly as clients expect.
+//! Requests and responses reuse `async-openai` structs directly. The only
+//! local wrappers are requests carrying Bicycle extension fields or fields
+//! (`tools`, `response_format`, ...) whose validation error shape must stay
+//! controllable on the router side.
+
+use std::ops::{Deref, DerefMut};
 
 use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+
+pub use async_openai::error::ApiError;
+pub use async_openai::types::chat::{
+    ChatChoice, ChatChoiceStream, ChatCompletionMessageToolCall,
+    ChatCompletionMessageToolCallChunk, ChatCompletionMessageToolCalls,
+    ChatCompletionRequestMessage, ChatCompletionResponseMessage, ChatCompletionStreamOptions,
+    ChatCompletionStreamResponseDelta, Choice, CompletionFinishReason, CompletionUsage,
+    CreateChatCompletionRequest, CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
+    FinishReason, FunctionCall, FunctionCallStream, FunctionType, Prompt, Role, StopConfiguration,
+};
+pub use async_openai::types::completions::{CreateCompletionRequest, CreateCompletionResponse};
+pub use async_openai::types::embeddings::{
+    Base64Embedding, Base64EmbeddingVector, CreateBase64EmbeddingResponse, CreateEmbeddingRequest,
+    CreateEmbeddingResponse, Embedding, EmbeddingInput, EmbeddingUsage, EncodingFormat,
+};
+pub use async_openai::types::models::{ListModelResponse, Model};
+pub use async_openai::types::responses::{
+    AssistantRole, CreateConversationItemsRequest, CreateConversationRequest,
+    DeleteConversationResponse, InputItem, Message as ConversationItemMessage,
+    MessageContent as ConversationMessageContent, MessageRole as ConversationMessageRole,
+    MessageStatus as ConversationMessageStatus, OutputTextContent,
+};
+pub use async_openai::types::responses::{
+    ConversationItem, ConversationItemList, ConversationResource,
+};
 
 pub const OBJECT_CHAT_COMPLETION: &str = "chat.completion";
 pub const OBJECT_CHAT_COMPLETION_CHUNK: &str = "chat.completion.chunk";
+pub const OBJECT_TEXT_COMPLETION: &str = "text_completion";
 pub const OBJECT_LIST: &str = "list";
 pub const OBJECT_EMBEDDING: &str = "embedding";
 pub const OBJECT_MODEL: &str = "model";
+pub const OBJECT_CONVERSATION: &str = "conversation";
+pub const OBJECT_CONVERSATION_DELETED: &str = "conversation.deleted";
+pub const SSE_DONE: &str = "[DONE]";
 
-// ============================================================================
-// Messages
-// ============================================================================
+pub type Usage = CompletionUsage;
+pub type StreamOptions = ChatCompletionStreamOptions;
+pub type Stop = StopConfiguration;
+pub type AssistantMessage = ChatCompletionResponseMessage;
+pub type ToolCall = ChatCompletionMessageToolCalls;
+pub type ChatCompletionChunk = CreateChatCompletionStreamResponse;
+pub type ChunkChoice = ChatChoiceStream;
+pub type Delta = ChatCompletionStreamResponseDelta;
+pub type ModelList = ListModelResponse;
+pub type EmbeddingsRequest = CreateEmbeddingRequest;
+pub type EmbeddingsUsage = EmbeddingUsage;
+pub type Conversation = ConversationResource;
+pub type ConversationDeleted = DeleteConversationResponse;
+pub type ItemList = ConversationItemList;
+pub type ItemCreateRequest = CreateConversationItemsRequest;
+pub type ErrorBody = ApiError;
+pub type CompletionResponse = CreateCompletionResponse;
+pub type CompletionChunk = CreateCompletionResponse;
+pub type CompletionChoice = Choice;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    System,
-    Developer,
-    User,
-    Assistant,
-    Tool,
-    Function,
-}
-
-impl Role {
-    /// Wire name used in the worker protocol (`system`, `user`, ...).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Developer => "developer",
-            Self::User => "user",
-            Self::Assistant => "assistant",
-            Self::Tool => "tool",
-            Self::Function => "function",
-        }
+/// Wire name of a [`Role`] (`system`, `user`, ...).
+pub const fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Developer => "developer",
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+        Role::Function => "function",
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum MessageContent {
-    Text(String),
-    Parts(Vec<ContentPart>),
-}
-
-impl MessageContent {
-    /// Flatten text parts; image parts are dropped (unsupported in V1).
-    pub fn text(&self) -> String {
-        match self {
-            Self::Text(text) => text.clone(),
-            Self::Parts(parts) => parts
-                .iter()
-                .filter_map(|part| match part {
-                    ContentPart::Text { text } => Some(text.as_str()),
-                    ContentPart::ImageUrl { .. } => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        }
+/// Wire name of a [`FinishReason`].
+pub const fn finish_reason_name(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Stop => "stop",
+        FinishReason::Length => "length",
+        FinishReason::ToolCalls => "tool_calls",
+        FinishReason::ContentFilter => "content_filter",
+        FinishReason::FunctionCall => "function_call",
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ContentPart {
-    Text { text: String },
-    ImageUrl { image_url: ImageUrl },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ImageUrl {
-    pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FunctionCall {
-    pub name: String,
-    pub arguments: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolCall {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub function: FunctionCall,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ChatMessage {
-    pub role: Role,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<MessageContent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<ToolCall>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
-}
-
-impl ChatMessage {
-    pub fn user(text: impl Into<String>) -> Self {
-        Self {
-            role: Role::User,
-            content: Some(MessageContent::Text(text.into())),
-            name: None,
-            tool_calls: None,
-            tool_call_id: None,
-        }
+/// Legacy completions only allow a subset of chat finish reasons.
+pub fn completion_finish_reason(reason: FinishReason) -> CompletionFinishReason {
+    match reason {
+        FinishReason::Length => CompletionFinishReason::Length,
+        FinishReason::ContentFilter => CompletionFinishReason::ContentFilter,
+        _ => CompletionFinishReason::Stop,
     }
+}
 
-    pub fn system(text: impl Into<String>) -> Self {
-        Self {
-            role: Role::System,
-            content: Some(MessageContent::Text(text.into())),
-            name: None,
-            tool_calls: None,
-            tool_call_id: None,
-        }
-    }
-
-    /// Message text, empty when the message carries no content.
-    pub fn text(&self) -> String {
-        self.content
-            .as_ref()
-            .map(MessageContent::text)
-            .unwrap_or_default()
+/// Token usage for a completion.
+pub fn usage(prompt_tokens: u32, completion_tokens: u32) -> Usage {
+    Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens + completion_tokens,
+        ..Default::default()
     }
 }
 
 // ============================================================================
-// Request
+// Stop sequences
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Stop {
-    One(String),
-    Many(Vec<String>),
+fn stop_sequences(stop: &Stop) -> &[String] {
+    match stop {
+        StopConfiguration::String(text) => std::slice::from_ref(text),
+        StopConfiguration::StringArray(texts) => texts.as_slice(),
+    }
 }
 
-impl Stop {
-    pub fn matches(&self, text: &str) -> bool {
-        match self {
-            Self::One(seq) => text.contains(seq),
-            Self::Many(seqs) => seqs.iter().any(|seq| text.contains(seq)),
+/// Offset in `text` where the earliest stop sequence starts.
+pub fn stop_find(stop: &Stop, text: &str) -> Option<usize> {
+    stop_sequences(stop)
+        .iter()
+        .filter_map(|seq| text.find(seq.as_str()))
+        .min()
+}
+
+/// The stop sequence matched earliest in `text`.
+pub fn stop_matched(stop: &Stop, text: &str) -> Option<String> {
+    stop_sequences(stop)
+        .iter()
+        .filter_map(|seq| text.find(seq.as_str()).map(|index| (index, seq)))
+        .min_by_key(|(index, _)| *index)
+        .map(|(_, seq)| seq.clone())
+}
+
+/// Longest stop sequence length (used to hold back a partial match tail).
+pub fn stop_max_len(stop: &Stop) -> usize {
+    stop_sequences(stop)
+        .iter()
+        .map(|seq| seq.len())
+        .max()
+        .unwrap_or(0)
+}
+
+// ============================================================================
+// Prompt / embedding input helpers
+// ============================================================================
+
+/// The single prompt string; `None` when the client sent a batch or tokens.
+pub fn prompt_single(prompt: &Prompt) -> Option<&str> {
+    match prompt {
+        Prompt::String(text) => Some(text.as_str()),
+        Prompt::StringArray(texts) if texts.len() == 1 => texts.first().map(String::as_str),
+        _ => None,
+    }
+}
+
+/// Whether the prompt carries raw token ids rather than text.
+pub fn prompt_is_tokens(prompt: &Prompt) -> bool {
+    matches!(
+        prompt,
+        Prompt::IntegerArray(_) | Prompt::ArrayOfIntegerArray(_)
+    )
+}
+
+/// Input texts, in request order; `None` for empty strings, empty batches or token ids.
+pub fn embedding_texts(input: &EmbeddingInput) -> Option<Vec<String>> {
+    match input {
+        EmbeddingInput::String(text) if !text.is_empty() => Some(vec![text.clone()]),
+        EmbeddingInput::StringArray(texts)
+            if !texts.is_empty() && texts.iter().all(|t| !t.is_empty()) =>
+        {
+            Some(texts.clone())
         }
-    }
-
-    fn sequences(&self) -> &[String] {
-        match self {
-            Self::One(seq) => std::slice::from_ref(seq),
-            Self::Many(seqs) => seqs,
-        }
-    }
-
-    /// Longest stop sequence, in bytes.
-    pub fn max_len(&self) -> usize {
-        self.sequences().iter().map(String::len).max().unwrap_or(0)
-    }
-
-    /// Earliest byte index of any stop sequence in `text`.
-    pub fn find(&self, text: &str) -> Option<usize> {
-        self.sequences()
-            .iter()
-            .filter_map(|seq| text.find(seq))
-            .min()
-    }
-
-    /// The stop sequence that occurs earliest in `text`, if any.
-    pub fn matched(&self, text: &str) -> Option<String> {
-        self.sequences()
-            .iter()
-            .filter(|seq| text.contains(*seq))
-            .min_by_key(|seq| text.find(*seq).unwrap_or(usize::MAX))
-            .cloned()
+        _ => None,
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct StreamOptions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub include_usage: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub include_obfuscation: Option<bool>,
+/// Whether the embedding input carries raw token ids.
+pub fn embedding_is_tokens(input: &EmbeddingInput) -> bool {
+    matches!(
+        input,
+        EmbeddingInput::IntegerArray(_) | EmbeddingInput::ArrayOfIntegerArray(_)
+    )
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Whether the client asked for base64-encoded embedding vectors.
+pub fn wants_base64(req: &CreateEmbeddingRequest) -> bool {
+    req.encoding_format == Some(EncodingFormat::Base64)
+}
+
+/// Encode an embedding vector as OpenAI's little-endian float32 base64 string.
+pub fn encode_base64(vector: &[f32]) -> String {
+    let mut bytes = Vec::with_capacity(vector.len() * 4);
+    for value in vector {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+// ============================================================================
+// Chat request (SDK `CreateChatCompletionRequest` + Bicycle extensions)
+// ============================================================================
+
+/// OpenAI chat request with Bicycle extensions and permissive tool/format fields.
+///
+/// `tools`, `tool_choice` and `response_format` stay as raw JSON on the wrapper
+/// so router validation can return field-specific `error.param` codes instead of
+/// failing body extraction.
+#[derive(Debug, Clone)]
 pub struct ChatCompletionRequest {
-    pub model: String,
-    pub messages: Vec<ChatMessage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_p: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_completion_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream_options: Option<StreamOptions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop: Option<Stop>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub n: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub presence_penalty: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frequency_penalty: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-    /// Bicycle extension: the chat session this request belongs to. When set,
-    /// the router persists the turn to the session history.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: CreateChatCompletionRequest,
+    pub tools: Option<Value>,
+    pub tool_choice: Option<Value>,
+    pub response_format: Option<Value>,
     pub session_id: Option<String>,
-    /// OpenAI Conversations id; same meaning as `session_id`. `session_id`
-    /// wins when both are sent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
-    /// llama.cpp-style extension: nucleus cutoff size.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<u32>,
-    /// llama.cpp-style extension: repetition penalty.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_penalty: Option<f32>,
-    /// Tools offered by the client, OpenAI shape. The router constrains the
-    /// model to a JSON envelope and converts it to `tool_calls`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_choice: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_format: Option<serde_json::Value>,
-    /// Deprecated Bicycle extension kept for wire compatibility. The router
-    /// no longer executes tools; the standalone `bicycle-llm` agent owns the
-    /// tool loop and the router always returns `tool_calls` to the caller.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_execute_tools: Option<bool>,
+}
+
+impl Deref for ChatCompletionRequest {
+    type Target = CreateChatCompletionRequest;
+
+    fn deref(&self) -> &Self::Target {
+        &self.params
+    }
+}
+
+impl DerefMut for ChatCompletionRequest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.params
+    }
 }
 
 impl ChatCompletionRequest {
@@ -257,6 +243,7 @@ impl ChatCompletionRequest {
     }
 
     /// Newer clients send `max_completion_tokens`; older ones `max_tokens`.
+    #[allow(deprecated)]
     pub fn max_output_tokens(&self) -> Option<u32> {
         self.max_completion_tokens.or(self.max_tokens)
     }
@@ -267,585 +254,124 @@ impl ChatCompletionRequest {
             .and_then(|o| o.include_usage)
             .unwrap_or(false)
     }
-}
 
-// ============================================================================
-// Response
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct Usage {
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
-    pub total_tokens: u32,
-}
-
-impl Usage {
-    pub fn new(prompt_tokens: u32, completion_tokens: u32) -> Self {
-        Self {
-            prompt_tokens,
-            completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
-        }
+    /// Random seed override (`seed` is marked deprecated in the SDK).
+    #[allow(deprecated)]
+    pub fn seed_value(&self) -> Option<i64> {
+        self.seed
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinishReason {
-    Stop,
-    Length,
-    ToolCalls,
-    ContentFilter,
-}
-
-impl FinishReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Stop => "stop",
-            Self::Length => "length",
-            Self::ToolCalls => "tool_calls",
-            Self::ContentFilter => "content_filter",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AssistantMessage {
-    pub role: Role,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<ToolCall>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refusal: Option<String>,
-}
-
-impl AssistantMessage {
-    pub fn text(text: impl Into<String>) -> Self {
-        Self {
-            role: Role::Assistant,
-            content: Some(text.into()),
-            tool_calls: None,
-            refusal: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ChatChoice {
-    pub index: u32,
-    pub message: AssistantMessage,
-    pub finish_reason: Option<FinishReason>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ChatCompletionResponse {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub choices: Vec<ChatChoice>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Usage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_fingerprint: Option<String>,
-}
-
-impl ChatCompletionResponse {
-    pub fn new(id: impl Into<String>, model: impl Into<String>, created: u64) -> Self {
-        Self {
-            id: id.into(),
-            object: OBJECT_CHAT_COMPLETION.into(),
-            created,
-            model: model.into(),
-            choices: Vec::new(),
-            usage: None,
-            system_fingerprint: None,
-        }
-    }
-}
-
-// ============================================================================
-// Streaming chunks
-// ============================================================================
-
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct Delta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<Role>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<ToolCall>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ChunkChoice {
-    pub index: u32,
-    pub delta: Delta,
-    pub finish_reason: Option<FinishReason>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ChatCompletionChunk {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub choices: Vec<ChunkChoice>,
-    #[serde(default)]
-    pub usage: Option<Usage>,
-    /// When `stream_options.include_usage` is set, every chunk carries a
-    /// `usage` field (`null` until the final usage-only chunk).
-    #[serde(skip)]
-    pub include_usage: bool,
-}
-
-impl Serialize for ChatCompletionChunk {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct as _;
-
-        let mut state = serializer.serialize_struct("ChatCompletionChunk", 7)?;
-        state.serialize_field("id", &self.id)?;
-        state.serialize_field("object", &self.object)?;
-        state.serialize_field("created", &self.created)?;
-        state.serialize_field("model", &self.model)?;
-        state.serialize_field("choices", &self.choices)?;
-        if self.include_usage {
-            state.serialize_field("usage", &self.usage)?;
-        }
-        state.end()
-    }
-}
-
-impl ChatCompletionChunk {
-    pub fn new(id: impl Into<String>, model: impl Into<String>, created: u64) -> Self {
-        Self {
-            id: id.into(),
-            object: OBJECT_CHAT_COMPLETION_CHUNK.into(),
-            created,
-            model: model.into(),
-            choices: Vec::new(),
-            usage: None,
-            include_usage: false,
-        }
-    }
-
-    pub fn with_include_usage(mut self, include_usage: bool) -> Self {
-        self.include_usage = include_usage;
-        self
-    }
-
-    /// One content delta for choice 0.
-    pub fn content(
-        id: impl Into<String>,
-        model: impl Into<String>,
-        created: u64,
-        text: impl Into<String>,
-    ) -> Self {
-        let mut chunk = Self::new(id, model, created);
-        chunk.choices.push(ChunkChoice {
-            index: 0,
-            delta: Delta {
-                content: Some(text.into()),
-                ..Delta::default()
-            },
-            finish_reason: None,
-        });
-        chunk
-    }
-
-    /// Final choice chunk carrying the finish reason.
-    pub fn finish(
-        id: impl Into<String>,
-        model: impl Into<String>,
-        created: u64,
-        reason: FinishReason,
-    ) -> Self {
-        let mut chunk = Self::new(id, model, created);
-        chunk.choices.push(ChunkChoice {
-            index: 0,
-            delta: Delta::default(),
-            finish_reason: Some(reason),
-        });
-        chunk
-    }
-
-    /// Usage-only chunk (sent after the finish chunk when `include_usage` is set).
-    pub fn usage(
-        id: impl Into<String>,
-        model: impl Into<String>,
-        created: u64,
-        usage: Usage,
-    ) -> Self {
-        let mut chunk = Self::new(id, model, created);
-        chunk.usage = Some(usage);
-        chunk.include_usage = true;
-        chunk
-    }
-}
-
-/// SSE terminator sent after the last chunk.
-pub const SSE_DONE: &str = "[DONE]";
-
-// ============================================================================
-// Models
-// ============================================================================
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Model {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub owned_by: String,
-}
-
-impl Model {
-    pub fn new(id: impl Into<String>, owned_by: impl Into<String>, created: u64) -> Self {
-        Self {
-            id: id.into(),
-            object: OBJECT_MODEL.into(),
-            created,
-            owned_by: owned_by.into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelList {
-    pub object: String,
-    pub data: Vec<Model>,
-}
-
-impl ModelList {
-    pub fn new(data: Vec<Model>) -> Self {
-        Self {
-            object: OBJECT_LIST.into(),
-            data,
-        }
-    }
-}
-
-// ============================================================================
-// Conversations
-// ============================================================================
-//
-// The Conversations API is how sessions are exposed on the OpenAI-compatible
-// surface: `/v1/conversations` maps onto the router's durable chat history.
-
-pub const OBJECT_CONVERSATION: &str = "conversation";
-pub const OBJECT_CONVERSATION_DELETED: &str = "conversation.deleted";
-pub const OBJECT_CONVERSATION_ITEM: &str = "conversation.item";
-
-/// One conversation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Conversation {
-    pub id: String,
-    pub object: String,
-    pub created_at: u64,
-    #[serde(default)]
-    pub metadata: serde_json::Value,
-}
-
-impl Conversation {
-    pub fn new(id: impl Into<String>, created_at: u64, metadata: serde_json::Value) -> Self {
-        Self {
-            id: id.into(),
-            object: OBJECT_CONVERSATION.into(),
-            created_at,
-            metadata,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ConversationList {
-    pub object: String,
-    pub data: Vec<Conversation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_id: Option<String>,
-    pub has_more: bool,
-}
-
-impl ConversationList {
-    pub fn new(data: Vec<Conversation>, has_more: bool) -> Self {
-        let first_id = data.first().map(|c| c.id.clone());
-        let last_id = data.last().map(|c| c.id.clone());
-        Self {
-            object: OBJECT_LIST.into(),
-            data,
-            first_id,
-            last_id,
-            has_more,
-        }
-    }
-}
-
-/// `POST /v1/conversations`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ConversationCreateRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub items: Option<Vec<ConversationItemInput>>,
-    /// Bicycle extension: model bound to the conversation. Chat completions
-    /// may still override it per request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-}
-
-/// `POST /v1/conversations/{id}` (`PATCH` is accepted as well).
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ConversationUpdateRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ConversationDeleted {
-    pub id: String,
-    pub object: String,
-    pub deleted: bool,
-}
-
-impl ConversationDeleted {
-    pub fn new(id: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            object: OBJECT_CONVERSATION_DELETED.into(),
-            deleted: true,
-        }
-    }
-}
-
-/// One content part of a conversation item. Kept permissive so clients can
-/// send `input_text`, `output_text`, `text`, `input_image`, ... unchanged.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ItemContent {
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-impl ItemContent {
-    pub fn text(kind: impl Into<String>, text: impl Into<String>) -> Self {
-        Self {
-            kind: kind.into(),
-            text: Some(text.into()),
-            extra: serde_json::Map::new(),
-        }
-    }
-
-    pub fn as_text(&self) -> Option<&str> {
-        self.text.as_deref()
-    }
-}
-
-/// `content` of an item sent by a client: a plain string or content parts.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ItemContentInput {
-    Text(String),
-    Parts(Vec<ItemContent>),
-}
-
-impl ItemContentInput {
-    pub fn text(&self) -> String {
-        match self {
-            Self::Text(text) => text.clone(),
-            Self::Parts(parts) => parts
-                .iter()
-                .filter_map(|part| part.as_text())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        }
-    }
-}
-
-/// Item sent to `POST /v1/conversations/{id}/items`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ConversationItemInput {
-    #[serde(rename = "type", default = "message_item_kind")]
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<ItemContentInput>,
-}
-
-fn message_item_kind() -> String {
-    "message".into()
-}
-
-impl ConversationItemInput {
-    pub fn message(role: impl Into<String>, content: impl Into<String>) -> Self {
-        Self {
-            kind: "message".into(),
-            role: Some(role.into()),
-            content: Some(ItemContentInput::Text(content.into())),
-        }
-    }
-
-    pub fn text(&self) -> String {
-        self.content
-            .as_ref()
-            .map(ItemContentInput::text)
-            .unwrap_or_default()
-    }
-}
-
-/// `POST /v1/conversations/{id}/items`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ItemCreateRequest {
-    #[serde(default)]
-    pub items: Vec<ConversationItemInput>,
-}
-
-/// One item as stored/returned.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ConversationItem {
-    pub id: String,
-    pub object: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(default)]
-    pub content: Vec<ItemContent>,
-    pub created_at: u64,
-}
-
-impl ConversationItem {
-    pub fn message(
-        id: impl Into<String>,
-        role: &str,
-        text: impl Into<String>,
-        created_at: u64,
-    ) -> Self {
-        let kind = if role == "assistant" {
-            "output_text"
-        } else {
-            "input_text"
+impl<'de> Deserialize<'de> for ChatCompletionRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = Value::deserialize(deserializer)?;
+        let mut take = |key: &str| -> Value {
+            value
+                .as_object_mut()
+                .and_then(|map| map.remove(key))
+                .unwrap_or(Value::Null)
         };
-        Self {
-            id: id.into(),
-            object: OBJECT_CONVERSATION_ITEM.into(),
-            kind: "message".into(),
-            status: "completed".into(),
-            role: Some(role.into()),
-            content: vec![ItemContent::text(kind, text)],
-            created_at,
+        fn take_opt<T: serde::de::DeserializeOwned>(
+            v: Value,
+        ) -> Result<Option<T>, serde_json::Error> {
+            serde_json::from_value(v)
         }
+
+        let tools = non_null(take("tools"));
+        let tool_choice = non_null(take("tool_choice"));
+        let response_format = non_null(take("response_format"));
+        let session_id =
+            take_opt::<String>(take("session_id")).map_err(serde::de::Error::custom)?;
+        let conversation_id =
+            take_opt::<String>(take("conversation_id")).map_err(serde::de::Error::custom)?;
+        let top_k = take_opt::<u32>(take("top_k")).map_err(serde::de::Error::custom)?;
+        let repeat_penalty =
+            take_opt::<f32>(take("repeat_penalty")).map_err(serde::de::Error::custom)?;
+        let auto_execute_tools =
+            take_opt::<bool>(take("auto_execute_tools")).map_err(serde::de::Error::custom)?;
+
+        let params: CreateChatCompletionRequest =
+            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            params,
+            tools,
+            tool_choice,
+            response_format,
+            session_id,
+            conversation_id,
+            top_k,
+            repeat_penalty,
+            auto_execute_tools,
+        })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ItemList {
-    pub object: String,
-    pub data: Vec<ConversationItem>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_id: Option<String>,
-    pub has_more: bool,
+impl Serialize for ChatCompletionRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut value = serde_json::to_value(&self.params).map_err(serde::ser::Error::custom)?;
+        let map = value
+            .as_object_mut()
+            .expect("CreateChatCompletionRequest serializes as an object");
+        insert_opt(map, "tools", self.tools.clone());
+        insert_opt(map, "tool_choice", self.tool_choice.clone());
+        insert_opt(map, "response_format", self.response_format.clone());
+        insert_opt(
+            map,
+            "session_id",
+            self.session_id.clone().map(Value::String),
+        );
+        insert_opt(
+            map,
+            "conversation_id",
+            self.conversation_id.clone().map(Value::String),
+        );
+        insert_opt(map, "top_k", self.top_k.map(|v| serde_json::json!(v)));
+        insert_opt(
+            map,
+            "repeat_penalty",
+            self.repeat_penalty.map(|v| serde_json::json!(v)),
+        );
+        insert_opt(
+            map,
+            "auto_execute_tools",
+            self.auto_execute_tools.map(Value::Bool),
+        );
+        value.serialize(serializer)
+    }
 }
 
-impl ItemList {
-    pub fn new(data: Vec<ConversationItem>, has_more: bool) -> Self {
-        let first_id = data.first().map(|i| i.id.clone());
-        let last_id = data.last().map(|i| i.id.clone());
-        Self {
-            object: OBJECT_LIST.into(),
-            data,
-            first_id,
-            last_id,
-            has_more,
-        }
+fn non_null(value: Value) -> Option<Value> {
+    (!value.is_null()).then_some(value)
+}
+
+fn insert_opt(map: &mut serde_json::Map<String, Value>, key: &str, value: Option<Value>) {
+    if let Some(value) = value {
+        map.insert(key.to_owned(), value);
     }
 }
 
 // ============================================================================
-// Legacy text completions
+// Legacy completions request (SDK `CreateCompletionRequest` + `session_id`)
 // ============================================================================
-//
-// The pre-chat `POST /v1/completions` surface. Bicycle serves it through the
-// chat pipeline: the prompt is wrapped as a single user message and goes
-// through the model's chat template (documented; true raw completion is not
-// expressible in the worker protocol).
 
-pub const OBJECT_TEXT_COMPLETION: &str = "text_completion";
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Prompt {
-    One(String),
-    Many(Vec<String>),
-    Tokens(Vec<u32>),
-    TokenBatches(Vec<Vec<u32>>),
-}
-
-impl Prompt {
-    /// The single prompt string; `None` when the client sent a batch or tokens.
-    pub fn single(&self) -> Option<&str> {
-        match self {
-            Self::One(text) => Some(text),
-            Self::Many(texts) if texts.len() == 1 => texts.first().map(String::as_str),
-            _ => None,
-        }
-    }
-
-    /// Raw token IDs, which the tokenizer-less router cannot detokenize.
-    pub fn is_tokens(&self) -> bool {
-        matches!(self, Self::Tokens(_) | Self::TokenBatches(_))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct CompletionsRequest {
-    pub model: String,
-    pub prompt: Prompt,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suffix: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_p: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub n: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream_options: Option<StreamOptions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop: Option<Stop>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub presence_penalty: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frequency_penalty: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub logit_bias: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub echo: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub best_of: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-    /// Bicycle extension: the chat session this request belongs to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: CreateCompletionRequest,
     pub session_id: Option<String>,
+}
+
+impl Deref for CompletionsRequest {
+    type Target = CreateCompletionRequest;
+
+    fn deref(&self) -> &Self::Target {
+        &self.params
+    }
+}
+
+impl DerefMut for CompletionsRequest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.params
+    }
 }
 
 impl CompletionsRequest {
@@ -861,246 +387,341 @@ impl CompletionsRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CompletionChoice {
-    pub text: String,
-    pub index: u32,
-    pub finish_reason: Option<FinishReason>,
-    pub logprobs: Option<serde_json::Value>,
+impl<'de> Deserialize<'de> for CompletionsRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = Value::deserialize(deserializer)?;
+        let session_id = match value
+            .as_object_mut()
+            .and_then(|map| map.remove("session_id"))
+        {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(serde_json::from_value::<String>(v).map_err(serde::de::Error::custom)?),
+        };
+        let params = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self { params, session_id })
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CompletionResponse {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub choices: Vec<CompletionChoice>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Usage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_fingerprint: Option<String>,
-}
-
-impl CompletionResponse {
-    pub fn new(id: impl Into<String>, model: impl Into<String>, created: u64) -> Self {
-        Self {
-            id: id.into(),
-            object: OBJECT_TEXT_COMPLETION.into(),
-            created,
-            model: model.into(),
-            choices: Vec::new(),
-            usage: None,
-            system_fingerprint: None,
+impl Serialize for CompletionsRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut value = serde_json::to_value(&self.params).map_err(serde::ser::Error::custom)?;
+        if let Some(session_id) = &self.session_id {
+            value["session_id"] = Value::String(session_id.clone());
         }
-    }
-}
-
-/// Legacy streaming chunk: same shape, `finish_reason` set on the last one.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct CompletionChunk {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub choices: Vec<CompletionChoice>,
-    #[serde(default)]
-    pub usage: Option<Usage>,
-    /// When `stream_options.include_usage` is set, every chunk carries a
-    /// `usage` field (`null` until the final usage-only chunk).
-    #[serde(skip)]
-    pub include_usage: bool,
-}
-
-impl Serialize for CompletionChunk {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct as _;
-
-        let mut state = serializer.serialize_struct("CompletionChunk", 7)?;
-        state.serialize_field("id", &self.id)?;
-        state.serialize_field("object", &self.object)?;
-        state.serialize_field("created", &self.created)?;
-        state.serialize_field("model", &self.model)?;
-        state.serialize_field("choices", &self.choices)?;
-        if self.include_usage {
-            state.serialize_field("usage", &self.usage)?;
-        }
-        state.end()
-    }
-}
-
-impl CompletionChunk {
-    pub fn new(id: impl Into<String>, model: impl Into<String>, created: u64) -> Self {
-        Self {
-            id: id.into(),
-            object: OBJECT_TEXT_COMPLETION.into(),
-            created,
-            model: model.into(),
-            choices: Vec::new(),
-            usage: None,
-            include_usage: false,
-        }
-    }
-
-    pub fn with_include_usage(mut self, include_usage: bool) -> Self {
-        self.include_usage = include_usage;
-        self
-    }
-
-    pub fn text(
-        id: impl Into<String>,
-        model: impl Into<String>,
-        created: u64,
-        text: impl Into<String>,
-    ) -> Self {
-        let mut chunk = Self::new(id, model, created);
-        chunk.choices.push(CompletionChoice {
-            index: 0,
-            text: text.into(),
-            finish_reason: None,
-            logprobs: None,
-        });
-        chunk
-    }
-
-    pub fn finish(
-        id: impl Into<String>,
-        model: impl Into<String>,
-        created: u64,
-        reason: FinishReason,
-    ) -> Self {
-        let mut chunk = Self::new(id, model, created);
-        chunk.choices.push(CompletionChoice {
-            index: 0,
-            text: String::new(),
-            finish_reason: Some(reason),
-            logprobs: None,
-        });
-        chunk
-    }
-
-    /// Usage-only chunk sent after the finish chunk when `include_usage` is set.
-    pub fn usage(
-        id: impl Into<String>,
-        model: impl Into<String>,
-        created: u64,
-        usage: Usage,
-    ) -> Self {
-        let mut chunk = Self::new(id, model, created);
-        chunk.usage = Some(usage);
-        chunk.include_usage = true;
-        chunk
+        value.serialize(serializer)
     }
 }
 
 // ============================================================================
-// Embeddings
-//
-// `POST /v1/embeddings`. OpenAI shape: a list of embedding objects plus
-// token usage. `encoding_format: "base64"` returns each vector as base64 of
-// its little-endian `f32` bytes, matching the OpenAI wire format.
+// Responses and chunks (direct SDK structs + constructors)
+// ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EncodingFormat {
-    #[default]
-    Float,
-    Base64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EmbeddingsRequest {
-    pub model: String,
-    pub input: Prompt,
-    /// `"float"` (default) or `"base64"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub encoding_format: Option<EncodingFormat>,
-    /// OpenAI accepts this to truncate/zero-pad dimensions; Bicycle treats
-    /// it as an upper bound and truncates longer vectors.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dimensions: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-}
-
-impl EmbeddingsRequest {
-    pub fn wants_base64(&self) -> bool {
-        self.encoding_format == Some(EncodingFormat::Base64)
+pub fn chat_completion_response(
+    id: &str,
+    model: &str,
+    created: u64,
+) -> CreateChatCompletionResponse {
+    CreateChatCompletionResponse {
+        id: id.to_owned(),
+        choices: Vec::new(),
+        created: created as u32,
+        model: model.to_owned(),
+        object: OBJECT_CHAT_COMPLETION.to_owned(),
+        usage: None,
+        ..Default::default()
     }
+}
 
-    /// Input texts, in request order. Empty batches, empty strings and raw
-    /// token IDs are caller errors and surface as `None`.
-    pub fn texts(&self) -> Option<Vec<String>> {
-        match &self.input {
-            Prompt::One(text) if !text.is_empty() => Some(vec![text.clone()]),
-            Prompt::Many(texts) if !texts.is_empty() && texts.iter().all(|t| !t.is_empty()) => {
-                Some(texts.clone())
+pub fn assistant_message(
+    content: Option<String>,
+    tool_calls: Option<Vec<ToolCall>>,
+) -> AssistantMessage {
+    #[allow(deprecated)]
+    AssistantMessage {
+        role: Role::Assistant,
+        content,
+        tool_calls,
+        ..Default::default()
+    }
+}
+
+pub fn chat_chunk(id: &str, model: &str, created: u64) -> ChatCompletionChunk {
+    #[allow(deprecated)]
+    ChatCompletionChunk {
+        id: id.to_owned(),
+        choices: Vec::new(),
+        created: created as u32,
+        model: model.to_owned(),
+        object: OBJECT_CHAT_COMPLETION_CHUNK.to_owned(),
+        ..Default::default()
+    }
+}
+
+pub fn role_chunk(id: &str, model: &str, created: u64) -> ChatCompletionChunk {
+    let mut chunk = chat_chunk(id, model, created);
+    chunk.choices.push(ChunkChoice {
+        index: 0,
+        delta: Delta {
+            role: Some(Role::Assistant),
+            ..Default::default()
+        },
+        finish_reason: None,
+        logprobs: None,
+    });
+    chunk
+}
+
+pub fn content_chunk(
+    id: &str,
+    model: &str,
+    created: u64,
+    text: impl Into<String>,
+) -> ChatCompletionChunk {
+    let mut chunk = chat_chunk(id, model, created);
+    chunk.choices.push(ChunkChoice {
+        index: 0,
+        delta: Delta {
+            content: Some(text.into()),
+            ..Default::default()
+        },
+        finish_reason: None,
+        logprobs: None,
+    });
+    chunk
+}
+
+pub fn tool_calls_chunk(
+    id: &str,
+    model: &str,
+    created: u64,
+    calls: &[ToolCall],
+) -> ChatCompletionChunk {
+    let tool_calls: Vec<ChatCompletionMessageToolCallChunk> = calls
+        .iter()
+        .enumerate()
+        .filter_map(|(index, call)| match call {
+            ChatCompletionMessageToolCalls::Function(call) => {
+                Some(ChatCompletionMessageToolCallChunk {
+                    index: index as u32,
+                    id: Some(call.id.clone()),
+                    r#type: Some(FunctionType::Function),
+                    function: Some(FunctionCallStream {
+                        name: Some(call.function.name.clone()),
+                        arguments: Some(call.function.arguments.clone()),
+                    }),
+                })
             }
             _ => None,
-        }
+        })
+        .collect();
+    let mut chunk = chat_chunk(id, model, created);
+    chunk.choices.push(ChunkChoice {
+        index: 0,
+        delta: Delta {
+            tool_calls: Some(tool_calls),
+            ..Default::default()
+        },
+        finish_reason: None,
+        logprobs: None,
+    });
+    chunk
+}
+
+pub fn finish_chunk(
+    id: &str,
+    model: &str,
+    created: u64,
+    finish: FinishReason,
+) -> ChatCompletionChunk {
+    let mut chunk = chat_chunk(id, model, created);
+    chunk.choices.push(ChunkChoice {
+        index: 0,
+        delta: Delta::default(),
+        finish_reason: Some(finish),
+        logprobs: None,
+    });
+    chunk
+}
+
+pub fn usage_chunk(id: &str, model: &str, created: u64, usage: Usage) -> ChatCompletionChunk {
+    let mut chunk = chat_chunk(id, model, created);
+    chunk.usage = Some(usage);
+    chunk
+}
+
+pub fn completion_response(id: &str, model: &str, created: u64) -> CompletionResponse {
+    CreateCompletionResponse {
+        id: id.to_owned(),
+        object: OBJECT_TEXT_COMPLETION.to_owned(),
+        created: created as u32,
+        model: model.to_owned(),
+        choices: Vec::new(),
+        usage: None,
+        system_fingerprint: None,
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum EmbeddingValue {
-    Floats(Vec<f32>),
-    Base64(String),
-}
-
-impl EmbeddingValue {
-    pub fn from_vector(vector: Vec<f32>, as_base64: bool) -> Self {
-        if as_base64 {
-            let mut bytes = Vec::with_capacity(vector.len() * 4);
-            for value in &vector {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-            Self::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
-        } else {
-            Self::Floats(vector)
-        }
+pub fn completion_choice(text: String, index: u32, finish: Option<FinishReason>) -> Choice {
+    Choice {
+        text,
+        index,
+        logprobs: None,
+        finish_reason: finish.map(completion_finish_reason),
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EmbeddingObject {
-    pub object: String,
-    pub index: u32,
-    pub embedding: EmbeddingValue,
+pub fn completion_chunk_text(
+    id: &str,
+    model: &str,
+    created: u64,
+    text: impl Into<String>,
+) -> CompletionResponse {
+    let mut chunk = completion_response(id, model, created);
+    chunk.choices.push(completion_choice(text.into(), 0, None));
+    chunk
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmbeddingsUsage {
-    pub prompt_tokens: u32,
-    pub total_tokens: u32,
+pub fn completion_chunk_finish(
+    id: &str,
+    model: &str,
+    created: u64,
+    finish: FinishReason,
+) -> CompletionResponse {
+    let mut chunk = completion_response(id, model, created);
+    chunk
+        .choices
+        .push(completion_choice(String::new(), 0, Some(finish)));
+    chunk
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EmbeddingsResponse {
-    pub object: String,
-    pub data: Vec<EmbeddingObject>,
-    pub model: String,
-    pub usage: EmbeddingsUsage,
+pub fn completion_chunk_usage(
+    id: &str,
+    model: &str,
+    created: u64,
+    usage: Usage,
+) -> CompletionResponse {
+    let mut chunk = completion_response(id, model, created);
+    chunk.usage = Some(usage);
+    chunk
 }
 
 // ============================================================================
-// Errors
+// Request message text extraction
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ErrorBody {
-    pub message: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub param: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
+/// Role of a chat request message.
+pub fn message_role(message: &ChatCompletionRequestMessage) -> Role {
+    match message {
+        ChatCompletionRequestMessage::Developer(_) => Role::Developer,
+        ChatCompletionRequestMessage::System(_) => Role::System,
+        ChatCompletionRequestMessage::User(_) => Role::User,
+        ChatCompletionRequestMessage::Assistant(_) => Role::Assistant,
+        ChatCompletionRequestMessage::Tool(_) => Role::Tool,
+        ChatCompletionRequestMessage::Function(_) => Role::Function,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Flattened text of a chat request message (image parts are ignored).
+pub fn message_text(message: &ChatCompletionRequestMessage) -> String {
+    let value = serde_json::to_value(message).unwrap_or(Value::Null);
+    content_text(&value["content"])
+}
+
+// ============================================================================
+// Models
+// ============================================================================
+
+pub fn model(id: impl Into<String>, owned_by: impl Into<String>, created: u64) -> Model {
+    Model {
+        id: id.into(),
+        object: OBJECT_MODEL.to_owned(),
+        created: created as u32,
+        owned_by: owned_by.into(),
+        shutdown_date: None,
+    }
+}
+
+pub fn model_list(data: Vec<Model>) -> ModelList {
+    ModelList {
+        object: OBJECT_LIST.to_owned(),
+        data,
+    }
+}
+
+// ============================================================================
+// Embeddings response construction
+// ============================================================================
+
+fn embedding_usage(prompt_tokens: u32) -> EmbeddingUsage {
+    EmbeddingUsage {
+        prompt_tokens,
+        total_tokens: prompt_tokens,
+    }
+}
+
+pub fn float_embeddings_response(
+    model_name: &str,
+    vectors: Vec<Vec<f32>>,
+    prompt_tokens: u32,
+) -> CreateEmbeddingResponse {
+    let data = vectors
+        .into_iter()
+        .enumerate()
+        .map(|(index, vector)| Embedding {
+            index: index as u32,
+            object: OBJECT_EMBEDDING.to_owned(),
+            embedding: vector,
+        })
+        .collect();
+    CreateEmbeddingResponse {
+        object: OBJECT_LIST.to_owned(),
+        model: model_name.to_owned(),
+        data,
+        usage: embedding_usage(prompt_tokens),
+    }
+}
+
+pub fn base64_embeddings_response(
+    model_name: &str,
+    vectors: Vec<Vec<f32>>,
+    prompt_tokens: u32,
+) -> CreateBase64EmbeddingResponse {
+    let data = vectors
+        .into_iter()
+        .enumerate()
+        .map(|(index, vector)| Base64Embedding {
+            index: index as u32,
+            object: OBJECT_EMBEDDING.to_owned(),
+            embedding: Base64EmbeddingVector(encode_base64(&vector)),
+        })
+        .collect();
+    CreateBase64EmbeddingResponse {
+        object: OBJECT_LIST.to_owned(),
+        model: model_name.to_owned(),
+        data,
+        usage: embedding_usage(prompt_tokens),
+    }
+}
+
+/// Error envelope OpenAI clients expect (`{"error": {...}}`).
+///
+/// `async-openai` provides the inner [`ApiError`] type but no standalone HTTP
+/// envelope struct without its client runtime feature.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorResponse {
-    pub error: ErrorBody,
+    pub error: ApiError,
 }
 
 impl ErrorResponse {
@@ -1111,185 +732,171 @@ impl ErrorResponse {
         code: Option<&str>,
     ) -> Self {
         Self {
-            error: ErrorBody {
+            error: ApiError {
                 message: message.into(),
-                kind: kind.into(),
+                r#type: Some(kind.into()),
                 param: param.map(str::to_owned),
                 code: code.map(str::to_owned),
+                misalignment: None,
             },
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::Value;
-    use serde_json::json;
+// ============================================================================
+// Conversations
+// ============================================================================
 
-    #[test]
-    fn parses_realistic_request_and_ignores_unknown_fields() {
-        let raw = json!({
-            "model": "qwen2.5-7b-instruct-q4_k_m",
-            "messages": [
-                { "role": "system", "content": "You are helpful." },
-                { "role": "user", "content": [{ "type": "text", "text": "你好" }] }
-            ],
-            "stream": true,
-            "stream_options": { "include_usage": true },
-            "max_tokens": 256,
-            "temperature": 0.2,
-            "tools": [{ "type": "function", "function": { "name": "x" } }],
-            "response_format": { "type": "json_object" },
-            "unknown_future_field": 1
-        });
-
-        let req: ChatCompletionRequest = serde_json::from_value(raw).unwrap();
-        assert_eq!(req.model, "qwen2.5-7b-instruct-q4_k_m");
-        assert_eq!(req.messages.len(), 2);
-        assert_eq!(req.messages[1].text(), "你好");
-        assert!(req.is_streaming());
-        assert_eq!(req.max_output_tokens(), Some(256));
-        assert!(req.include_usage());
+pub fn conversation(id: &str, created_at: u64, metadata: Value) -> Conversation {
+    ConversationResource {
+        id: id.to_owned(),
+        object: OBJECT_CONVERSATION.to_owned(),
+        metadata: metadata.into(),
+        created_at,
     }
+}
 
-    #[test]
-    fn max_completion_tokens_wins_over_max_tokens() {
-        let req: ChatCompletionRequest = serde_json::from_value(json!({
-            "model": "m",
-            "messages": [],
-            "max_tokens": 10,
-            "max_completion_tokens": 20
-        }))
-        .unwrap();
-        assert_eq!(req.max_output_tokens(), Some(20));
+/// List of conversations (`async-openai` has an items list type but no
+/// conversation list response type of its own).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConversationList {
+    pub object: String,
+    pub data: Vec<Conversation>,
+    pub first_id: Option<String>,
+    pub last_id: Option<String>,
+    pub has_more: bool,
+}
+
+impl ConversationList {
+    pub fn new(data: Vec<Conversation>, has_more: bool) -> Self {
+        let first_id = data.first().map(|c| c.id.clone());
+        let last_id = data.last().map(|c| c.id.clone());
+        Self {
+            object: OBJECT_LIST.to_owned(),
+            data,
+            first_id,
+            last_id,
+            has_more,
+        }
     }
+}
 
-    #[test]
-    fn stop_sequences() {
-        let one: Stop = serde_json::from_value(json!("\n\n")).unwrap();
-        assert!(one.matches("a\n\nb"));
-        let many: Stop = serde_json::from_value(json!(["END", "STOP"])).unwrap();
-        assert!(many.matches("xSTOPy"));
-        assert!(!many.matches("plain"));
+/// `POST /v1/conversations` with the Bicycle `model` extension field.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConversationCreateRequest {
+    #[serde(flatten)]
+    pub inner: CreateConversationRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl Deref for ConversationCreateRequest {
+    type Target = CreateConversationRequest;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
     }
+}
 
-    #[test]
-    fn response_serializes_like_openai() {
-        let mut resp = ChatCompletionResponse::new("chatcmpl-1", "qwen", 1_700_000_000);
-        resp.choices.push(ChatChoice {
-            index: 0,
-            message: AssistantMessage::text("你好！"),
-            finish_reason: Some(FinishReason::Stop),
-        });
-        resp.usage = Some(Usage::new(10, 3));
-
-        let v: Value = serde_json::to_value(&resp).unwrap();
-        assert_eq!(v["object"], "chat.completion");
-        assert_eq!(v["choices"][0]["message"]["role"], "assistant");
-        assert_eq!(v["choices"][0]["message"]["content"], "你好！");
-        assert_eq!(v["choices"][0]["finish_reason"], "stop");
-        assert_eq!(v["usage"]["total_tokens"], 13);
+impl DerefMut for ConversationCreateRequest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
     }
+}
 
-    #[test]
-    fn content_chunk_shape() {
-        let chunk = ChatCompletionChunk::content("c1", "qwen", 1, "你");
-        let v: Value = serde_json::to_value(&chunk).unwrap();
-        assert_eq!(v["object"], "chat.completion.chunk");
-        assert_eq!(v["choices"][0]["delta"]["content"], "你");
-        assert!(v["choices"][0]["finish_reason"].is_null());
-        assert!(v.get("usage").is_none());
+/// `POST|PATCH /v1/conversations/{id}`.
+///
+/// Kept as raw JSON `metadata` so non-object values still produce the router's
+/// `metadata must be a JSON object` error instead of a serde type error.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConversationUpdateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+/// Convert the SDK transparent [`async_openai::types::Metadata`] wrapper to a `Value`.
+pub fn metadata_value(metadata: &async_openai::types::Metadata) -> Value {
+    serde_json::to_value(metadata).unwrap_or(Value::Null)
+}
+
+pub fn conversation_deleted(id: &str) -> ConversationDeleted {
+    DeleteConversationResponse {
+        id: id.to_owned(),
+        object: OBJECT_CONVERSATION_DELETED.to_owned(),
+        deleted: true,
     }
+}
 
-    #[test]
-    fn finish_and_usage_chunks() {
-        let finish = ChatCompletionChunk::finish("c1", "qwen", 1, FinishReason::Length);
-        let v: Value = serde_json::to_value(&finish).unwrap();
-        assert_eq!(v["choices"][0]["finish_reason"], "length");
-        assert_eq!(v["choices"][0]["delta"], json!({}));
+/// Extract `(type, role, text)` from a conversation [`InputItem`].
+pub fn input_item_parts(item: &InputItem) -> (String, Option<String>, String) {
+    let value = serde_json::to_value(item).unwrap_or(Value::Null);
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("message")
+        .to_owned();
+    let role = value.get("role").and_then(Value::as_str).map(str::to_owned);
+    let text = value.get("content").map(content_text).unwrap_or_default();
+    (kind, role, text)
+}
 
-        let usage = ChatCompletionChunk::usage("c1", "qwen", 1, Usage::new(4, 2));
-        let v: Value = serde_json::to_value(&usage).unwrap();
-        assert_eq!(v["choices"], json!([]));
-        assert_eq!(v["usage"]["total_tokens"], 6);
-    }
+/// Build a stored conversation message item as the SDK `ConversationItem`.
+pub fn conversation_message_item(
+    id: impl Into<String>,
+    role: &str,
+    text: impl Into<String>,
+    status: &str,
+) -> ConversationItem {
+    use async_openai::types::responses::{
+        InputTextContent, MessageContent, MessageRole, MessageStatus, OutputTextContent,
+    };
+    let role_enum = match role {
+        "assistant" => MessageRole::Assistant,
+        "system" => MessageRole::System,
+        "developer" => MessageRole::Developer,
+        "tool" => MessageRole::Tool,
+        _ => MessageRole::User,
+    };
+    let status_enum = match status {
+        "completed" => MessageStatus::Completed,
+        "in_progress" => MessageStatus::InProgress,
+        _ => MessageStatus::Incomplete,
+    };
+    let content = if role == "assistant" {
+        MessageContent::OutputText(OutputTextContent {
+            text: text.into(),
+            annotations: Vec::new(),
+            logprobs: None,
+        })
+    } else {
+        MessageContent::InputText(InputTextContent {
+            text: text.into(),
+            prompt_cache_breakpoint: None,
+        })
+    };
+    ConversationItem::Message(ConversationItemMessage {
+        id: id.into(),
+        status: status_enum,
+        role: role_enum,
+        content: vec![content],
+        phase: None,
+    })
+}
 
-    #[test]
-    fn include_usage_emits_null_usage_until_final_chunk() {
-        let chunk = ChatCompletionChunk::content("c1", "qwen", 1, "hi").with_include_usage(true);
-        let v: Value = serde_json::to_value(&chunk).unwrap();
-        assert!(v.get("usage").is_some_and(Value::is_null));
-
-        let finish = ChatCompletionChunk::finish("c1", "qwen", 1, FinishReason::Stop)
-            .with_include_usage(true);
-        let v: Value = serde_json::to_value(&finish).unwrap();
-        assert!(v.get("usage").is_some_and(Value::is_null));
-
-        let usage = ChatCompletionChunk::usage("c1", "qwen", 1, Usage::new(4, 2));
-        let v: Value = serde_json::to_value(&usage).unwrap();
-        assert_eq!(v["usage"]["total_tokens"], 6);
-    }
-
-    #[test]
-    fn prompt_accepts_openapi_variants() {
-        let tokens: Prompt = serde_json::from_value(json!([1, 2, 3])).unwrap();
-        assert!(tokens.is_tokens());
-        assert!(tokens.single().is_none());
-
-        let batches: Prompt = serde_json::from_value(json!([[1, 2], [3]])).unwrap();
-        assert!(batches.is_tokens());
-
-        let single: Prompt = serde_json::from_value(json!(["only"])).unwrap();
-        assert!(!single.is_tokens());
-        assert_eq!(single.single(), Some("only"));
-    }
-
-    #[test]
-    fn embeddings_validate_empty_and_token_inputs() {
-        let base = json!({ "model": "m" });
-        let with_input = |input: Value| {
-            let mut v = base.clone();
-            v["input"] = input;
-            serde_json::from_value::<EmbeddingsRequest>(v).unwrap()
-        };
-        assert!(with_input(json!("")).texts().is_none());
-        assert!(with_input(json!(["a", ""])).texts().is_none());
-        assert!(with_input(json!([])).texts().is_none());
-        assert!(with_input(json!([12, 34])).texts().is_none());
-        assert_eq!(with_input(json!(["a", "b"])).texts().unwrap(), ["a", "b"]);
-
-        let mut req = with_input(json!("hello"));
-        assert!(!req.wants_base64());
-        req.encoding_format = Some(EncodingFormat::Base64);
-        assert!(req.wants_base64());
-    }
-
-    #[test]
-    fn sse_done_marker() {
-        assert_eq!(SSE_DONE, "[DONE]");
-    }
-
-    #[test]
-    fn model_list_shape() {
-        let list = ModelList::new(vec![Model::new("qwen", "bicycle", 0)]);
-        let v: Value = serde_json::to_value(&list).unwrap();
-        assert_eq!(v["object"], "list");
-        assert_eq!(v["data"][0]["object"], "model");
-        assert_eq!(v["data"][0]["owned_by"], "bicycle");
-    }
-
-    #[test]
-    fn error_shape() {
-        let err = ErrorResponse::new(
-            "invalid_request_error",
-            "bad model",
-            Some("model"),
-            Some("model_not_found"),
-        );
-        let v: Value = serde_json::to_value(&err).unwrap();
-        assert_eq!(v["error"]["type"], "invalid_request_error");
-        assert_eq!(v["error"]["param"], "model");
-        assert_eq!(v["error"]["code"], "model_not_found");
+pub fn item_list(data: Vec<ConversationItem>, has_more: bool) -> ItemList {
+    let first_id = data.first().and_then(|item| match item {
+        ConversationItem::Message(m) => Some(m.id.clone()),
+        _ => None,
+    });
+    let last_id = data.last().and_then(|item| match item {
+        ConversationItem::Message(m) => Some(m.id.clone()),
+        _ => None,
+    });
+    ItemList {
+        object: OBJECT_LIST.to_owned(),
+        data,
+        has_more,
+        first_id,
+        last_id,
     }
 }

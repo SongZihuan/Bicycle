@@ -1,411 +1,342 @@
-//! Minimal OpenAI Responses API types.
-//!
-//! Only the text subset Bicycle serves is modeled: `input` as plain text or
-//! message items, `instructions` as the system prompt, one assistant message
-//! on output. Tools, reasoning, and background mode are rejected explicitly
-//! by the router. Unknown request fields are ignored; responses carry the
-//! full field set the OpenAI SDK expects.
+//! OpenAI Responses API wire types backed by `async-openai`'s SDK types.
 
-use serde::{Deserialize, Serialize};
+use std::ops::{Deref, DerefMut};
 
-use crate::openai::{ItemContentInput, Stop, Usage};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Value, json};
 
-pub const OBJECT_RESPONSE: &str = "response";
-pub const OBJECT_RESPONSE_MESSAGE: &str = "message";
-pub const CONTENT_OUTPUT_TEXT: &str = "output_text";
+pub use async_openai::types::chat::StopConfiguration;
+pub use async_openai::types::responses::{
+    AssistantRole, CreateResponse, IncompleteDetails, InputItem, InputParam, Instructions,
+    OutputContent, OutputItem, OutputMessage, OutputMessageContent, OutputStatus,
+    OutputTextContent, Response, ResponseContentPartAddedEvent, ResponseContentPartDoneEvent,
+    ResponseCreatedEvent, ResponseError, ResponseErrorCode, ResponseFailedEvent,
+    ResponseOutputItemDoneEvent, ResponseStreamEvent, ResponseTextDeltaEvent,
+    ResponseTextDoneEvent, Status as ResponseStatus,
+};
+pub use async_openai::types::responses::{ResponseCompletedEvent, ResponseUsage};
 
-// ============================================================================
-// Request
-// ============================================================================
+pub type Stop = StopConfiguration;
+pub const SSE_DONE: &str = "[DONE]";
 
-/// `input`: a plain string or a list of conversation items.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Input {
-    Text(String),
-    Items(Vec<InputItem>),
+/// Simplified view of one message input item (extracted from SDK `InputParam`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputMessageText {
+    pub kind: String,
+    pub role: String,
+    pub text: String,
 }
 
-impl Input {
-    /// Input items, empty for plain-text input.
-    pub fn items(&self) -> Vec<InputItem> {
-        match self {
-            Self::Text(text) => vec![InputItem::user(text.clone())],
-            Self::Items(items) => items.clone(),
-        }
+fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
     }
 }
 
-/// One input item. Message items carry `role` + `content`; `function_call`
-/// and friends deserialize but are rejected by the router (no tool engine).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InputItem {
-    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<ItemContentInput>,
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-impl InputItem {
-    pub fn user(text: impl Into<String>) -> Self {
-        Self {
-            kind: Some("message".into()),
-            role: Some("user".into()),
-            content: Some(ItemContentInput::Text(text.into())),
-            extra: serde_json::Map::new(),
-        }
-    }
-
-    /// Message text, empty when the item carries no content.
-    pub fn text(&self) -> String {
-        self.content
-            .as_ref()
-            .map(ItemContentInput::text)
-            .unwrap_or_default()
+/// Flatten an `InputParam` into `(kind, role, text)` entries for chat conversion.
+pub fn input_messages(input: &InputParam) -> Vec<InputMessageText> {
+    match input {
+        InputParam::Text(text) => vec![InputMessageText {
+            kind: "message".to_owned(),
+            role: "user".to_owned(),
+            text: text.clone(),
+        }],
+        InputParam::Items(items) => items
+            .iter()
+            .map(|item| {
+                let value = serde_json::to_value(item).unwrap_or(Value::Null);
+                InputMessageText {
+                    kind: value
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("message")
+                        .to_owned(),
+                    role: value
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("user")
+                        .to_owned(),
+                    text: value.get("content").map(content_text).unwrap_or_default(),
+                }
+            })
+            .collect(),
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `POST /v1/responses` request wrapping the SDK [`CreateResponse`].
+///
+/// `stop` (not part of the SDK's `CreateResponse`), `session_id` and `input`
+/// optionality live on the wrapper. `tools` stays raw JSON so the router can
+/// reject tool requests with its own error body instead of a serde error.
+#[derive(Debug, Clone)]
 pub struct ResponsesRequest {
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<Input>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_p: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: CreateResponse,
+    pub input: Option<InputParam>,
     pub stop: Option<Stop>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub store: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_response_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
-    /// Parsed only so the router can reject it explicitly (V1 has no tool
-    /// engine); keeping the raw value avoids losing unknown shapes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_choice: Option<serde_json::Value>,
-    /// Bicycle extension: the durable chat session this request belongs to.
-    /// When set, the router persists the turn to the session history.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    pub tools: Option<Value>,
+}
+
+impl Deref for ResponsesRequest {
+    type Target = CreateResponse;
+
+    fn deref(&self) -> &Self::Target {
+        &self.params
+    }
+}
+
+impl DerefMut for ResponsesRequest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.params
+    }
 }
 
 impl ResponsesRequest {
     pub fn is_streaming(&self) -> bool {
         self.stream.unwrap_or(false)
     }
-}
 
-// ============================================================================
-// Response
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResponseStatus {
-    InProgress,
-    Completed,
-    Incomplete,
-    Failed,
-    Cancelled,
-    Expired,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OutputText {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub text: String,
-    pub annotations: Vec<serde_json::Value>,
-}
-
-impl OutputText {
-    pub fn new(text: impl Into<String>) -> Self {
-        Self {
-            kind: CONTENT_OUTPUT_TEXT.into(),
-            text: text.into(),
-            annotations: Vec::new(),
-        }
+    pub fn model_name(&self) -> &str {
+        self.model.as_deref().unwrap_or("")
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OutputMessage {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub status: String,
-    pub role: String,
-    pub content: Vec<OutputText>,
-}
+impl<'de> Deserialize<'de> for ResponsesRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = Value::deserialize(deserializer)?;
+        let mut take = |key: &str| -> Value {
+            value
+                .as_object_mut()
+                .and_then(|map| map.remove(key))
+                .unwrap_or(Value::Null)
+        };
+        let input_raw = take("input");
+        let input = if input_raw.is_null() {
+            None
+        } else {
+            Some(
+                serde_json::from_value::<InputParam>(input_raw)
+                    .map_err(serde::de::Error::custom)?,
+            )
+        };
+        let stop = serde_json::from_value::<Option<Stop>>(take("stop"))
+            .map_err(serde::de::Error::custom)?;
+        let session_id = serde_json::from_value::<Option<String>>(take("session_id"))
+            .map_err(serde::de::Error::custom)?;
+        let tools = take("tools");
+        let tools = (!tools.is_null()).then_some(tools);
 
-impl OutputMessage {
-    pub fn new(id: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            kind: OBJECT_RESPONSE_MESSAGE.into(),
-            status: "in_progress".into(),
-            role: "assistant".into(),
-            content: Vec::new(),
-        }
+        // `CreateResponse.input` is non-optional on the SDK type; feed a stub
+        // when the client omitted `input` so router can emit its own 400.
+        value["input"] = match &input {
+            Some(input) => serde_json::to_value(input).map_err(serde::de::Error::custom)?,
+            None => Value::String(String::new()),
+        };
+        let params: CreateResponse =
+            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            params,
+            input,
+            stop,
+            session_id,
+            tools,
+        })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResponseUsage {
-    pub input_tokens: u32,
-    pub input_tokens_details: InputTokensDetails,
-    pub output_tokens: u32,
-    pub output_tokens_details: OutputTokensDetails,
-    pub total_tokens: u32,
-}
-
-impl ResponseUsage {
-    pub fn new(input_tokens: u32, output_tokens: u32) -> Self {
-        Self {
-            input_tokens,
-            input_tokens_details: InputTokensDetails { cached_tokens: 0 },
-            output_tokens,
-            output_tokens_details: OutputTokensDetails {
-                reasoning_tokens: 0,
-            },
-            total_tokens: input_tokens + output_tokens,
-        }
-    }
-
-    pub fn from_usage(usage: Usage) -> Self {
-        Self::new(usage.prompt_tokens, usage.completion_tokens)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputTokensDetails {
-    pub cached_tokens: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutputTokensDetails {
-    pub reasoning_tokens: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Response {
-    pub id: String,
-    pub object: String,
-    pub created_at: u64,
-    pub status: ResponseStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incomplete_details: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<String>,
-    pub metadata: serde_json::Value,
-    pub model: String,
-    pub output: Vec<OutputMessage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_p: Option<f32>,
-    pub tool_choice: serde_json::Value,
-    pub tools: Vec<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<ResponseUsage>,
-}
-
-impl Response {
-    pub fn new(id: impl Into<String>, model: impl Into<String>, created_at: u64) -> Self {
-        Self {
-            id: id.into(),
-            object: OBJECT_RESPONSE.into(),
-            created_at,
-            status: ResponseStatus::InProgress,
-            error: None,
-            incomplete_details: None,
-            instructions: None,
-            metadata: serde_json::json!({}),
-            model: model.into(),
-            output: Vec::new(),
-            max_output_tokens: None,
-            temperature: None,
-            top_p: None,
-            tool_choice: serde_json::json!("auto"),
-            tools: Vec::new(),
-            usage: None,
-        }
-    }
-}
-
-// ============================================================================
-// Streaming events
-// ============================================================================
-
-/// One SSE event body; the event name equals the `type` field.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum ResponseStreamEvent {
-    #[serde(rename = "response.created")]
-    ResponseCreated { response: Response },
-    #[serde(rename = "response.output_item.done")]
-    ResponseOutputItemDone {
-        output_index: u32,
-        item: OutputMessage,
-    },
-    #[serde(rename = "response.content_part.added")]
-    ResponseContentPartAdded {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        part: OutputText,
-    },
-    #[serde(rename = "response.output_text.delta")]
-    ResponseOutputTextDelta {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        delta: String,
-    },
-    #[serde(rename = "response.output_text.done")]
-    ResponseOutputTextDone {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        text: String,
-    },
-    #[serde(rename = "response.content_part.done")]
-    ResponseContentPartDone {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        part: OutputText,
-    },
-    #[serde(rename = "response.completed")]
-    ResponseCompleted { response: Response },
-    #[serde(rename = "response.failed")]
-    ResponseFailed { response: Response },
-}
-
-impl ResponseStreamEvent {
-    /// SSE `event:` name for this event.
-    pub fn event_name(&self) -> &'static str {
-        match self {
-            Self::ResponseCreated { .. } => "response.created",
-            Self::ResponseOutputItemDone { .. } => "response.output_item.done",
-            Self::ResponseContentPartAdded { .. } => "response.content_part.added",
-            Self::ResponseOutputTextDelta { .. } => "response.output_text.delta",
-            Self::ResponseOutputTextDone { .. } => "response.output_text.done",
-            Self::ResponseContentPartDone { .. } => "response.content_part.done",
-            Self::ResponseCompleted { .. } => "response.completed",
-            Self::ResponseFailed { .. } => "response.failed",
-        }
-    }
-}
-
-/// SSE terminator sent after the last event.
-pub const SSE_DONE: &str = "[DONE]";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::Value;
-    use serde_json::json;
-
-    #[test]
-    fn parses_realistic_request_and_ignores_unknown_fields() {
-        let raw = json!({
-            "model": "qwen2.5-7b-instruct-q4_k_m",
-            "instructions": "You are helpful.",
-            "input": [
-                { "role": "user", "content": "你好" },
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{ "type": "output_text", "text": "你好！" }]
-                },
-                {
-                    "role": "user",
-                    "content": [{ "type": "input_text", "text": "继续" }]
+impl Serialize for ResponsesRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut value = serde_json::to_value(&self.params).map_err(serde::ser::Error::custom)?;
+        match &self.input {
+            Some(input) => {
+                value["input"] = serde_json::to_value(input).map_err(serde::ser::Error::custom)?
+            }
+            None => {
+                if let Some(map) = value.as_object_mut() {
+                    map.remove("input");
                 }
-            ],
-            "max_output_tokens": 256,
-            "temperature": 0.2,
-            "stop": ["END"],
-            "stream": true,
-            "tools": [{ "type": "function" }],
-            "unknown_future_field": 1
-        });
-
-        let req: ResponsesRequest = serde_json::from_value(raw).unwrap();
-        assert_eq!(req.model, "qwen2.5-7b-instruct-q4_k_m");
-        assert_eq!(req.instructions.as_deref(), Some("You are helpful."));
-        let items = req.input.as_ref().unwrap().items();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[2].text(), "继续");
-        assert!(req.is_streaming());
-        assert_eq!(req.max_output_tokens, Some(256));
+            }
+        }
+        if let Some(stop) = &self.stop {
+            value["stop"] = serde_json::to_value(stop).map_err(serde::ser::Error::custom)?;
+        }
+        if let Some(session_id) = &self.session_id {
+            value["session_id"] = Value::String(session_id.clone());
+        }
+        if let Some(tools) = &self.tools {
+            value["tools"] = tools.clone();
+        }
+        value.serialize(serializer)
     }
+}
 
-    #[test]
-    fn response_serializes_like_openai() {
-        let mut response = Response::new("resp_1", "qwen", 1_700_000_000);
-        let mut message = OutputMessage::new("msg_1");
-        message.status = "completed".into();
-        message.content.push(OutputText::new("你好！"));
-        response.output.push(message);
-        response.status = ResponseStatus::Completed;
-        response.usage = Some(ResponseUsage::new(10, 3));
-
-        let v: Value = serde_json::to_value(&response).unwrap();
-        assert_eq!(v["object"], "response");
-        assert_eq!(v["status"], "completed");
-        assert_eq!(v["output"][0]["type"], "message");
-        assert_eq!(v["output"][0]["content"][0]["type"], "output_text");
-        assert_eq!(v["output"][0]["content"][0]["text"], "你好！");
-        assert_eq!(v["usage"]["total_tokens"], 13);
-        assert_eq!(v["tool_choice"], "auto");
+pub fn response_usage(prompt_tokens: u32, completion_tokens: u32) -> ResponseUsage {
+    ResponseUsage {
+        input_tokens: prompt_tokens,
+        output_tokens: completion_tokens,
+        total_tokens: prompt_tokens + completion_tokens,
+        input_tokens_details: Default::default(),
+        output_tokens_details: Default::default(),
     }
+}
 
-    #[test]
-    fn stream_events_serialize_with_dotted_types() {
-        let created = ResponseStreamEvent::ResponseCreated {
-            response: Response::new("resp_1", "qwen", 1),
-        };
-        let v: Value = serde_json::to_value(&created).unwrap();
-        assert_eq!(v["type"], "response.created");
-        assert_eq!(created.event_name(), "response.created");
+pub fn new_response(
+    id: impl Into<String>,
+    model: impl Into<String>,
+    created_at: u64,
+    status: ResponseStatus,
+) -> Response {
+    let status = match status {
+        ResponseStatus::Completed => "completed",
+        ResponseStatus::Failed => "failed",
+        ResponseStatus::InProgress => "in_progress",
+        ResponseStatus::Cancelled => "cancelled",
+        ResponseStatus::Queued => "queued",
+        ResponseStatus::Incomplete => "incomplete",
+    };
+    serde_json::from_value(json!({
+        "id": id.into(),
+        "object": "response",
+        "created_at": created_at,
+        "model": model.into(),
+        "status": status,
+        "output": [],
+    }))
+    .expect("minimal response JSON matches SDK Response")
+}
 
-        let delta = ResponseStreamEvent::ResponseOutputTextDelta {
-            item_id: "msg_1".into(),
-            output_index: 0,
-            content_index: 0,
-            delta: "你".into(),
-        };
-        let v: Value = serde_json::to_value(&delta).unwrap();
-        assert_eq!(v["type"], "response.output_text.delta");
-        assert_eq!(v["delta"], "你");
-
-        let completed = ResponseStreamEvent::ResponseCompleted {
-            response: Response::new("resp_1", "qwen", 1),
-        };
-        assert_eq!(
-            serde_json::to_value(&completed).unwrap()["type"],
-            "response.completed"
-        );
+pub fn output_text(text: impl Into<String>) -> OutputTextContent {
+    OutputTextContent {
+        text: text.into(),
+        ..Default::default()
     }
+}
+
+pub fn output_part(text: impl Into<String>) -> OutputContent {
+    OutputContent::OutputText(output_text(text))
+}
+
+pub fn output_message_part(text: impl Into<String>) -> OutputMessageContent {
+    OutputMessageContent::OutputText(output_text(text))
+}
+
+pub fn output_message(
+    id: &str,
+    status: OutputStatus,
+    content: Vec<OutputMessageContent>,
+) -> OutputItem {
+    OutputItem::Message(OutputMessage {
+        id: id.to_owned(),
+        status,
+        role: AssistantRole::default(),
+        content,
+        phase: None,
+    })
+}
+
+pub fn event_name(event: &ResponseStreamEvent) -> &'static str {
+    match event {
+        ResponseStreamEvent::ResponseCreated(_) => "response.created",
+        ResponseStreamEvent::ResponseCompleted(_) => "response.completed",
+        ResponseStreamEvent::ResponseFailed(_) => "response.failed",
+        ResponseStreamEvent::ResponseOutputItemDone(_) => "response.output_item.done",
+        ResponseStreamEvent::ResponseContentPartAdded(_) => "response.content_part.added",
+        ResponseStreamEvent::ResponseOutputTextDelta(_) => "response.output_text.delta",
+        ResponseStreamEvent::ResponseOutputTextDone(_) => "response.output_text.done",
+        ResponseStreamEvent::ResponseContentPartDone(_) => "response.content_part.done",
+        _ => "response.event",
+    }
+}
+
+pub fn response_created(seq: u64, response: Response) -> ResponseStreamEvent {
+    ResponseStreamEvent::ResponseCreated(ResponseCreatedEvent {
+        sequence_number: seq,
+        response,
+    })
+}
+
+pub fn response_completed(seq: u64, response: Response) -> ResponseStreamEvent {
+    ResponseStreamEvent::ResponseCompleted(ResponseCompletedEvent {
+        sequence_number: seq,
+        response,
+    })
+}
+
+pub fn response_failed(seq: u64, response: Response) -> ResponseStreamEvent {
+    ResponseStreamEvent::ResponseFailed(ResponseFailedEvent {
+        sequence_number: seq,
+        response,
+    })
+}
+
+pub fn response_output_item_done(seq: u64, index: u32, item: OutputItem) -> ResponseStreamEvent {
+    ResponseStreamEvent::ResponseOutputItemDone(ResponseOutputItemDoneEvent {
+        sequence_number: seq,
+        output_index: index,
+        item,
+    })
+}
+
+pub fn response_content_part_added(
+    seq: u64,
+    item_id: &str,
+    part: OutputContent,
+) -> ResponseStreamEvent {
+    ResponseStreamEvent::ResponseContentPartAdded(ResponseContentPartAddedEvent {
+        sequence_number: seq,
+        item_id: item_id.to_owned(),
+        output_index: 0,
+        content_index: 0,
+        part,
+    })
+}
+
+pub fn response_content_part_done(
+    seq: u64,
+    item_id: &str,
+    part: OutputContent,
+) -> ResponseStreamEvent {
+    ResponseStreamEvent::ResponseContentPartDone(ResponseContentPartDoneEvent {
+        sequence_number: seq,
+        item_id: item_id.to_owned(),
+        output_index: 0,
+        content_index: 0,
+        part,
+    })
+}
+
+pub fn response_output_text_delta(
+    seq: u64,
+    item_id: &str,
+    delta: impl Into<String>,
+) -> ResponseStreamEvent {
+    ResponseStreamEvent::ResponseOutputTextDelta(ResponseTextDeltaEvent {
+        sequence_number: seq,
+        item_id: item_id.to_owned(),
+        output_index: 0,
+        content_index: 0,
+        delta: delta.into(),
+        logprobs: None,
+    })
+}
+
+pub fn response_output_text_done(
+    seq: u64,
+    item_id: &str,
+    text: impl Into<String>,
+) -> ResponseStreamEvent {
+    ResponseStreamEvent::ResponseOutputTextDone(ResponseTextDoneEvent {
+        sequence_number: seq,
+        item_id: item_id.to_owned(),
+        output_index: 0,
+        content_index: 0,
+        text: text.into(),
+        logprobs: None,
+    })
 }

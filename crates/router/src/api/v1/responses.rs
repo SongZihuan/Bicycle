@@ -15,10 +15,13 @@ use axum::{
     response::{IntoResponse, Response as HttpResponse, sse::Event, sse::Sse},
 };
 use bicycle_protocol::{
-    openai::{FinishReason as OpenAiFinish, Stop},
+    openai::{
+        FinishReason as OpenAiFinish, Stop, finish_reason_name, stop_find, usage as openai_usage,
+    },
     responses::{
-        InputItem, OutputMessage, OutputText, Response, ResponseStatus, ResponseStreamEvent,
-        ResponseUsage, ResponsesRequest, SSE_DONE,
+        self, IncompleteDetails, Instructions, OutputStatus, Response, ResponseError,
+        ResponseErrorCode, ResponseStatus, ResponseStreamEvent, ResponsesRequest, SSE_DONE,
+        input_messages,
     },
     v1::{ChatMessage, GenerateRequest, SamplingParams},
 };
@@ -42,16 +45,16 @@ pub async fn responses(
     State(state): State<AppState>,
     OpenAiJson(req): OpenAiJson<ResponsesRequest>,
 ) -> HttpResponse {
-    if state.repo.get(&req.model).is_none() {
+    if state.repo.get(req.model_name()).is_none() {
         return openai_error(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            format!("The model `{}` does not exist.", req.model),
+            format!("The model `{}` does not exist.", req.model_name()),
             Some("model"),
             Some("model_not_found"),
         );
     }
-    if req.tools.as_ref().is_some_and(|tools| !tools.is_null()) {
+    if req.tools.is_some() {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -78,27 +81,24 @@ pub async fn responses(
             content: instructions.clone(),
         });
     }
-    for item in input.items() {
-        if !is_message_item(&item) {
+    for item in input_messages(input) {
+        if item.kind != "message" {
             return openai_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                format!(
-                    "Input items of type {:?} are not supported.",
-                    item.kind.as_deref().unwrap_or("unknown")
-                ),
+                format!("Input items of type {:?} are not supported.", item.kind),
                 Some("input"),
                 Some("unsupported_parameter"),
             );
         }
-        let role = match item.role.as_deref().unwrap_or("user") {
+        let role = match item.role.as_str() {
             "system" | "developer" => "system",
             "assistant" => "assistant",
             _ => "user",
         };
         messages.push(ChatMessage {
             role: role.into(),
-            content: item.text(),
+            content: item.text,
         });
     }
 
@@ -117,7 +117,7 @@ pub async fn responses(
 
     let streaming = req.is_streaming();
     let stop = req.stop.clone();
-    let model = req.model.clone();
+    let model = req.model_name().to_owned();
     let ttft = Duration::from_secs(state.config.api.ttft_timeout_secs);
     let token_timeout = Duration::from_secs(state.config.api.token_timeout_secs);
 
@@ -192,30 +192,30 @@ pub async fn responses(
     } else {
         match collect(generation, stop, ttft, token_timeout, &mut recorder).await {
             Ok(completion) => {
-                let usage = ResponseUsage::new(
-                    completion.usage.prompt_tokens,
-                    completion.usage.completion_tokens,
+                let mut response = responses::new_response(
+                    id,
+                    model,
+                    bicycle_protocol::time::now_unix(),
+                    ResponseStatus::Completed,
                 );
-                let mut response = Response::new(id, model, bicycle_protocol::time::now_unix());
-                response.instructions = req.instructions.clone();
+                response.instructions = req.instructions.clone().map(Instructions::Text);
                 response.max_output_tokens = req.max_output_tokens;
                 response.temperature = req.temperature;
                 response.top_p = req.top_p;
-                response.status = ResponseStatus::Completed;
-                response.usage = Some(usage);
-                let mut message = OutputMessage::new(format!("msg_{}", completion.request_id));
-                message.status = "completed".into();
-                message.content.push(OutputText::new(completion.text));
-                response.output.push(message);
+                response.usage = Some(responses::response_usage(
+                    completion.usage.prompt_tokens,
+                    completion.usage.completion_tokens,
+                ));
+                response.output = vec![responses::output_message(
+                    &format!("msg_{}", completion.request_id),
+                    OutputStatus::Completed,
+                    vec![responses::output_message_part(completion.text)],
+                )];
                 Json(response).into_response()
             }
             Err(response) => response,
         }
     }
-}
-
-fn is_message_item(item: &InputItem) -> bool {
-    item.kind.as_deref().is_none_or(|kind| kind == "message")
 }
 
 /// Map a Responses request onto the worker's generate request.
@@ -228,21 +228,21 @@ fn to_worker_request(req: &ResponsesRequest, session_id: &str, api: &ApiConfig) 
         });
     }
     if let Some(input) = &req.input {
-        for item in input.items() {
-            let role = match item.role.as_deref().unwrap_or("user") {
+        for item in input_messages(input) {
+            let role = match item.role.as_str() {
                 "system" | "developer" => "system",
                 "assistant" => "assistant",
                 _ => "user",
             };
             messages.push(ChatMessage {
                 role: role.into(),
-                content: item.text(),
+                content: item.text,
             });
         }
     }
     GenerateRequest {
         session_id: session_id.to_owned(),
-        model_id: req.model.clone(),
+        model_id: req.model_name().to_owned(),
         messages,
         sampling: Some(SamplingParams {
             temperature: req.temperature.unwrap_or(api.sampling.temperature),
@@ -347,7 +347,7 @@ async fn collect(
 
     // A client stop sequence wins over the worker's own finish reason.
     let finish = if let Some(stop) = &stop
-        && let Some(index) = stop.find(&text)
+        && let Some(index) = stop_find(stop, &text)
     {
         text.truncate(index);
         OpenAiFinish::Stop
@@ -355,13 +355,13 @@ async fn collect(
         finish
     };
 
-    let finish_name = finish.as_str();
+    let finish_name = finish_reason_name(finish);
     recorder
         .finish(
             &text,
             MessageStatus::Complete,
             finish_name,
-            Some(usage),
+            Some(usage.clone()),
             None,
         )
         .await;
@@ -398,17 +398,15 @@ fn stream_response(
         let mut emitted = String::new();
 
         // The skeleton announced in `response.created`.
-        let mut response = Response::new(&id, &model, bicycle_protocol::time::now_unix());
-        response.status = ResponseStatus::InProgress;
-        let send = |event: &ResponseStreamEvent| {
-            let data = serde_json::to_string(event).expect("Responses events serialize");
-            Event::default().event(event.event_name()).data(data)
-        };
-        let _ = tx
-            .send(Ok(send(&ResponseStreamEvent::ResponseCreated {
-                response: response.clone(),
-            })))
-            .await;
+        let mut response = responses::new_response(
+            &id,
+            &model,
+            bicycle_protocol::time::now_unix(),
+            ResponseStatus::InProgress,
+        );
+        let mut seq = 0u64;
+        let created = responses::response_created(0, response.clone());
+        let _ = tx.send(Ok(build_event(created))).await;
 
         let mut item_open = false;
         'stream: loop {
@@ -418,36 +416,30 @@ fn stream_response(
                     timeout = token_timeout;
                     if !item_open {
                         item_open = true;
-                        let mut item = OutputMessage::new(&message_id);
-                        item.status = "in_progress".into();
-                        let _ = tx
-                            .send(Ok(send(&ResponseStreamEvent::ResponseOutputItemDone {
-                                output_index: 0,
-                                item,
-                            })))
-                            .await;
-                        let _ = tx
-                            .send(Ok(send(&ResponseStreamEvent::ResponseContentPartAdded {
-                                item_id: message_id.clone(),
-                                output_index: 0,
-                                content_index: 0,
-                                part: OutputText::new(""),
-                            })))
-                            .await;
+                        let item = responses::output_message(
+                            &message_id,
+                            OutputStatus::InProgress,
+                            Vec::new(),
+                        );
+                        let item_event =
+                            responses::response_output_item_done(next_seq(&mut seq), 0, item);
+                        let part_event = responses::response_content_part_added(
+                            next_seq(&mut seq),
+                            &message_id,
+                            responses::output_part(""),
+                        );
+                        let _ = tx.send(Ok(build_event(item_event))).await;
+                        let _ = tx.send(Ok(build_event(part_event))).await;
                     }
                     let (text, stopped) = buffer.push(&token);
                     if !text.is_empty() {
                         emitted.push_str(&text);
-                        if tx
-                            .send(Ok(send(&ResponseStreamEvent::ResponseOutputTextDelta {
-                                item_id: message_id.clone(),
-                                output_index: 0,
-                                content_index: 0,
-                                delta: text,
-                            })))
-                            .await
-                            .is_err()
-                        {
+                        let event = responses::response_output_text_delta(
+                            next_seq(&mut seq),
+                            &message_id,
+                            text,
+                        );
+                        if tx.send(Ok(build_event(event))).await.is_err() {
                             recorder
                                 .finish(&emitted, MessageStatus::Partial, "cancelled", None, None)
                                 .await;
@@ -455,17 +447,17 @@ fn stream_response(
                         }
                     }
                     if stopped {
-                        finish_item(&tx, &send, &message_id, &mut buffer, &mut emitted).await;
+                        finish_item(&tx, &mut seq, &message_id, &mut buffer, &mut emitted).await;
                         let sequence = buffer.matched().map(str::to_owned);
                         finish_response(
                             &tx,
-                            &send,
+                            &mut seq,
                             &mut response,
                             &message_id,
                             &emitted,
                             OpenAiFinish::Stop,
                             sequence,
-                            bicycle_protocol::openai::Usage::new(0, 0),
+                            openai_usage(0, 0),
                             &mut recorder,
                         )
                         .await;
@@ -473,10 +465,10 @@ fn stream_response(
                     }
                 }
                 PumpEvent::Finished { usage, finish } => {
-                    finish_item(&tx, &send, &message_id, &mut buffer, &mut emitted).await;
+                    finish_item(&tx, &mut seq, &message_id, &mut buffer, &mut emitted).await;
                     finish_response(
                         &tx,
-                        &send,
+                        &mut seq,
                         &mut response,
                         &message_id,
                         &emitted,
@@ -491,7 +483,7 @@ fn stream_response(
                 PumpEvent::Failed { code, message } => {
                     fail_response(
                         &tx,
-                        &send,
+                        &mut seq,
                         &mut response,
                         &message_id,
                         &mut recorder,
@@ -505,7 +497,7 @@ fn stream_response(
                 PumpEvent::Timeout => {
                     fail_response(
                         &tx,
-                        &send,
+                        &mut seq,
                         &mut response,
                         &message_id,
                         &mut recorder,
@@ -518,7 +510,7 @@ fn stream_response(
                 PumpEvent::Disconnected => {
                     fail_response(
                         &tx,
-                        &send,
+                        &mut seq,
                         &mut response,
                         &message_id,
                         &mut recorder,
@@ -541,9 +533,22 @@ fn stream_response(
 }
 
 /// Flush the stop buffer and close the output text part.
+fn next_seq(seq: &mut u64) -> u64 {
+    let current = *seq;
+    *seq += 1;
+    current
+}
+
+fn build_event(event: ResponseStreamEvent) -> Event {
+    let data = serde_json::to_string(&event).expect("Responses events serialize");
+    Event::default()
+        .event(responses::event_name(&event))
+        .data(data)
+}
+
 async fn finish_item(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
-    send: &impl Fn(&ResponseStreamEvent) -> Event,
+    seq: &mut u64,
     message_id: &str,
     buffer: &mut StopBuffer<'_>,
     emitted: &mut String,
@@ -551,37 +556,24 @@ async fn finish_item(
     let tail = buffer.flush();
     if !tail.is_empty() {
         emitted.push_str(&tail);
-        let _ = tx
-            .send(Ok(send(&ResponseStreamEvent::ResponseOutputTextDelta {
-                item_id: message_id.to_owned(),
-                output_index: 0,
-                content_index: 0,
-                delta: tail,
-            })))
-            .await;
+        let event = responses::response_output_text_delta(next_seq(seq), message_id, tail);
+        let _ = tx.send(Ok(build_event(event))).await;
     }
-    let _ = tx
-        .send(Ok(send(&ResponseStreamEvent::ResponseOutputTextDone {
-            item_id: message_id.to_owned(),
-            output_index: 0,
-            content_index: 0,
-            text: emitted.clone(),
-        })))
-        .await;
-    let _ = tx
-        .send(Ok(send(&ResponseStreamEvent::ResponseContentPartDone {
-            item_id: message_id.to_owned(),
-            output_index: 0,
-            content_index: 0,
-            part: OutputText::new(emitted.clone()),
-        })))
-        .await;
+    let done_event =
+        responses::response_output_text_done(next_seq(seq), message_id, emitted.clone());
+    let part_event = responses::response_content_part_done(
+        next_seq(seq),
+        message_id,
+        responses::output_part(emitted.clone()),
+    );
+    let _ = tx.send(Ok(build_event(done_event))).await;
+    let _ = tx.send(Ok(build_event(part_event))).await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn finish_response(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
-    send: &impl Fn(&ResponseStreamEvent) -> Event,
+    seq: &mut u64,
     response: &mut Response,
     message_id: &str,
     emitted: &str,
@@ -590,49 +582,46 @@ async fn finish_response(
     usage: bicycle_protocol::openai::Usage,
     recorder: &mut TurnRecorder,
 ) {
-    let finish_name = finish.as_str();
+    let finish_name = finish_reason_name(finish);
     recorder
         .finish(
             emitted,
             MessageStatus::Complete,
             finish_name,
-            Some(usage),
+            Some(usage.clone()),
             None,
         )
         .await;
 
-    let mut item = OutputMessage::new(message_id);
-    item.status = "completed".into();
-    item.content.push(OutputText::new(emitted));
-    let _ = tx
-        .send(Ok(send(&ResponseStreamEvent::ResponseOutputItemDone {
-            output_index: 0,
-            item: item.clone(),
-        })))
-        .await;
+    let item = responses::output_message(
+        message_id,
+        OutputStatus::Completed,
+        vec![responses::output_message_part(emitted)],
+    );
+    let item_event = responses::response_output_item_done(next_seq(seq), 0, item.clone());
+    let _ = tx.send(Ok(build_event(item_event))).await;
 
     response.status = ResponseStatus::Completed;
-    response.usage = Some(ResponseUsage::from_usage(usage));
-    if let Some(sequence) = stop_sequence {
-        response.incomplete_details = Some(serde_json::json!({
-            "reason": "stop_sequence",
-            "sequence": sequence,
-        }));
+    response.usage = Some(responses::response_usage(
+        usage.prompt_tokens,
+        usage.completion_tokens,
+    ));
+    if stop_sequence.is_some() {
+        response.incomplete_details = Some(IncompleteDetails {
+            reason: "stop_sequence".into(),
+        });
     }
     // `response.completed` carries the full response, output included.
     response.output = vec![item];
-    let _ = tx
-        .send(Ok(send(&ResponseStreamEvent::ResponseCompleted {
-            response: response.clone(),
-        })))
-        .await;
+    let completed_event = responses::response_completed(next_seq(seq), response.clone());
+    let _ = tx.send(Ok(build_event(completed_event))).await;
 }
 
 /// Record the failure and terminate the stream with `response.failed`.
 #[allow(clippy::too_many_arguments)]
 async fn fail_response(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
-    send: &impl Fn(&ResponseStreamEvent) -> Event,
+    seq: &mut u64,
     response: &mut Response,
     message_id: &str,
     recorder: &mut TurnRecorder,
@@ -649,16 +638,18 @@ async fn fail_response(
         )
         .await;
     response.status = ResponseStatus::Failed;
-    response.error = Some(serde_json::json!({
-        "message": record_error,
-        "type": "server_error",
-    }));
-    let mut item = OutputMessage::new(message_id);
-    item.status = "incomplete".into();
-    response.output.push(item);
-    let _ = tx
-        .send(Ok(send(&ResponseStreamEvent::ResponseFailed {
-            response: response.clone(),
-        })))
-        .await;
+    response.error = Some(ResponseError {
+        code: ResponseErrorCode::ServerError,
+        message: record_error.to_owned(),
+        misalignment: None,
+        param: None,
+        r#type: Some("server_error".into()),
+    });
+    response.output.push(responses::output_message(
+        message_id,
+        OutputStatus::Incomplete,
+        Vec::new(),
+    ));
+    let failed_event = responses::response_failed(next_seq(seq), response.clone());
+    let _ = tx.send(Ok(build_event(failed_event))).await;
 }

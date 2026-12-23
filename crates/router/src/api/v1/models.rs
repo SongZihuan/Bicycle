@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use axum_extra::extract::Query;
-use bicycle_protocol::openai::{Model, ModelList};
+use bicycle_protocol::openai::{ModelList, model, model_list};
 
 use crate::{api::errors::openai_error, state::AppState};
 
@@ -58,9 +58,9 @@ pub async fn list_models(
         .into_iter()
         .filter(|m| query.downloaded != Some(true) || state.repo.is_downloaded(m))
         .filter(|m| available.as_ref().is_none_or(|ids| ids.contains(&m.id)))
-        .map(|m| Model::new(m.id, "bicycle", 0))
+        .map(|m| model(m.id, "bicycle", 0))
         .collect();
-    Json(ModelList::new(models))
+    Json(model_list(models))
 }
 
 /// `GET /v1/models/{model_id}`: one model, OpenAI shape.
@@ -79,7 +79,7 @@ pub async fn get_model(
         format!("The model `{model_id}` is not loaded on any connected worker.")
     };
     match state.repo.get(&model_id).filter(|_| visible) {
-        Some(model) => Json(Model::new(model.id, "bicycle", 0)).into_response(),
+        Some(entry) => Json(model(entry.id, "bicycle", 0)).into_response(),
         None => openai_error(
             StatusCode::NOT_FOUND,
             "invalid_request_error",

@@ -550,10 +550,7 @@ mod tests {
     use super::{cited_indexes, rag_messages, select_citations};
     use crate::store::KbChunkHit;
     use crate::store::KbStore;
-    use bicycle_protocol::{
-        openai::Usage,
-        v1::{ChatMessage, SamplingParams},
-    };
+    use bicycle_protocol::v1::{ChatMessage, SamplingParams};
     use std::{sync::Arc, time::Duration};
 
     fn hit(index: i64, name: &str) -> KbChunkHit {
@@ -640,7 +637,7 @@ mod tests {
                 events: [
                     super::KbPumpEvent::Token("关于自行车 [1]".to_owned()),
                     super::KbPumpEvent::Finished {
-                        usage: Usage::new(10, 5),
+                        usage: bicycle_protocol::openai::usage(10, 5),
                     },
                 ]
                 .into_iter()

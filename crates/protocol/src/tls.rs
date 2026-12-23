@@ -53,6 +53,15 @@ fn ring_provider() -> rustls::crypto::CryptoProvider {
     ring::default_provider()
 }
 
+// pub fn install_crypto_provider() {
+//     if rustls::crypto::aws_lc_rs::default_provider()
+//         .install_default()
+//         .is_err()
+//     {
+//         // A provider was already installed for this process; nothing to do.
+//     }
+// }
+
 /// Install `ring` as the process-wide rustls provider.
 ///
 /// Idempotent: when another provider was already installed the process keeps

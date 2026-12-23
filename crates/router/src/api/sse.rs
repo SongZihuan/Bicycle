@@ -1,7 +1,7 @@
 //! Server-sent events plumbing shared by OpenAI-compatible streams.
 
 use axum::response::sse::Event;
-use bicycle_protocol::openai::Stop;
+use bicycle_protocol::openai::{self, Stop};
 
 /// Holds back the tail of the stream that could still become a stop sequence.
 pub struct StopBuffer<'a> {
@@ -30,13 +30,13 @@ impl<'a> StopBuffer<'a> {
         let Some(stop) = self.stop else {
             return (std::mem::take(&mut self.pending), false);
         };
-        if let Some(index) = stop.find(&self.pending) {
+        if let Some(index) = openai::stop_find(stop, &self.pending) {
             let out = self.pending[..index].to_owned();
-            self.matched = stop.matched(&self.pending);
+            self.matched = openai::stop_matched(stop, &self.pending);
             self.pending.clear();
             return (out, true);
         }
-        let hold = stop.max_len().saturating_sub(1);
+        let hold = openai::stop_max_len(stop).saturating_sub(1);
         let mut split = self.pending.len().saturating_sub(hold);
         while split < self.pending.len() && !self.pending.is_char_boundary(split) {
             split += 1;
@@ -63,7 +63,7 @@ mod tests {
 
     #[test]
     fn stop_buffer_holds_back_partial_sequences() {
-        let stop = Stop::One("END".into());
+        let stop = Stop::String("END".into());
         let mut buffer = StopBuffer::new(Some(&stop));
         assert_eq!(buffer.push("hello E"), ("hello".to_owned(), false));
         assert_eq!(buffer.push("ND"), (" ".to_owned(), true));
@@ -71,7 +71,7 @@ mod tests {
 
     #[test]
     fn stop_buffer_flushes_tail_when_generation_ends() {
-        let stop = Stop::Many(vec!["STOP".into(), "HALT".into()]);
+        let stop = Stop::StringArray(vec!["STOP".into(), "HALT".into()]);
         let mut buffer = StopBuffer::new(Some(&stop));
         assert_eq!(buffer.push("abc"), (String::new(), false));
         assert_eq!(buffer.flush(), "abc");
@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn stop_buffer_respects_utf8_boundaries() {
-        let stop = Stop::One("END".into());
+        let stop = Stop::String("END".into());
         let mut buffer = StopBuffer::new(Some(&stop));
         assert_eq!(buffer.push("你"), ("你".to_owned(), false));
     }

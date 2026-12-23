@@ -15,9 +15,9 @@ use axum::{
 };
 use bicycle_protocol::{
     openai::{
-        AssistantMessage, ChatChoice, ChatCompletionChunk, ChatCompletionRequest,
-        ChatCompletionResponse, ChunkChoice, Delta, ErrorResponse, FinishReason as OpenAiFinish,
-        Role, SSE_DONE, Stop,
+        self, ChatChoice, ChatCompletionChunk, ChatCompletionMessageToolCalls,
+        ChatCompletionRequest, ChatCompletionRequestMessage, ErrorResponse,
+        FinishReason as OpenAiFinish, Role, SSE_DONE, Stop, finish_reason_name,
     },
     v1::{ChatMessage, GenerateRequest, SamplingParams},
 };
@@ -54,8 +54,8 @@ pub async fn chat_completions(
             .messages
             .iter()
             .rev()
-            .find(|message| message.role == Role::User)
-            .map(|message| message.text())
+            .find(|message| openai::message_role(message) == Role::User)
+            .map(openai::message_text)
             .unwrap_or_default();
         match routing::resolve(&state.inference(), &text, &req.model).await {
             Ok(Some(decision)) => {
@@ -186,7 +186,7 @@ pub async fn chat_completions(
         .session_id
         .clone()
         .or_else(|| req.conversation_id.clone())
-        .or_else(|| req.user.clone())
+        .or_else(|| user_field(&req))
         .unwrap_or_else(|| "default".to_owned());
 
     // A Conversations id must exist (OpenAI semantics). The Bicycle
@@ -237,7 +237,7 @@ pub async fn chat_completions(
 
     // Replay stored history when the client sends only the new user message.
     let mut worker_request = to_worker_request(&req, &session_id, &state.config.api, grammar);
-    if (explicit_session || req.user.is_some()) && req.messages.len() == 1 {
+    if (explicit_session || user_field(&req).is_some()) && req.messages.len() == 1 {
         match state
             .sessions
             .history(&session_id, chat::MAX_HISTORY_MESSAGES)
@@ -276,8 +276,8 @@ pub async fn chat_completions(
         req.messages
             .iter()
             .rev()
-            .find(|m| m.role == Role::User)
-            .map(|m| m.text()),
+            .find(|m| openai::message_role(m) == Role::User)
+            .map(openai::message_text),
     );
 
     let dispatched = match chat::dispatch_chat_with(
@@ -349,16 +349,15 @@ pub async fn chat_completions(
                         None => {}
                     }
                 }
-                let mut response = ChatCompletionResponse::new(id, model, created);
+                let mut response = openai::chat_completion_response(&id, &model, created);
                 response.choices.push(ChatChoice {
                     index: 0,
-                    message: AssistantMessage {
-                        role: Role::Assistant,
-                        content: (tool_calls.is_none()).then_some(completion.text),
+                    message: openai::assistant_message(
+                        (tool_calls.is_none()).then_some(completion.text),
                         tool_calls,
-                        refusal: None,
-                    },
+                    ),
                     finish_reason: Some(completion.finish),
+                    logprobs: None,
                 });
                 response.usage = completion.usage;
                 Json(response).into_response()
@@ -398,9 +397,9 @@ fn to_worker_request(
             .messages
             .iter()
             .map(|m| ChatMessage {
-                role: match m.role {
+                role: match openai::message_role(m) {
                     Role::Tool => "user".to_owned(),
-                    role => role.as_str().to_owned(),
+                    role => openai::role_name(role).to_owned(),
                 },
                 content: worker_message_text(m),
             })
@@ -410,7 +409,7 @@ fn to_worker_request(
             top_p: req.top_p.unwrap_or(api.sampling.top_p),
             top_k: req.top_k.unwrap_or(api.sampling.top_k),
             repeat_penalty: req.repeat_penalty.unwrap_or(api.sampling.repeat_penalty),
-            seed: req.seed.map_or(0, |seed| seed as u64),
+            seed: req.seed_value().map_or(0, |seed| seed as u64),
             max_tokens: req.max_output_tokens().unwrap_or(api.default_max_tokens),
         }),
         grammar_gbnf: grammar.unwrap_or_default(),
@@ -420,17 +419,21 @@ fn to_worker_request(
 
 /// Text of one request message, keeping tool results and prior calls visible
 /// to the model in a plain-chat form.
-fn worker_message_text(message: &bicycle_protocol::openai::ChatMessage) -> String {
-    let mut text = message.text();
-    if message.role == Role::Tool {
+fn worker_message_text(message: &ChatCompletionRequestMessage) -> String {
+    let mut text = openai::message_text(message);
+    if openai::message_role(message) == Role::Tool {
         return format!("【工具结果】\n{text}");
     }
-    if let Some(calls) = &message.tool_calls {
+    if let ChatCompletionRequestMessage::Assistant(assistant) = message
+        && let Some(calls) = &assistant.tool_calls
+    {
         for call in calls {
-            text.push_str(&format!(
-                "\n{{\"action\":\"tool\",\"name\":\"{}\",\"arguments\":{}}}",
-                call.function.name, call.function.arguments
-            ));
+            if let ChatCompletionMessageToolCalls::Function(call) = call {
+                text.push_str(&format!(
+                    "\n{{\"action\":\"tool\",\"name\":\"{}\",\"arguments\":{}}}",
+                    call.function.name, call.function.arguments
+                ));
+            }
         }
     }
     text
@@ -487,8 +490,8 @@ async fn collect_completion(
                 .finish(
                     &completion.text,
                     MessageStatus::Complete,
-                    completion.finish.as_str(),
-                    completion.usage,
+                    finish_reason_name(completion.finish),
+                    completion.usage.clone(),
                     None,
                 )
                 .await;
@@ -543,8 +546,8 @@ fn stream_tool_response(
                     .finish(
                         &text,
                         MessageStatus::Complete,
-                        finish.as_str(),
-                        completion.usage,
+                        finish_reason_name(finish),
+                        completion.usage.clone(),
                         None,
                     )
                     .await;
@@ -597,30 +600,15 @@ fn reply_events(
     let mut events = Vec::with_capacity(5);
     events.push(sse_json(&role_chunk(id, model, created, include_usage)));
     if let Some(calls) = tool_calls {
-        let mut chunk =
-            ChatCompletionChunk::new(id, model, created).with_include_usage(include_usage);
-        chunk.choices.push(ChunkChoice {
-            index: 0,
-            delta: Delta {
-                tool_calls: Some(calls),
-                ..Delta::default()
-            },
-            finish_reason: None,
-        });
-        events.push(sse_json(&chunk));
-    } else if !text.is_empty() {
-        events.push(sse_json(
-            &ChatCompletionChunk::content(id, model, created, text)
-                .with_include_usage(include_usage),
-        ));
-    }
-    events.push(sse_json(
-        &ChatCompletionChunk::finish(id, model, created, finish).with_include_usage(include_usage),
-    ));
-    if include_usage && let Some(usage) = usage {
-        events.push(sse_json(&ChatCompletionChunk::usage(
-            id, model, created, usage,
+        events.push(sse_json(&openai::tool_calls_chunk(
+            id, model, created, &calls,
         )));
+    } else if !text.is_empty() {
+        events.push(sse_json(&openai::content_chunk(id, model, created, text)));
+    }
+    events.push(sse_json(&openai::finish_chunk(id, model, created, finish)));
+    if include_usage && let Some(usage) = usage {
+        events.push(sse_json(&openai::usage_chunk(id, model, created, usage)));
     }
     events.push(Event::default().data(SSE_DONE));
     events
@@ -671,10 +659,9 @@ fn stream_response(
                     if !text.is_empty() {
                         emitted.push_str(&text);
                         if tx
-                            .send(Ok(sse_json(
-                                &ChatCompletionChunk::content(&id, &model, created, text)
-                                    .with_include_usage(include_usage),
-                            )))
+                            .send(Ok(sse_json(&openai::content_chunk(
+                                &id, &model, created, text,
+                            ))))
                             .await
                             .is_err()
                         {
@@ -690,50 +677,37 @@ fn stream_response(
                             .finish(&emitted, MessageStatus::Complete, "stop", None, None)
                             .await;
                         let _ = tx
-                            .send(Ok(sse_json(
-                                &ChatCompletionChunk::finish(
-                                    &id,
-                                    &model,
-                                    created,
-                                    OpenAiFinish::Stop,
-                                )
-                                .with_include_usage(include_usage),
-                            )))
+                            .send(Ok(sse_json(&openai::finish_chunk(
+                                &id,
+                                &model,
+                                created,
+                                OpenAiFinish::Stop,
+                            ))))
                             .await;
                         break;
                     }
                 }
                 PumpEvent::Finished { usage, finish } => {
-                    emit_tail(
-                        &mut buffer,
-                        &mut emitted,
-                        &tx,
-                        &id,
-                        &model,
-                        created,
-                        include_usage,
-                    )
-                    .await;
+                    emit_tail(&mut buffer, &mut emitted, &tx, &id, &model, created).await;
                     recorder
                         .finish(
                             &emitted,
                             MessageStatus::Complete,
-                            finish.as_str(),
-                            Some(usage),
+                            finish_reason_name(finish),
+                            Some(usage.clone()),
                             None,
                         )
                         .await;
                     // OpenAI order: the finish-reason chunk comes first, then
                     // the usage-only chunk right before `[DONE]`.
                     let _ = tx
-                        .send(Ok(sse_json(
-                            &ChatCompletionChunk::finish(&id, &model, created, finish)
-                                .with_include_usage(include_usage),
-                        )))
+                        .send(Ok(sse_json(&openai::finish_chunk(
+                            &id, &model, created, finish,
+                        ))))
                         .await;
                     if include_usage {
                         let _ = tx
-                            .send(Ok(sse_json(&ChatCompletionChunk::usage(
+                            .send(Ok(sse_json(&openai::usage_chunk(
                                 &id, &model, created, usage,
                             ))))
                             .await;
@@ -741,16 +715,7 @@ fn stream_response(
                     break;
                 }
                 PumpEvent::Failed { code, message } => {
-                    emit_tail(
-                        &mut buffer,
-                        &mut emitted,
-                        &tx,
-                        &id,
-                        &model,
-                        created,
-                        include_usage,
-                    )
-                    .await;
+                    emit_tail(&mut buffer, &mut emitted, &tx, &id, &model, created).await;
                     let body = worker_error_body(code, message);
                     recorder
                         .finish(
@@ -765,16 +730,7 @@ fn stream_response(
                     break;
                 }
                 PumpEvent::Timeout => {
-                    emit_tail(
-                        &mut buffer,
-                        &mut emitted,
-                        &tx,
-                        &id,
-                        &model,
-                        created,
-                        include_usage,
-                    )
-                    .await;
+                    emit_tail(&mut buffer, &mut emitted, &tx, &id, &model, created).await;
                     recorder
                         .finish(
                             &emitted,
@@ -794,16 +750,7 @@ fn stream_response(
                     break;
                 }
                 PumpEvent::Disconnected => {
-                    emit_tail(
-                        &mut buffer,
-                        &mut emitted,
-                        &tx,
-                        &id,
-                        &model,
-                        created,
-                        include_usage,
-                    )
-                    .await;
+                    emit_tail(&mut buffer, &mut emitted, &tx, &id, &model, created).await;
                     recorder
                         .finish(
                             &emitted,
@@ -842,7 +789,6 @@ async fn emit_tail(
     id: &str,
     model: &str,
     created: u64,
-    include_usage: bool,
 ) {
     let tail = buffer.flush();
     if tail.is_empty() {
@@ -850,22 +796,17 @@ async fn emit_tail(
     }
     emitted.push_str(&tail);
     let _ = tx
-        .send(Ok(sse_json(
-            &ChatCompletionChunk::content(id, model, created, tail)
-                .with_include_usage(include_usage),
-        )))
+        .send(Ok(sse_json(&openai::content_chunk(
+            id, model, created, tail,
+        ))))
         .await;
 }
 
-fn role_chunk(id: &str, model: &str, created: u64, include_usage: bool) -> ChatCompletionChunk {
-    let mut chunk = ChatCompletionChunk::new(id, model, created).with_include_usage(include_usage);
-    chunk.choices.push(ChunkChoice {
-        index: 0,
-        delta: Delta {
-            role: Some(Role::Assistant),
-            ..Delta::default()
-        },
-        finish_reason: None,
-    });
-    chunk
+fn role_chunk(id: &str, model: &str, created: u64, _include_usage: bool) -> ChatCompletionChunk {
+    openai::role_chunk(id, model, created)
+}
+
+#[allow(deprecated)]
+fn user_field(req: &openai::ChatCompletionRequest) -> Option<String> {
+    req.user.clone()
 }

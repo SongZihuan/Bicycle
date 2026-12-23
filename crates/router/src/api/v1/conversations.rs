@@ -13,9 +13,10 @@ use axum::{
 };
 use axum_extra::extract::Query;
 use bicycle_protocol::openai::{
-    Conversation, ConversationCreateRequest, ConversationDeleted, ConversationItem,
-    ConversationItemInput, ConversationList, ConversationUpdateRequest, ErrorResponse, ItemContent,
-    ItemCreateRequest, ItemList,
+    Conversation, ConversationCreateRequest, ConversationItem, ConversationList,
+    ConversationUpdateRequest, ErrorResponse, InputItem, ItemCreateRequest,
+    conversation as conversation_resource, conversation_deleted, conversation_message_item,
+    input_item_parts, item_list, metadata_value,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -61,7 +62,7 @@ pub async fn create_conversation(
     State(state): State<AppState>,
     Json(request): Json<ConversationCreateRequest>,
 ) -> Response {
-    let metadata = match request.metadata {
+    let metadata = match request.metadata.as_ref().map(metadata_value) {
         Some(value) => match normalize_metadata(value) {
             Ok(metadata) => metadata,
             Err(response) => return response,
@@ -87,7 +88,7 @@ pub async fn create_conversation(
         return internal(err);
     }
 
-    if let Some(items) = request.items
+    if let Some(items) = request.inner.items
         && let Err(response) = append_items(&state, &session.id, items).await
     {
         // Do not leave an empty conversation behind a failed create.
@@ -184,7 +185,7 @@ pub async fn delete_conversation(
     match state.sessions.delete(&id).await {
         Ok(true) => {
             state.scheduler.lock().await.release_session(&id);
-            Json(ConversationDeleted::new(id)).into_response()
+            Json(conversation_deleted(&id)).into_response()
         }
         Ok(false) => not_found("conversation", &id),
         Err(err) => internal(err),
@@ -213,7 +214,7 @@ pub async fn create_items(
         Ok(created) => created,
         Err(response) => return response,
     };
-    Json(ItemList::new(created, false)).into_response()
+    Json(item_list(created, false)).into_response()
 }
 
 /// `GET /v1/conversations/{id}/items`
@@ -246,7 +247,7 @@ pub async fn list_items(
     };
     let has_more = page.next_before.is_some();
     let data: Vec<ConversationItem> = page.messages.iter().map(item_from_message).collect();
-    Json(ItemList::new(data, has_more)).into_response()
+    Json(item_list(data, has_more)).into_response()
 }
 
 /// `GET /v1/conversations/{id}/items/{item_id}`
@@ -296,18 +297,19 @@ pub async fn delete_item(
 async fn append_items(
     state: &AppState,
     session_id: &str,
-    items: Vec<ConversationItemInput>,
+    items: Vec<InputItem>,
 ) -> Result<Vec<ConversationItem>, Response> {
     let mut created = Vec::with_capacity(items.len());
     for input in items {
-        if input.kind != "message" {
+        let (kind, role, text) = input_item_parts(&input);
+        if kind != "message" {
             return Err(bad_request(
-                format!("unsupported item type {:?}", input.kind),
+                format!("unsupported item type {kind:?}"),
                 "type",
                 "unsupported_parameter",
             ));
         }
-        let role = input.role.as_deref().unwrap_or("user");
+        let role = role.as_deref().unwrap_or("user");
         let role = match role {
             "user" | "assistant" | "system" | "developer" | "tool" => role,
             other => {
@@ -318,7 +320,6 @@ async fn append_items(
                 ));
             }
         };
-        let text = input.text();
         let id = state
             .sessions
             .append_with(
@@ -362,8 +363,8 @@ async fn conversation_from_summary(
         .await?
         .unwrap_or_else(|| json!({}));
     let metadata = with_title(metadata, &summary.title);
-    Ok(Conversation::new(
-        summary.id,
+    Ok(conversation_resource(
+        &summary.id,
         millis_to_secs(summary.created_at),
         metadata,
     ))
@@ -382,25 +383,9 @@ fn with_title(metadata: Value, title: &str) -> Value {
 fn item_from_message(message: &StoredMessage) -> ConversationItem {
     let status = match message.status {
         MessageStatus::Complete => "completed",
-        MessageStatus::Partial => "incomplete",
-        MessageStatus::Error => "failed",
+        MessageStatus::Partial | MessageStatus::Error => "incomplete",
     };
-    ConversationItem {
-        id: item_id(message.id),
-        object: bicycle_protocol::openai::OBJECT_CONVERSATION_ITEM.into(),
-        kind: "message".into(),
-        status: status.into(),
-        role: Some(message.role.clone()),
-        content: vec![ItemContent::text(
-            if message.role == "assistant" {
-                "output_text"
-            } else {
-                "input_text"
-            },
-            message.content.clone(),
-        )],
-        created_at: millis_to_secs(message.created_at),
-    }
+    conversation_message_item(item_id(message.id), &message.role, &message.content, status)
 }
 
 /// Public item id: `msg_<row id>`.
@@ -487,7 +472,6 @@ mod tests {
     use super::parse_item_id;
     use super::with_title;
     use super::*;
-    use bicycle_protocol::openai::ItemContentInput;
     use serde_json::{Value, json};
 
     #[test]
@@ -509,13 +493,18 @@ mod tests {
 
     #[test]
     fn content_input_accepts_text_and_parts() {
-        let text: ItemContentInput = serde_json::from_value(json!("hi")).unwrap();
-        assert_eq!(text.text(), "hi");
-        let parts: ItemContentInput = serde_json::from_value(json!([
-            { "type": "input_text", "text": "a" },
-            { "type": "input_text", "text": "b" }
-        ]))
+        let text: InputItem = serde_json::from_value(json!({
+            "type": "message", "role": "user", "content": "hi"
+        }))
         .unwrap();
-        assert_eq!(parts.text(), "a\nb");
+        assert_eq!(input_item_parts(&text).2, "hi");
+        let parts: InputItem = serde_json::from_value(json!({
+            "type": "message", "role": "user", "content": [
+                { "type": "input_text", "text": "a" },
+                { "type": "input_text", "text": "b" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(input_item_parts(&parts).2, "a\nb");
     }
 }

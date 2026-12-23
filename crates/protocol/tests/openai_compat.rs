@@ -1,9 +1,4 @@
-//! Wire compatibility against a real OpenAI client crate (plan D).
-//!
-//! We hand-write the server types; these tests prove that the JSON we emit
-//! deserializes cleanly with `async-openai` (generated from the official
-//! OpenAI OpenAPI spec), and that `async-openai` client requests deserialize
-//! into our request types.
+//! Wire compatibility between `bicycle_protocol::openai` and `async-openai`.
 
 use async_openai::types::chat::{
     ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestUserMessageArgs,
@@ -18,20 +13,22 @@ use async_openai::types::embeddings::{
 };
 use async_openai::types::models::ListModelResponse;
 use bicycle_protocol::openai::{
-    AssistantMessage, ChatChoice, ChatCompletionChunk, ChatCompletionRequest,
-    ChatCompletionResponse, CompletionChoice, CompletionChunk, CompletionResponse,
-    EmbeddingsRequest, EmbeddingsResponse, EmbeddingsUsage, FinishReason, Model, ModelList, Usage,
+    ChatCompletionRequest, FinishReason, base64_embeddings_response, chat_chunk,
+    chat_completion_response, completion_choice, completion_chunk_text, completion_response,
+    content_chunk, embedding_texts, finish_chunk, float_embeddings_response, model, model_list,
+    usage, usage_chunk, wants_base64,
 };
 
 #[test]
 fn response_parses_with_async_openai() {
-    let mut resp = ChatCompletionResponse::new("chatcmpl-1", "qwen", 1_700_000_000);
-    resp.choices.push(ChatChoice {
+    let mut resp = chat_completion_response("chatcmpl-1", "qwen", 1_700_000_000);
+    resp.choices.push(bicycle_protocol::openai::ChatChoice {
         index: 0,
-        message: AssistantMessage::text("你好！"),
+        message: bicycle_protocol::openai::assistant_message(Some("你好！".into()), None),
         finish_reason: Some(FinishReason::Stop),
+        logprobs: None,
     });
-    resp.usage = Some(Usage::new(10, 3));
+    resp.usage = Some(usage(10, 3));
 
     let json = serde_json::to_string(&resp).unwrap();
     let parsed: CreateChatCompletionResponse = serde_json::from_str(&json).unwrap();
@@ -39,12 +36,12 @@ fn response_parses_with_async_openai() {
     assert_eq!(parsed.model, "qwen");
     assert_eq!(parsed.choices[0].index, 0);
     assert_eq!(parsed.choices[0].message.content.as_deref(), Some("你好！"));
-    assert!(parsed.usage.is_some());
+    assert_eq!(parsed.usage.unwrap().total_tokens, 13);
 }
 
 #[test]
 fn content_chunk_parses_with_async_openai() {
-    let chunk = ChatCompletionChunk::content("c1", "qwen", 1, "你");
+    let chunk = content_chunk("c1", "qwen", 1, "你");
     let json = serde_json::to_string(&chunk).unwrap();
     let parsed: CreateChatCompletionStreamResponse = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.object, "chat.completion.chunk");
@@ -55,7 +52,7 @@ fn content_chunk_parses_with_async_openai() {
 
 #[test]
 fn finish_chunk_parses_with_async_openai() {
-    let chunk = ChatCompletionChunk::finish("c1", "qwen", 1, FinishReason::Length);
+    let chunk = finish_chunk("c1", "qwen", 1, FinishReason::Length);
     let json = serde_json::to_string(&chunk).unwrap();
     let parsed: CreateChatCompletionStreamResponse = serde_json::from_str(&json).unwrap();
     assert!(parsed.choices[0].finish_reason.is_some());
@@ -64,7 +61,7 @@ fn finish_chunk_parses_with_async_openai() {
 
 #[test]
 fn usage_chunk_parses_with_async_openai() {
-    let chunk = ChatCompletionChunk::usage("c1", "qwen", 1, Usage::new(4, 2));
+    let chunk = usage_chunk("c1", "qwen", 1, usage(4, 2));
     let json = serde_json::to_string(&chunk).unwrap();
     let parsed: CreateChatCompletionStreamResponse = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.usage.unwrap().total_tokens, 6);
@@ -72,20 +69,23 @@ fn usage_chunk_parses_with_async_openai() {
 }
 
 #[test]
-fn include_usage_intermediate_chunks_carry_null_usage() {
-    let chunk = ChatCompletionChunk::content("c1", "qwen", 1, "你").with_include_usage(true);
-    let json = serde_json::to_string(&chunk).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+fn stream_chunks_carry_null_usage_by_default() {
+    let chunk = content_chunk("c1", "qwen", 1, "你");
+    let value: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&chunk).unwrap()).unwrap();
     assert!(value.get("usage").is_some_and(serde_json::Value::is_null));
 
-    let parsed: CreateChatCompletionStreamResponse = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed.choices[0].delta.content.as_deref(), Some("你"));
-    assert!(parsed.usage.is_none());
+    let mut plain = chat_chunk("c1", "qwen", 1);
+    plain.usage = None;
+    assert_eq!(
+        serde_json::to_value(plain).unwrap()["usage"],
+        serde_json::Value::Null
+    );
 }
 
 #[test]
 fn model_list_parses_with_async_openai() {
-    let list = ModelList::new(vec![Model::new("qwen", "bicycle", 0)]);
+    let list = model_list(vec![model("qwen", "bicycle", 0)]);
     let json = serde_json::to_string(&list).unwrap();
     let parsed: ListModelResponse = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.object, "list");
@@ -131,13 +131,40 @@ fn async_openai_chat_request_parses_with_noop_defaults() {
     let req: ChatCompletionRequest = serde_json::from_str(&json).unwrap();
     assert_eq!(req.model, "qwen");
     assert_eq!(req.messages.len(), 2);
+    assert_eq!(
+        bicycle_protocol::openai::message_text(&req.messages[1]),
+        "你好"
+    );
     assert!(req.is_streaming());
     assert!(req.include_usage());
-    assert_eq!(req.seed, Some(-42));
+    assert_eq!(req.seed_value(), Some(-42));
     assert_eq!(req.max_output_tokens(), Some(128));
     assert_eq!(req.response_format.unwrap()["type"], "text");
     assert_eq!(req.tools.unwrap(), serde_json::json!([]));
     assert_eq!(req.tool_choice.unwrap(), serde_json::json!("none"));
+}
+
+#[test]
+fn chat_request_preserves_bicycle_extensions_and_malformed_tools() {
+    let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "session_id": "s1",
+        "top_k": 40,
+        "repeat_penalty": 1.1,
+        "auto_execute_tools": true,
+        "tools": {"not": "an array"},
+        "stream": true
+    }))
+    .unwrap();
+    assert_eq!(req.session_id.as_deref(), Some("s1"));
+    assert_eq!(req.top_k, Some(40));
+    assert_eq!(req.auto_execute_tools, Some(true));
+    assert_eq!(
+        req.tools.as_ref().unwrap()["not"],
+        serde_json::Value::String("an array".into())
+    );
+    assert!(req.is_streaming());
 }
 
 #[test]
@@ -154,26 +181,26 @@ fn legacy_completions_round_trip_with_async_openai() {
     let req: bicycle_protocol::openai::CompletionsRequest =
         serde_json::from_str(&serde_json::to_string(&sdk_req).unwrap()).unwrap();
     assert!(req.include_usage());
+    assert_eq!(
+        bicycle_protocol::openai::prompt_single(&req.prompt),
+        Some("Say hello")
+    );
 
-    let mut response = CompletionResponse::new("cmpl_1", "qwen", 1_700_000_000);
-    response.choices.push(CompletionChoice {
-        text: "Hello!".into(),
-        index: 0,
-        finish_reason: Some(FinishReason::Stop),
-        logprobs: None,
-    });
-    response.usage = Some(Usage::new(5, 2));
+    let mut response = completion_response("cmpl_1", "qwen", 1_700_000_000);
+    response.choices.push(completion_choice(
+        "Hello!".into(),
+        0,
+        Some(FinishReason::Stop),
+    ));
+    response.usage = Some(usage(5, 2));
     let parsed: CreateCompletionResponse =
         serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
     assert_eq!(parsed.object, "text_completion");
     assert_eq!(parsed.choices[0].text, "Hello!");
     assert_eq!(parsed.usage.unwrap().total_tokens, 7);
 
-    let chunk =
-        CompletionChunk::text("cmpl_1", "qwen", 1_700_000_000, "Hel").with_include_usage(true);
-    let value: serde_json::Value =
-        serde_json::from_str(&serde_json::to_string(&chunk).unwrap()).unwrap();
-    assert!(value.get("usage").is_some_and(serde_json::Value::is_null));
+    let chunk = completion_chunk_text("cmpl_1", "qwen", 1_700_000_000, "Hel");
+    assert!(chunk.choices[0].finish_reason.is_none());
 }
 
 #[test]
@@ -185,33 +212,18 @@ fn embeddings_round_trip_with_async_openai() {
         .dimensions(8_u32)
         .build()
         .unwrap();
-    let req: EmbeddingsRequest =
+    let req: bicycle_protocol::openai::EmbeddingsRequest =
         serde_json::from_str(&serde_json::to_string(&sdk_req).unwrap()).unwrap();
-    assert_eq!(req.texts().unwrap(), ["hello", "world"]);
-    assert!(!req.wants_base64());
+    assert_eq!(embedding_texts(&req.input).unwrap(), ["hello", "world"]);
+    assert!(!wants_base64(&req));
 
-    let mut response = EmbeddingsResponse {
-        object: "list".into(),
-        data: vec![bicycle_protocol::openai::EmbeddingObject {
-            object: "embedding".into(),
-            index: 0,
-            embedding: bicycle_protocol::openai::EmbeddingValue::from_vector(
-                vec![0.5, -1.25, 2.0],
-                false,
-            ),
-        }],
-        model: "qwen".into(),
-        usage: EmbeddingsUsage {
-            prompt_tokens: 2,
-            total_tokens: 2,
-        },
-    };
+    let vectors = vec![vec![0.5, -1.25, 2.0]];
+    let response = float_embeddings_response("qwen", vectors.clone(), 2);
     let parsed: CreateEmbeddingResponse =
         serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
     assert_eq!(parsed.data[0].embedding, vec![0.5, -1.25, 2.0]);
 
-    response.data[0].embedding =
-        bicycle_protocol::openai::EmbeddingValue::from_vector(vec![0.5, -1.25, 2.0], true);
+    let response = base64_embeddings_response("qwen", vectors, 2);
     let parsed: CreateBase64EmbeddingResponse =
         serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
     let decoded = base64::Engine::decode(
@@ -220,8 +232,10 @@ fn embeddings_round_trip_with_async_openai() {
     )
     .unwrap();
     let floats: Vec<f32> = decoded
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
         .collect();
     assert_eq!(floats, vec![0.5, -1.25, 2.0]);
 }

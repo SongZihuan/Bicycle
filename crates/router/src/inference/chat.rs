@@ -16,7 +16,7 @@ use crate::{
     conversations::store::{MessageMeta, MessageStatus, SessionStore},
 };
 use bicycle_protocol::{
-    openai::{FinishReason as OpenAiFinish, Stop, Usage},
+    openai::{self, FinishReason as OpenAiFinish, Stop, Usage},
     v1::{
         BusyPolicy, ChatMessage, ErrorCode, FinishReason, GenerateRequest, RequestError,
         SamplingParams, SwitchPhase, SwitchRequest, gen_event, router_message, worker_message,
@@ -584,10 +584,7 @@ pub async fn next_event(generation: &mut Generation, timeout: Duration) -> PumpE
                 Some(gen_event::Event::Token(token)) => return PumpEvent::Token(token.text),
                 Some(gen_event::Event::Finished(stats)) => {
                     return PumpEvent::Finished {
-                        usage: bicycle_protocol::openai::Usage::new(
-                            stats.prompt_tokens,
-                            stats.completion_tokens,
-                        ),
+                        usage: openai::usage(stats.prompt_tokens, stats.completion_tokens),
                         finish: finish_reason(stats.finish_reason),
                     };
                 }
@@ -725,8 +722,8 @@ impl TurnRecorder {
         let meta = MessageMeta {
             model_id: Some(self.model.clone()),
             device_id: Some(self.device_id.clone()),
-            prompt_tokens: usage.map(|u| u.prompt_tokens),
-            completion_tokens: usage.map(|u| u.completion_tokens),
+            prompt_tokens: usage.as_ref().map(|u| u.prompt_tokens),
+            completion_tokens: usage.as_ref().map(|u| u.completion_tokens),
             finish_reason: Some(finish_reason.to_owned()),
             error: error.map(str::to_owned),
         };
@@ -812,7 +809,7 @@ pub async fn aggregate(
     };
 
     if let Some(stop) = stop
-        && let Some(index) = stop.find(&text)
+        && let Some(index) = openai::stop_find(stop, &text)
     {
         text.truncate(index);
         finish = OpenAiFinish::Stop;
