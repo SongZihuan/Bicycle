@@ -130,7 +130,7 @@ impl KbStore {
     }
 
     async fn from_pool(pool: SqlitePool) -> KbResult<Self> {
-        db::KB_MIGRATOR.run(&pool).await?;
+        db::migrate(&pool).await?;
         Ok(Self {
             pool,
             last_ms: AtomicI64::new(now_unix_ms()),
@@ -406,7 +406,7 @@ pub type SharedKbStore = Arc<KbStore>;
 mod tests {
     use super::EXACT_PHRASE_BONUS;
     use super::*;
-    use crate::kb::score::normalize;
+    use crate::score::normalize;
 
     #[tokio::test]
     async fn documents_are_stored_and_ranked() {

@@ -330,6 +330,7 @@ bicycle/
 ├── crates/
 │   ├── protocol/          # protobuf、OpenAI/Anthropic wire 类型、TLS 与配对协议
 │   ├── llm/               # 独立 LLM/agent core（lib）+ bicycle-llm（bin）
+│   ├── kb/                # 独立知识库 core（分块、SQLite 向量/BM25 混合检索、带引用 RAG 编排）
 │   ├── router/            # PC 端（bicycle-router）：领域服务 + HTTP 适配层
 │   │   └── src/
 │   │       ├── state.rs   # 共享 AppState（HTTP 组合根注入，提供各领域 Context）
@@ -337,7 +338,7 @@ bicycle/
 │   │       ├── control/   # 控制面领域：access/（配对、API Key）、agents/（Agent 档案）、models/（仓库、下载）、nodes/（发现、注册、worker_link、调度）
 │   │       ├── inference/ # 推理领域：InferenceContext、放置与流式 pump（chat.rs）、embeddings.rs、SLM 路由、GBNF、tools.rs
 │   │       ├── conversations/ # 会话领域：store.rs（SQLite）+ service.rs（ConversationContext、轮次编排）
-│   │       ├── kb/        # 知识库领域：store.rs（向量/分块）+ service.rs（KbContext、检索与 RAG 编排）
+│   │       ├── inference/kb.rs # 知识库模型宿主桥（KbHost → 路由 worker 调度/嵌入/生成）
 │   │       └── api/       # 薄传输适配层：v1/、control/、public.rs + auth.rs / errors.rs / sse.rs
 │   ├── worker-core/       # 手机端 Rust：同步、存储、状态机、队列、KV
 │   ├── worker-llama/      # LlamaEngine：llama.cpp 的 Engine 实现

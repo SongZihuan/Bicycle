@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/protocol",
     "crates/llm",
+    "crates/kb",
     "crates/router",
     "crates/worker-core",
     "crates/worker-llama",
@@ -30,6 +31,7 @@ hex = "0.4.3"
 jiff = "1"
 bicycle-protocol = { path = "crates/protocol" }
 bicycle-llm = { path = "crates/llm" }
+bicycle-kb = { path = "crates/kb" }
 bicycle-router = { path = "crates/router" }
 mdns-sd = "0.23"
 rand = "0.9"

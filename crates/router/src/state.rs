@@ -18,7 +18,6 @@ use crate::{
     control::worker_link::ConnectionManager,
     conversations::{service::ConversationContext, service::SessionRuntimes, store::SessionStore},
     inference::InferenceContext,
-    kb::{KbStore, service::KbContext},
 };
 
 /// Shared router state.
@@ -38,7 +37,7 @@ pub struct AppState {
     /// Durable chat history.
     pub sessions: Arc<SessionStore>,
     /// Document collections, chunks and embeddings for the RAG assistant.
-    pub kb: Arc<KbStore>,
+    pub kb: Arc<bicycle_kb::KbStore>,
     /// One single-flight lock per session (a phone has a single KV slot).
     pub runtimes: SessionRuntimes,
     /// Model transfer queue and progress feed.
@@ -51,9 +50,9 @@ impl AppState {
         InferenceContext::from(self)
     }
 
-    /// Knowledge base service dependencies (`kb::service::*`).
-    pub fn kb_context(&self) -> KbContext {
-        KbContext::from(self)
+    /// Knowledge base service dependencies (`bicycle_kb::service::*`).
+    pub fn kb_context(&self) -> bicycle_kb::service::KbContext<crate::inference::kb::RouterKbHost> {
+        crate::inference::kb::context_from_state(self)
     }
 
     /// Conversation turn dependencies (`conversations::service::*`).
@@ -91,18 +90,6 @@ impl From<&AppState> for ConversationContext {
             config: state.config.clone(),
             repo: state.repo.clone(),
             sessions: state.sessions.clone(),
-            runtimes: state.runtimes.clone(),
-            inference: InferenceContext::from(state),
-        }
-    }
-}
-
-impl From<&AppState> for KbContext {
-    fn from(state: &AppState) -> Self {
-        Self {
-            config: state.config.clone(),
-            kb: state.kb.clone(),
-            repo: state.repo.clone(),
             runtimes: state.runtimes.clone(),
             inference: InferenceContext::from(state),
         }

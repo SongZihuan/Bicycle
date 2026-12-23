@@ -9,6 +9,10 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use bicycle_kb::{
+    KbError,
+    service::{KbServiceError, KbUpstreamError},
+};
 use bicycle_protocol::{openai::ErrorResponse, v1::ErrorCode};
 use serde::Serialize;
 
@@ -23,7 +27,6 @@ use crate::{
         chat::{AggregateError, ChatError},
         embeddings::EmbedError,
     },
-    kb::{KbError, service::KbServiceError},
     workspace::WorkspaceError,
 };
 
@@ -120,6 +123,20 @@ pub(crate) fn worker_error_body(error_code: i32, message: String) -> ErrorRespon
 }
 
 pub(crate) fn worker_error(error_code: i32, message: String) -> Response {
+    let (status, kind, message, param, code) = worker_error_parts(error_code, message);
+    openai_error(status, kind, message, param, code)
+}
+
+fn worker_error_parts(
+    error_code: i32,
+    message: String,
+) -> (
+    StatusCode,
+    &'static str,
+    String,
+    Option<&'static str>,
+    Option<&'static str>,
+) {
     let (kind, code) = worker_error_code(error_code);
     let status = match ErrorCode::try_from(error_code) {
         Ok(ErrorCode::Unauthorized) => StatusCode::UNAUTHORIZED,
@@ -135,7 +152,7 @@ pub(crate) fn worker_error(error_code: i32, message: String) -> Response {
         ) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    openai_error(status, kind, message, None, Some(code))
+    (status, kind, message, None, Some(code))
 }
 
 /// Shared OpenAI error body for an aggregation failure (used by SSE streams).
@@ -224,74 +241,87 @@ fn internal(err: impl std::fmt::Display) -> Response {
 // ---------------------------------------------------------------------------
 
 /// Placement/generation failure on the OpenAI surface.
+pub(crate) fn chat_error_parts(
+    err: ChatError,
+) -> (
+    StatusCode,
+    &'static str,
+    String,
+    Option<&'static str>,
+    Option<&'static str>,
+) {
+    match err {
+        ChatError::Worker { code, message } => worker_error_parts(code, message),
+        ChatError::Route(RouteError::NoWorkerForModel(model)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            format!("No worker is online with model `{model}`."),
+            None,
+            Some("no_worker"),
+        ),
+        ChatError::Route(RouteError::AllWorkersUnhealthy(model)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            format!("Workers for `{model}` are not accepting requests (battery/thermal)."),
+            None,
+            Some("worker_unhealthy"),
+        ),
+        ChatError::Route(RouteError::AllWorkersBusy(model)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            format!("Workers for `{model}` are busy switching models."),
+            None,
+            Some("worker_busy"),
+        ),
+        ChatError::Link(LinkError::Offline(device)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            format!("Worker {device:?} is not connected."),
+            None,
+            Some("worker_unavailable"),
+        ),
+        ChatError::Link(LinkError::Busy(device)) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            format!("Worker {device:?} cannot accept more requests right now."),
+            None,
+            Some("worker_busy"),
+        ),
+        ChatError::Load(message) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            message,
+            None,
+            Some("model_load_failed"),
+        ),
+        ChatError::LoadTimeout => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+            "Loading the model on the worker timed out.".to_owned(),
+            None,
+            Some("model_load_timeout"),
+        ),
+        ChatError::Timeout => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+            "The worker did not answer in time.".to_owned(),
+            None,
+            Some("worker_timeout"),
+        ),
+        ChatError::Disconnected => (
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "The worker connection closed.".to_owned(),
+            None,
+            Some("worker_disconnected"),
+        ),
+    }
+}
+
 impl IntoResponse for ChatError {
     fn into_response(self) -> Response {
-        match self {
-            ChatError::Worker { code, message } => worker_error(code, message),
-            ChatError::Route(RouteError::NoWorkerForModel(model)) => openai_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "service_unavailable",
-                format!("No worker is online with model `{model}`."),
-                None,
-                Some("no_worker"),
-            ),
-            ChatError::Route(RouteError::AllWorkersUnhealthy(model)) => openai_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "service_unavailable",
-                format!("Workers for `{model}` are not accepting requests (battery/thermal)."),
-                None,
-                Some("worker_unhealthy"),
-            ),
-            ChatError::Route(RouteError::AllWorkersBusy(model)) => openai_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "service_unavailable",
-                format!("Workers for `{model}` are busy switching models."),
-                None,
-                Some("worker_busy"),
-            ),
-            ChatError::Link(LinkError::Offline(device)) => openai_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "service_unavailable",
-                format!("Worker {device:?} is not connected."),
-                None,
-                Some("worker_unavailable"),
-            ),
-            ChatError::Link(LinkError::Busy(device)) => openai_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                format!("Worker {device:?} cannot accept more requests right now."),
-                None,
-                Some("worker_busy"),
-            ),
-            ChatError::Load(message) => openai_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "service_unavailable",
-                message,
-                None,
-                Some("model_load_failed"),
-            ),
-            ChatError::LoadTimeout => openai_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "timeout",
-                "Loading the model on the worker timed out.",
-                None,
-                Some("model_load_timeout"),
-            ),
-            ChatError::Timeout => openai_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "timeout",
-                "The worker did not answer in time.",
-                None,
-                Some("worker_timeout"),
-            ),
-            ChatError::Disconnected => openai_error(
-                StatusCode::BAD_GATEWAY,
-                "server_error",
-                "The worker connection closed.",
-                None,
-                Some("worker_disconnected"),
-            ),
-        }
+        let (status, kind, message, param, code) = chat_error_parts(self);
+        openai_error(status, kind, message, param, code)
     }
 }
 
@@ -332,24 +362,22 @@ impl IntoResponse for DownloadError {
     }
 }
 
-impl IntoResponse for KbError {
-    fn into_response(self) -> Response {
-        match self {
-            KbError::CollectionNotFound(id) => control_error(
-                StatusCode::NOT_FOUND,
-                format!("collection {id:?} not found"),
-            ),
-            KbError::DocumentNotFound(id) => {
-                control_error(StatusCode::NOT_FOUND, format!("document {id:?} not found"))
-            }
-            KbError::DimensionMismatch { expected, got } => control_error(
-                StatusCode::BAD_REQUEST,
-                format!("embedding dimension mismatch: expected {expected}, got {got}"),
-            ),
-            KbError::Db(err) => internal(err),
-            KbError::Migrate(err) => internal(err),
-            KbError::Io(err) => internal(err),
+pub(crate) fn kb_error_into_response(err: KbError) -> Response {
+    match err {
+        KbError::CollectionNotFound(id) => control_error(
+            StatusCode::NOT_FOUND,
+            format!("collection {id:?} not found"),
+        ),
+        KbError::DocumentNotFound(id) => {
+            control_error(StatusCode::NOT_FOUND, format!("document {id:?} not found"))
         }
+        KbError::DimensionMismatch { expected, got } => control_error(
+            StatusCode::BAD_REQUEST,
+            format!("embedding dimension mismatch: expected {expected}, got {got}"),
+        ),
+        KbError::Db(err) => internal(err),
+        KbError::Migrate(err) => internal(err),
+        KbError::Io(err) => internal(err),
     }
 }
 
@@ -422,88 +450,97 @@ fn control_chat_error(err: ChatError) -> Response {
 /// Both `/v1/kb/query` and `/control/kb/query` historically returned the
 /// OpenAI-shaped query errors; control management endpoints return
 /// `ControlError` for validation and the chat mapping for worker embeds.
-impl IntoResponse for KbServiceError {
-    fn into_response(self) -> Response {
-        match self {
-            KbServiceError::InvalidInput {
+pub(crate) fn kb_service_error_into_response(err: KbServiceError) -> Response {
+    match err {
+        KbServiceError::InvalidInput {
+            message,
+            param,
+            code,
+        } => match (param, code) {
+            (None, None) => control_error(StatusCode::BAD_REQUEST, message),
+            (param, code) => openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
                 message,
                 param,
                 code,
-            } => match (param, code) {
-                (None, None) => control_error(StatusCode::BAD_REQUEST, message),
-                (param, code) => openai_error(
-                    StatusCode::BAD_REQUEST,
+            ),
+        },
+        KbServiceError::ModelNotFound { model, openai } => {
+            let message = format!("The model `{model}` does not exist.");
+            if openai {
+                openai_error(
+                    StatusCode::NOT_FOUND,
                     "invalid_request_error",
                     message,
-                    param,
-                    code,
-                ),
-            },
-            KbServiceError::ModelNotFound { model, openai } => {
-                let message = format!("The model `{model}` does not exist.");
-                if openai {
-                    openai_error(
-                        StatusCode::NOT_FOUND,
-                        "invalid_request_error",
-                        message,
-                        Some("model"),
-                        Some("model_not_found"),
-                    )
-                } else {
-                    control_error(StatusCode::NOT_FOUND, message)
-                }
+                    Some("model"),
+                    Some("model_not_found"),
+                )
+            } else {
+                control_error(StatusCode::NOT_FOUND, message)
             }
-            KbServiceError::CollectionNotFound { message, openai } => {
-                if openai {
-                    openai_error(
-                        StatusCode::NOT_FOUND,
-                        "invalid_request_error",
-                        message,
-                        Some("collection_id"),
-                        Some("collection_not_found"),
-                    )
-                } else {
-                    control_error(StatusCode::NOT_FOUND, message)
-                }
-            }
-            KbServiceError::Kb(err) => err.into_response(),
-            KbServiceError::Chat(err) => err.into_response(),
-            KbServiceError::Embed(err) => err.into_response(),
-            KbServiceError::SessionBusy => openai_error(
-                StatusCode::CONFLICT,
-                "invalid_request_error",
-                "Another knowledge base query is already running for this collection.",
-                None,
-                Some("session_busy"),
-            ),
-            KbServiceError::WorkerFailed { code, message } => openai_error(
-                StatusCode::BAD_GATEWAY,
-                "server_error",
-                format!("worker error ({code}): {message}"),
-                None,
-                Some("worker_error"),
-            ),
-            KbServiceError::Timeout => openai_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "server_error",
-                "The worker did not answer in time.",
-                None,
-                Some("worker_timeout"),
-            ),
-            KbServiceError::Disconnected => openai_error(
-                StatusCode::BAD_GATEWAY,
-                "server_error",
-                "The worker connection closed.",
-                None,
-                Some("worker_disconnected"),
-            ),
         }
+        KbServiceError::CollectionNotFound { message, openai } => {
+            if openai {
+                openai_error(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    message,
+                    Some("collection_id"),
+                    Some("collection_not_found"),
+                )
+            } else {
+                control_error(StatusCode::NOT_FOUND, message)
+            }
+        }
+        KbServiceError::Kb(err) => kb_error_into_response(err),
+        KbServiceError::Upstream(KbUpstreamError {
+            status,
+            kind,
+            message,
+            param,
+            code,
+        }) => openai_error(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            &kind,
+            message,
+            param.as_deref(),
+            code.as_deref(),
+        ),
+        KbServiceError::SessionBusy => openai_error(
+            StatusCode::CONFLICT,
+            "invalid_request_error",
+            "Another knowledge base query is already running for this collection.",
+            None,
+            Some("session_busy"),
+        ),
+        KbServiceError::WorkerFailed { code, message } => openai_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            format!("worker error ({code}): {message}"),
+            None,
+            Some("worker_error"),
+        ),
+        KbServiceError::Timeout => openai_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "server_error",
+            "The worker did not answer in time.",
+            None,
+            Some("worker_timeout"),
+        ),
+        KbServiceError::Disconnected => openai_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "The worker connection closed.",
+            None,
+            Some("worker_disconnected"),
+        ),
     }
 }
 
 /// Compatibility wrapper returning `Response` for handlers not using `Result`.
 pub fn kb_service_error_response(err: KbServiceError) -> Response {
-    err.into_response()
+    kb_service_error_into_response(err)
 }
 
 /// Compatibility wrappers for handlers returning `Response`.
@@ -620,8 +657,8 @@ impl IntoResponse for RouterError {
             },
             Self::Download(err) => err.into_response(),
             Self::Link(err) => err.into_response(),
-            Self::Kb(err) => err.into_response(),
-            Self::KbService(err) => err.into_response(),
+            Self::Kb(err) => kb_error_into_response(err),
+            Self::KbService(err) => kb_service_error_into_response(err),
             Self::ApiKey(err) => err.into_response(),
             Self::SendMessage(err) => err.into_response(),
             Self::Session(err) => internal(err),

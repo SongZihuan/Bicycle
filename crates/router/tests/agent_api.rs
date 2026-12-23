@@ -97,7 +97,7 @@ async fn agent_profiles_crud_validation_and_session_binding() {
         pairing,
         api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: sessions.clone(),
-        kb: Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        kb: Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });

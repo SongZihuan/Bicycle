@@ -17,6 +17,7 @@ anyhow = { workspace = true }
 axum = { workspace = true }
 axum-extra = { workspace = true }
 bicycle-protocol = { workspace = true }
+bicycle-kb = { workspace = true }
 bicycle-llm = { workspace = true, features = ["store"] }
 bicycle-worker-core = { path = "../worker-core", optional = true }
 bicycle-worker-llama = { path = "../worker-llama", optional = true }

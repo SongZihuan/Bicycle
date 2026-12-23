@@ -98,7 +98,7 @@ async fn sessions_crud_pagination_and_auth() {
         pairing,
         api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: sessions.clone(),
-        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });

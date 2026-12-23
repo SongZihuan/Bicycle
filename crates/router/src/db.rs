@@ -10,8 +10,6 @@ use sqlx::{
 
 /// Migrations for `sessions.db` (chat history and tool audit log).
 pub(crate) static SESSIONS_MIGRATOR: Migrator = sqlx::migrate!("./migrations/app");
-/// Migrations for `kb.db` (knowledge base).
-pub(crate) static KB_MIGRATOR: Migrator = sqlx::migrate!("./migrations/kb");
 
 /// File-backed pool with the project's standard pragmas (WAL, foreign keys,
 /// normal sync, 5 s busy timeout).

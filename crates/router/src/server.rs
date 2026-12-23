@@ -202,7 +202,7 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
             .context("open session history")?,
     );
     let kb = Arc::new(
-        crate::kb::KbStore::open(config.data_dir.join(crate::kb::DB_FILE))
+        bicycle_kb::KbStore::open(config.data_dir.join(bicycle_kb::DB_FILE))
             .await
             .context("open knowledge base")?,
     );

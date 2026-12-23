@@ -6,7 +6,7 @@
 //!   discovery, registry, worker links and scheduling (`nodes`).
 //! - [`inference`]: model placement, generation streaming, embeddings and routing policy.
 //! - [`conversations`]: durable chat history and turn services.
-//! - [`kb`]: document chunk storage, vector retrieval and RAG services.
+//! - [`bicycle_kb`] (external crate): document chunk storage, vector retrieval and RAG services.
 //! - [`workspace`]: sandboxed file access shared with `bicycle-llm`.
 //! - [`api`]: HTTP transport adapters (`/v1`, `/control`, model file server).
 //!
@@ -23,7 +23,6 @@ pub mod conversations;
 pub(crate) mod db;
 pub mod http;
 pub mod inference;
-pub mod kb;
 pub mod logging;
 pub(crate) mod logos;
 pub(crate) mod private_file;

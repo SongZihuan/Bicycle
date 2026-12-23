@@ -4,6 +4,7 @@
 pub mod chat;
 pub mod embeddings;
 pub mod grammar;
+pub mod kb;
 pub mod routing;
 pub mod tools;
 

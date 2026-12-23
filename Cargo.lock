@@ -413,6 +413,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bicycle-kb"
+version = "0.1.0"
+dependencies = [
+ "bicycle-protocol",
+ "serde",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "bicycle-llama-sys"
 version = "0.1.0"
 dependencies = [
@@ -473,6 +485,7 @@ dependencies = [
  "async-openai",
  "axum",
  "axum-extra",
+ "bicycle-kb",
  "bicycle-llm",
  "bicycle-protocol",
  "bicycle-worker-core",

@@ -1,7 +1,7 @@
 # 私有知识库助手（KB Assistant）
 
 > 状态：MVP 已在路由端落地（入库 / 检索 / 带引用的回答）；工具调用、桌面 UI 与评测为下一步。
-> 相关代码：`crates/router/src/kb.rs`、`crates/router/src/kb_api.rs`、`crates/router/tests/kb_e2e.rs`、`examples/kb_assistant.py`。
+> 相关代码：独立 crate `crates/kb`（`bicycle-kb`：chunk / store / service），路由 HTTP 适配层 `crates/router/src/api/control/kb.rs`、`crates/router/src/api/v1/kb.rs`，模型宿主桥 `crates/router/src/inference/kb.rs`，测试 `crates/router/tests/kb_e2e.rs`。
 
 ## 1. 定位
 

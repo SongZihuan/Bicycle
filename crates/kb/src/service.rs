@@ -1,44 +1,121 @@
 //! Knowledge base ingestion, retrieval and RAG orchestration (domain layer).
 //!
-//! These functions embed texts on the worker pool, query [`KbStore`] and run
+//! These functions embed texts through [`KbHost`], query [`KbStore`] and run
 //! the cited-answer generation, returning plain domain types and errors. HTTP
-//! status codes and JSON error envelopes are left to `api::errors`.
+//! status codes and JSON error envelopes are left to the embedder's HTTP layer.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
 use bicycle_protocol::{
     openai::Usage,
-    v1::{ChatMessage, EmbedRequest, GenerateRequest, SamplingParams},
+    v1::{ChatMessage, SamplingParams},
 };
 use serde::{Deserialize, Serialize};
 
-use std::sync::Arc;
-
 use crate::{
-    config::RouterConfig,
-    control::repo::ModelRepository,
-    conversations::service::SessionRuntimes,
-    inference::{
-        InferenceContext,
-        chat::{self, ChatError, PumpEvent},
-        embeddings::{EmbedError, dispatch_embed},
-        routing,
-    },
-    kb::KbStore,
-    kb::{
-        DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP, chunk_text, normalize,
-        store::{DEFAULT_TOP_K, KbChunkHit, KbCollection, KbDocument, KbError, MAX_TOP_K},
-    },
+    DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP, chunk_text, normalize,
+    store::{DEFAULT_TOP_K, KbChunkHit, KbCollection, KbDocument, KbError, KbStore, MAX_TOP_K},
 };
+
+/// Default sampling and timeout settings for RAG generation.
+#[derive(Debug, Clone)]
+pub struct KbServiceConfig {
+    pub default_max_tokens: u32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub repeat_penalty: f32,
+    pub ttft_timeout: Duration,
+    pub token_timeout: Duration,
+    /// Model name that triggers host-side routing (`"auto"` on Bicycle).
+    pub auto_model: String,
+}
+
+/// Model and preferred device chosen by host-side routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KbRouteDecision {
+    pub model: String,
+    pub device: Option<String>,
+}
+
+/// OpenAI-shaped error returned by the model host, without HTTP dependencies.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct KbUpstreamError {
+    pub status: u16,
+    pub kind: String,
+    pub message: String,
+    pub param: Option<String>,
+    pub code: Option<String>,
+}
+
+/// Events observed while pumping a worker's generation stream.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KbPumpEvent {
+    Started { prompt_tokens: u32 },
+    Token(String),
+    Finished { usage: Usage },
+    Failed { code: i32, message: String },
+    Timeout,
+    Disconnected,
+}
+
+/// A running generation whose next meaningful event can be awaited.
+#[allow(async_fn_in_trait)]
+pub trait KbGeneration: Send {
+    /// Read the next token/lifecycle event within `timeout`.
+    async fn next_event(&mut self, timeout: Duration) -> KbPumpEvent;
+}
+
+/// Failure of host-side `"auto"` model routing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct KbRouteError(pub String);
+
+/// Model capabilities the knowledge base needs from its embedder (e.g. router).
+pub trait KbHost: Send + Sync {
+    type Generation: KbGeneration;
+    /// Lock guard keeping a KB session single-flight until dropped.
+    type SessionGuard: Send;
+
+    /// Whether `model` is present in the model catalog.
+    fn has_model(&self, model: &str) -> bool;
+
+    /// Route `auto_model` to a concrete model.
+    fn resolve_auto(
+        &self,
+        query: &str,
+    ) -> impl Future<Output = Result<Option<KbRouteDecision>, KbRouteError>> + Send;
+
+    /// Try to take the session's single-flight lock (`None` if already held).
+    fn try_lock_session(
+        &self,
+        session_id: &str,
+    ) -> impl Future<Output = Option<Self::SessionGuard>> + Send;
+
+    /// Embed a batch of texts on whichever worker runs `model`, in input order.
+    fn embed(
+        &self,
+        model: &str,
+        inputs: Vec<String>,
+    ) -> impl Future<Output = Result<Vec<Vec<f32>>, KbUpstreamError>> + Send;
+
+    /// Place a chat request on a worker and return its generation stream.
+    fn start_chat(
+        &self,
+        session_id: &str,
+        model: &str,
+        messages: Vec<ChatMessage>,
+        sampling: SamplingParams,
+        preferred_device: Option<String>,
+    ) -> impl Future<Output = Result<Self::Generation, KbUpstreamError>> + Send;
+}
 
 /// Dependencies for KB ingestion, retrieval and RAG query execution.
 #[derive(Clone)]
-pub struct KbContext {
-    pub config: Arc<RouterConfig>,
+pub struct KbContext<H: KbHost> {
+    pub config: KbServiceConfig,
     pub kb: Arc<KbStore>,
-    pub repo: Arc<ModelRepository>,
-    pub runtimes: SessionRuntimes,
-    pub inference: InferenceContext,
+    pub host: Arc<H>,
 }
 
 // ============================================================================
@@ -137,9 +214,7 @@ pub enum KbServiceError {
     #[error(transparent)]
     Kb(#[from] KbError),
     #[error(transparent)]
-    Chat(#[from] ChatError),
-    #[error(transparent)]
-    Embed(#[from] EmbedError),
+    Upstream(#[from] KbUpstreamError),
     #[error("Another knowledge base query is already running for this collection.")]
     SessionBusy,
     #[error("worker error ({code}): {message}")]
@@ -159,7 +234,10 @@ fn bad_input(message: impl Into<String>) -> KbServiceError {
 }
 
 /// Fetch a collection or fail with a domain 404 (`/control` wording).
-async fn require_collection(ctx: &KbContext, id: &str) -> Result<KbCollection, KbServiceError> {
+async fn require_collection<H: KbHost>(
+    ctx: &KbContext<H>,
+    id: &str,
+) -> Result<KbCollection, KbServiceError> {
     ctx.kb
         .get_collection(id)
         .await?
@@ -170,24 +248,13 @@ async fn require_collection(ctx: &KbContext, id: &str) -> Result<KbCollection, K
 }
 
 /// Embed a batch on whichever worker runs `model`, in input order.
-async fn embed_inputs(
-    ctx: &KbContext,
-    model: &str,
-    inputs: Vec<String>,
-) -> Result<Vec<Vec<f32>>, KbServiceError> {
-    let request = EmbedRequest {
-        model_id: model.to_owned(),
-        inputs,
-    };
-    let response = dispatch_embed(&ctx.inference, &request).await?;
-    let mut frames = response.embeddings;
-    frames.sort_by_key(|frame| frame.index);
-    Ok(frames.into_iter().map(|frame| frame.vector).collect())
-}
-
 /// Embed one text on whichever worker runs `model`.
-async fn embed_one(ctx: &KbContext, model: &str, text: &str) -> Result<Vec<f32>, KbServiceError> {
-    let mut vectors = embed_inputs(ctx, model, vec![text.to_owned()]).await?;
+async fn embed_one<H: KbHost>(
+    ctx: &KbContext<H>,
+    model: &str,
+    text: &str,
+) -> Result<Vec<f32>, KbServiceError> {
+    let mut vectors = ctx.host.embed(model, vec![text.to_owned()]).await?;
     if vectors.is_empty() {
         return Err(KbServiceError::WorkerFailed {
             code: 0,
@@ -199,9 +266,9 @@ async fn embed_one(ctx: &KbContext, model: &str, text: &str) -> Result<Vec<f32>,
 
 /// Embed `query` with the collection's embedding model and rank its chunks.
 ///
-/// Pure retrieval shared by the search preview, RAG query and `kb_search` tool.
-pub async fn retrieve(
-    ctx: &KbContext,
+/// Pure retrieval shared by the search preview and RAG query.
+pub async fn retrieve<H: KbHost>(
+    ctx: &KbContext<H>,
     collection: &KbCollection,
     query: &str,
     top_k: usize,
@@ -213,15 +280,15 @@ pub async fn retrieve(
 }
 
 /// Validate and create a collection.
-pub async fn create_collection(
-    ctx: &KbContext,
+pub async fn create_collection<H: KbHost>(
+    ctx: &KbContext<H>,
     name: &str,
     embedding_model: &str,
 ) -> Result<KbCollection, KbServiceError> {
     if name.trim().is_empty() || embedding_model.trim().is_empty() {
         return Err(bad_input("`name` and `embedding_model` must not be empty"));
     }
-    if ctx.repo.get(embedding_model).is_none() {
+    if !ctx.host.has_model(embedding_model) {
         return Err(KbServiceError::ModelNotFound {
             model: embedding_model.to_owned(),
             openai: false,
@@ -234,8 +301,8 @@ pub async fn create_collection(
 }
 
 /// Chunk, embed and store a document in a collection.
-pub async fn add_document(
-    ctx: &KbContext,
+pub async fn add_document<H: KbHost>(
+    ctx: &KbContext<H>,
     collection_id: &str,
     name: &str,
     content: &str,
@@ -248,7 +315,10 @@ pub async fn add_document(
     if texts.is_empty() {
         return Err(bad_input("no text to ingest"));
     }
-    let vectors = embed_inputs(ctx, &collection.embedding_model, texts.clone()).await?;
+    let vectors = ctx
+        .host
+        .embed(&collection.embedding_model, texts.clone())
+        .await?;
     let chunks: Vec<(String, Vec<f32>)> = texts
         .into_iter()
         .zip(vectors)
@@ -264,8 +334,8 @@ pub async fn add_document(
 }
 
 /// Retrieval-only preview for the console UI.
-pub async fn search(
-    ctx: &KbContext,
+pub async fn search<H: KbHost>(
+    ctx: &KbContext<H>,
     collection_id: &str,
     query: &str,
     top_k: Option<usize>,
@@ -279,23 +349,15 @@ pub async fn search(
 }
 
 /// Retrieve context from a collection and generate an answer with citations.
-pub async fn query(
-    ctx: &KbContext,
+pub async fn query<H: KbHost>(
+    ctx: &KbContext<H>,
     mut req: KbQueryRequest,
 ) -> Result<KbQueryResponse, KbServiceError> {
     // `"model": "auto"` runs the routing policy before model validation.
     let mut preferred_device = None;
-    if req.model == routing::AUTO_MODEL {
-        match routing::resolve(&ctx.inference, &req.query, &req.model).await {
+    if req.model == ctx.config.auto_model {
+        match ctx.host.resolve_auto(&req.query).await {
             Ok(Some(decision)) => {
-                tracing::info!(
-                    target: "bicycle::routing",
-                    intent = %decision.intent,
-                    model = %decision.model,
-                    classifier = decision.classifier,
-                    classifier_ms = decision.classifier_ms,
-                    "routed KB query"
-                );
                 req.model = decision.model;
                 preferred_device = decision.device;
             }
@@ -309,7 +371,7 @@ pub async fn query(
             }
         }
     }
-    if ctx.repo.get(&req.model).is_none() {
+    if !ctx.host.has_model(&req.model) {
         return Err(KbServiceError::ModelNotFound {
             model: req.model.clone(),
             openai: true,
@@ -344,54 +406,49 @@ pub async fn query(
 
     // A phone has a single KV slot: one query at a time per collection.
     let session_id = format!("kb-query-{}", collection.id);
-    let Some(_session_guard) = ctx.runtimes.try_lock(&session_id).await else {
+    let Some(_session_guard) = ctx.host.try_lock_session(&session_id).await else {
         return Err(KbServiceError::SessionBusy);
     };
 
-    let worker_request = GenerateRequest {
-        session_id: session_id.clone(),
-        model_id: req.model.clone(),
-        messages: rag_messages(&req.query, &hits, req.instructions.as_deref()),
-        sampling: Some(SamplingParams {
-            temperature: req.temperature.unwrap_or(0.2),
-            top_p: ctx.config.api.sampling.top_p,
-            top_k: ctx.config.api.sampling.top_k,
-            repeat_penalty: ctx.config.api.sampling.repeat_penalty,
-            seed: 0,
-            max_tokens: req
-                .max_tokens
-                .unwrap_or(1024)
-                .min(ctx.config.api.default_max_tokens.max(1)),
-        }),
-        grammar_gbnf: String::new(),
-        chat_template_override: String::new(),
+    let sampling = SamplingParams {
+        temperature: req.temperature.unwrap_or(0.2),
+        top_p: ctx.config.top_p,
+        top_k: ctx.config.top_k,
+        repeat_penalty: ctx.config.repeat_penalty,
+        seed: 0,
+        max_tokens: req
+            .max_tokens
+            .unwrap_or(1024)
+            .min(ctx.config.default_max_tokens.max(1)),
     };
 
-    let dispatched = chat::dispatch_chat_with(
-        &ctx.inference,
-        &session_id,
-        &worker_request,
-        preferred_device.as_deref(),
-    )
-    .await?;
-    let mut generation = dispatched.generation;
+    let mut generation = ctx
+        .host
+        .start_chat(
+            &session_id,
+            &req.model,
+            rag_messages(&req.query, &hits, req.instructions.as_deref()),
+            sampling,
+            preferred_device,
+        )
+        .await?;
 
     let mut answer = String::new();
-    let mut timeout = Duration::from_secs(ctx.config.api.ttft_timeout_secs);
-    let token_timeout = Duration::from_secs(ctx.config.api.token_timeout_secs);
+    let mut timeout = ctx.config.ttft_timeout;
+    let token_timeout = ctx.config.token_timeout;
     let usage = loop {
-        match chat::next_event(&mut generation, timeout).await {
-            PumpEvent::Started { .. } => timeout = token_timeout,
-            PumpEvent::Token(token) => {
+        match generation.next_event(timeout).await {
+            KbPumpEvent::Started { .. } => timeout = token_timeout,
+            KbPumpEvent::Token(token) => {
                 timeout = token_timeout;
                 answer.push_str(&token);
             }
-            PumpEvent::Finished { usage, .. } => break usage,
-            PumpEvent::Failed { code, message } => {
+            KbPumpEvent::Finished { usage } => break usage,
+            KbPumpEvent::Failed { code, message } => {
                 return Err(KbServiceError::WorkerFailed { code, message });
             }
-            PumpEvent::Timeout => return Err(KbServiceError::Timeout),
-            PumpEvent::Disconnected => return Err(KbServiceError::Disconnected),
+            KbPumpEvent::Timeout => return Err(KbServiceError::Timeout),
+            KbPumpEvent::Disconnected => return Err(KbServiceError::Disconnected),
         }
     };
 
@@ -490,10 +547,14 @@ fn cited_indexes(answer: &str) -> BTreeSet<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::cited_indexes;
-    use super::rag_messages;
-    use super::select_citations;
-    use crate::kb::store::KbChunkHit;
+    use super::{cited_indexes, rag_messages, select_citations};
+    use crate::store::KbChunkHit;
+    use crate::store::KbStore;
+    use bicycle_protocol::{
+        openai::Usage,
+        v1::{ChatMessage, SamplingParams},
+    };
+    use std::{sync::Arc, time::Duration};
 
     fn hit(index: i64, name: &str) -> KbChunkHit {
         KbChunkHit {
@@ -519,6 +580,140 @@ mod tests {
         assert_eq!(select_citations("没有标注", &hits).len(), 3);
         // Malformed brackets are ignored.
         assert!(cited_indexes("[abc] [] [1234567890123]").is_empty());
+    }
+
+    struct MockGen {
+        events: std::collections::VecDeque<super::KbPumpEvent>,
+    }
+
+    impl super::KbGeneration for MockGen {
+        async fn next_event(&mut self, _timeout: Duration) -> super::KbPumpEvent {
+            self.events
+                .pop_front()
+                .unwrap_or(super::KbPumpEvent::Timeout)
+        }
+    }
+
+    struct MockHost {
+        lock: Arc<tokio::sync::Mutex<()>>,
+    }
+
+    impl super::KbHost for MockHost {
+        type Generation = MockGen;
+        type SessionGuard = tokio::sync::OwnedMutexGuard<()>;
+
+        fn has_model(&self, model: &str) -> bool {
+            model != "missing-model"
+        }
+
+        async fn resolve_auto(
+            &self,
+            _query: &str,
+        ) -> Result<Option<super::KbRouteDecision>, super::KbRouteError> {
+            Ok(Some(super::KbRouteDecision {
+                model: "chat-model".to_owned(),
+                device: None,
+            }))
+        }
+
+        async fn try_lock_session(&self, _session_id: &str) -> Option<Self::SessionGuard> {
+            self.lock.clone().try_lock_owned().ok()
+        }
+
+        async fn embed(
+            &self,
+            _model: &str,
+            inputs: Vec<String>,
+        ) -> Result<Vec<Vec<f32>>, super::KbUpstreamError> {
+            Ok(inputs.iter().map(|_| vec![1.0, 0.0]).collect())
+        }
+
+        async fn start_chat(
+            &self,
+            _session_id: &str,
+            _model: &str,
+            _messages: Vec<ChatMessage>,
+            _sampling: SamplingParams,
+            _preferred_device: Option<String>,
+        ) -> Result<Self::Generation, super::KbUpstreamError> {
+            Ok(MockGen {
+                events: [
+                    super::KbPumpEvent::Token("关于自行车 [1]".to_owned()),
+                    super::KbPumpEvent::Finished {
+                        usage: Usage::new(10, 5),
+                    },
+                ]
+                .into_iter()
+                .collect(),
+            })
+        }
+    }
+
+    async fn mock_ctx() -> super::KbContext<MockHost> {
+        let store = KbStore::open_in_memory().await.expect("open memory store");
+        super::KbContext {
+            config: super::KbServiceConfig {
+                default_max_tokens: 1024,
+                top_p: 0.9,
+                top_k: 40,
+                repeat_penalty: 1.1,
+                ttft_timeout: Duration::from_secs(5),
+                token_timeout: Duration::from_secs(5),
+                auto_model: "auto".to_owned(),
+            },
+            kb: Arc::new(store),
+            host: Arc::new(MockHost {
+                lock: Arc::new(tokio::sync::Mutex::new(())),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn query_retrieves_and_selects_citations() {
+        let ctx = mock_ctx().await;
+        let collection = super::create_collection(&ctx, "手册", "embed-model")
+            .await
+            .expect("create collection");
+        super::add_document(&ctx, &collection.id, "a.md", "关于自行车的保养说明。")
+            .await
+            .expect("add document");
+
+        // `"auto"` resolves via the host before model validation.
+        let resp = super::query(
+            &ctx,
+            super::KbQueryRequest {
+                model: "auto".to_owned(),
+                collection_id: collection.id.clone(),
+                query: "自行车".to_owned(),
+                top_k: None,
+                max_tokens: None,
+                temperature: None,
+                instructions: None,
+            },
+        )
+        .await
+        .expect("query succeeds");
+        assert_eq!(resp.model, "chat-model");
+        assert_eq!(resp.answer, "关于自行车 [1]");
+        assert_eq!(resp.citations.len(), 1);
+        assert_eq!(resp.citations[0].document_name, "a.md");
+
+        // Unknown models are rejected before touching the store.
+        let err = super::query(
+            &ctx,
+            super::KbQueryRequest {
+                model: "missing-model".to_owned(),
+                collection_id: collection.id,
+                query: "自行车".to_owned(),
+                top_k: None,
+                max_tokens: None,
+                temperature: None,
+                instructions: None,
+            },
+        )
+        .await
+        .expect_err("missing model rejected");
+        assert!(matches!(err, super::KbServiceError::ModelNotFound { .. }));
     }
 
     #[test]

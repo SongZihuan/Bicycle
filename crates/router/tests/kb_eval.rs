@@ -150,7 +150,7 @@ async fn mock_fixture(name: &str) -> Fixture {
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
-        kb: Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        kb: Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
     });
 
     let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

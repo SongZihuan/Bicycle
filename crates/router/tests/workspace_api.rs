@@ -110,7 +110,7 @@ async fn build_test_app(dir: &Path, workspace_roots: Vec<PathBuf>) -> (Router, S
         sessions: Arc::new(SessionStore::open(dir.join("sessions.db")).await.unwrap()),
         runtimes: Default::default(),
         downloads,
-        kb: Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        kb: Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
     });
     (app, token)
 }

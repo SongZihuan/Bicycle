@@ -1,0 +1,15 @@
+[package]
+name = "bicycle-kb"
+description = "Standalone knowledge base core for Bicycle: chunking, SQLite vector/BM25 store and cited RAG orchestration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bicycle-protocol = { workspace = true }
+serde = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing = { workspace = true }

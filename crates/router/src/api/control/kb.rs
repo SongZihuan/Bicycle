@@ -7,15 +7,16 @@ use axum::{
 };
 use axum_extra::extract::Query;
 
+use bicycle_kb::{
+    KbChunk, KbCollection, KbDocument,
+    service::{
+        self, AddDocumentRequest, ChunkQuery, CreateCollectionRequest, KbQueryRequest,
+        KbQueryResponse, SearchRequest, SearchResponse,
+    },
+};
+
 use crate::{
     api::{RouterError, auth::authorize},
-    kb::{
-        KbChunk, KbCollection, KbDocument,
-        service::{
-            self, AddDocumentRequest, ChunkQuery, CreateCollectionRequest, KbQueryRequest,
-            KbQueryResponse, SearchRequest, SearchResponse,
-        },
-    },
     state::AppState,
 };
 
