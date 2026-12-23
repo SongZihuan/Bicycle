@@ -10,8 +10,12 @@
 
 use crate::{KvCacheType, ModelLoadMode};
 
-/// Smallest context worth creating: below this most chat prompts overflow.
-pub const MIN_CTX: u32 = 512;
+/// Smallest context auto-tuning (and OOM retries) may shrink to. 4096 matches
+/// the smallest context preset in the Android tuning UI and leaves room for a
+/// tool protocol prompt plus several tool rounds. Explicit user requests below
+/// this (e.g. 512-token embedding models) are still honored via `context_target`
+/// and the OOM `retry_floor`.
+pub const MIN_CTX: u32 = 4096;
 
 /// Upper bound for the logical batch (prompt chunks are split to fit).
 const MAX_BATCH: u32 = 2048;
@@ -137,7 +141,7 @@ pub fn memory_budget(available_bytes: u64) -> u64 {
 }
 
 fn context_target(requested: u32, n_ctx_train: u32) -> u32 {
-    let requested = requested.max(MIN_CTX);
+    let requested = requested.max(1);
     if n_ctx_train >= MIN_CTX {
         requested.min(n_ctx_train)
     } else {
@@ -307,6 +311,20 @@ mod tests {
 
         assert_eq!(plan.n_ctx, 1024);
         assert_eq!(plan.kv_type, KvCacheType::Q8_0);
+    }
+
+    #[test]
+    fn auto_shrink_never_drops_below_4k() {
+        assert_eq!(MIN_CTX, 4096);
+        // A 7B model on a tight 5GB budget cannot hold 8192 Q8 KV; the floor
+        // is 4096 rather than an unusable tiny window.
+        let tight = plan(8192, llama_7b(), 5 * GIB, false);
+        assert_eq!(tight.n_ctx, 4096);
+        // Mid-range budgets that fit e.g. 6144 tokens keep the larger size.
+        for avail in [6, 7, 8] {
+            let plan = plan(8192, stories_3b(), avail * GIB, false);
+            assert!(plan.n_ctx >= 4096, "avail {avail} GiB -> {}", plan.n_ctx);
+        }
     }
 
     #[test]

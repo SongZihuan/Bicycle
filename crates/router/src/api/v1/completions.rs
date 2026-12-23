@@ -15,9 +15,10 @@ use axum::{
 };
 use bicycle_protocol::{
     openai::{
-        CompletionsRequest, FinishReason as OpenAiFinish, SSE_DONE, Stop, Usage, completion_choice,
-        completion_chunk_finish, completion_chunk_text, completion_chunk_usage,
-        completion_response, finish_reason_name, prompt_is_tokens, prompt_single,
+        CreateCompletionRequest, FinishReason as OpenAiFinish, SSE_DONE, Stop, Usage,
+        completion_choice, completion_chunk_finish, completion_chunk_text, completion_chunk_usage,
+        completion_include_usage, completion_is_streaming, completion_response, finish_reason_name,
+        prompt_is_tokens, prompt_single,
     },
     v1::{ChatMessage, GenerateRequest, SamplingParams},
 };
@@ -33,22 +34,38 @@ use crate::{
     control::worker_link::Generation,
     conversations::store::MessageStatus,
     inference::chat::{self, PumpEvent, TurnRecorder},
+    inference::upstream,
     state::AppState,
 };
 /// `POST /v1/completions`: legacy text completion, non-streaming or SSE.
 pub async fn completions(
     State(state): State<AppState>,
-    OpenAiJson(req): OpenAiJson<CompletionsRequest>,
+    OpenAiJson(req): OpenAiJson<CreateCompletionRequest>,
 ) -> Response {
-    if state.repo.get(&req.model).is_none() {
-        return openai_error(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            format!("The model `{}` does not exist.", req.model),
-            Some("model"),
-            Some("model_not_found"),
-        );
-    }
+    let fallback = match upstream::resolve_target(&state.config.upstreams, &state.repo, &req.model)
+    {
+        upstream::ModelTarget::Upstream(provider) => {
+            let upstream_model = provider.upstream_model(&req.model);
+            return upstream::completions(
+                provider,
+                &req,
+                &upstream_model,
+                &req.model,
+                state.config.api.default_max_tokens,
+            )
+            .await;
+        }
+        upstream::ModelTarget::Unknown => {
+            return openai_error(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                format!("The model `{}` does not exist.", req.model),
+                Some("model"),
+                Some("model_not_found"),
+            );
+        }
+        upstream::ModelTarget::Local { fallback } => fallback,
+    };
     let Some(prompt) = prompt_single(&req.prompt) else {
         let message = if prompt_is_tokens(&req.prompt) {
             "Token ID prompts are not supported; send text instead."
@@ -91,23 +108,34 @@ pub async fn completions(
         );
     }
 
-    let session_id = req.session_id.clone().unwrap_or_else(|| "default".into());
-    let Some(session_guard) = state.runtimes.try_lock(&session_id).await else {
-        return openai_error(
-            StatusCode::CONFLICT,
-            "invalid_request_error",
-            "Another request is already running for this session.",
-            None,
-            Some("session_busy"),
-        );
-    };
-
-    let streaming = req.is_streaming();
-    let include_usage = req.include_usage();
-    let stop = req.stop.clone();
-    let model = req.model.clone();
+    // `user` pins a persisted session; unkeyed requests are stateless.
+    let affinity = req.user.clone();
+    let explicit_session = affinity.is_some();
     let ttft = Duration::from_secs(state.config.api.ttft_timeout_secs);
     let token_timeout = Duration::from_secs(state.config.api.token_timeout_secs);
+    let session_id = affinity
+        .clone()
+        .unwrap_or_else(|| format!("http-{}", bicycle_protocol::session::new_request_id()));
+    let session_guard = match affinity.as_deref() {
+        Some(key) => match state.runtimes.lock_timeout(key, ttft + token_timeout).await {
+            Some(guard) => Some(guard),
+            None => {
+                return openai_error(
+                    StatusCode::CONFLICT,
+                    "invalid_request_error",
+                    "Another request is already running for this session.",
+                    None,
+                    Some("session_busy"),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let streaming = completion_is_streaming(&req);
+    let include_usage = completion_include_usage(&req);
+    let stop = req.stop.clone();
+    let model = req.model.clone();
 
     let worker_request = GenerateRequest {
         session_id: session_id.clone(),
@@ -132,18 +160,42 @@ pub async fn completions(
         chat_template_override: String::new(),
     };
 
-    let mut recorder = TurnRecorder::new(
-        state.sessions.clone(),
-        session_id.clone(),
-        model.clone(),
-        String::new(),
-        Some(prompt.to_owned()),
-    );
+    let recorder_user_text = Some(prompt.to_owned());
+    let mut recorder = if explicit_session {
+        TurnRecorder::new(
+            state.sessions.clone(),
+            session_id.clone(),
+            model.clone(),
+            String::new(),
+            recorder_user_text,
+        )
+    } else {
+        TurnRecorder::stateless(
+            state.sessions.clone(),
+            session_id.clone(),
+            model.clone(),
+            recorder_user_text,
+        )
+    };
 
     let dispatched =
         match chat::dispatch_chat(&state.inference(), &session_id, &worker_request).await {
             Ok(dispatched) => dispatched,
             Err(err) => {
+                if let Some(provider) = fallback
+                    && upstream::can_fallback_to_upstream(&err)
+                {
+                    drop(recorder);
+                    let upstream_model = provider.upstream_model(&req.model);
+                    return upstream::completions(
+                        provider,
+                        &req,
+                        &upstream_model,
+                        &req.model,
+                        state.config.api.default_max_tokens,
+                    )
+                    .await;
+                }
                 recorder
                     .finish(
                         "",
@@ -157,6 +209,10 @@ pub async fn completions(
             }
         };
     recorder.set_device(&dispatched.device_id);
+    if !explicit_session {
+        // Stateless requests do not retain cross-request scheduler affinity.
+        state.scheduler.lock().await.release_session(&session_id);
+    }
     let generation = dispatched.generation;
 
     let id = format!("cmpl_{}", generation.request_id);
@@ -243,7 +299,7 @@ fn stream_response(
     token_timeout: Duration,
     // Held by the task until the stream ends: the session stays single-flight
     // for as long as the response body is alive.
-    session_guard: OwnedMutexGuard<()>,
+    session_guard: Option<OwnedMutexGuard<()>>,
 ) -> Response {
     let created = bicycle_protocol::time::now_unix();
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);

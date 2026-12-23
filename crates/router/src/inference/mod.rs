@@ -5,8 +5,11 @@ pub mod chat;
 pub mod embeddings;
 pub mod grammar;
 pub mod kb;
+pub mod metrics;
 pub mod routing;
+pub mod tool_stream;
 pub mod tools;
+pub mod upstream;
 
 use std::sync::Arc;
 

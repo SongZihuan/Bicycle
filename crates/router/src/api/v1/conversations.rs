@@ -73,7 +73,7 @@ pub async fn create_conversation(
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or(DEFAULT_TITLE);
-    let model = request.model.as_deref().unwrap_or_default();
+    let model = "";
 
     let session = match state.sessions.create(model, title).await {
         Ok(session) => session,
@@ -88,7 +88,7 @@ pub async fn create_conversation(
         return internal(err);
     }
 
-    if let Some(items) = request.inner.items
+    if let Some(items) = request.items
         && let Err(response) = append_items(&state, &session.id, items).await
     {
         // Do not leave an empty conversation behind a failed create.
@@ -152,23 +152,22 @@ pub async fn update_conversation(
         Ok(None) => return not_found("conversation", &id),
         Err(err) => return internal(err),
     }
-    if let Some(metadata) = request.metadata {
-        let metadata = match normalize_metadata(metadata) {
-            Ok(metadata) => metadata,
-            Err(response) => return response,
-        };
-        if let Some(title) = metadata.get("title").and_then(Value::as_str)
-            && let Err(err) = state.sessions.rename(&id, title).await
-        {
-            return internal(err);
-        }
-        if let Err(err) = state
+    let metadata = match normalize_metadata(metadata_value(&request.metadata)) {
+        Ok(metadata) => metadata,
+        Err(response) => return response,
+    };
+    if let Some(title) = metadata.get("title").and_then(Value::as_str)
+        && let Err(err) = state.sessions.rename(&id, title).await
+    {
+        return internal(err);
+    }
+    if !metadata.is_empty()
+        && let Err(err) = state
             .sessions
             .set_metadata(&id, &Value::Object(metadata))
             .await
-        {
-            return internal(err);
-        }
+    {
+        return internal(err);
     }
     match conversation(&state, &id).await {
         Ok(Some(conversation)) => Json(conversation).into_response(),

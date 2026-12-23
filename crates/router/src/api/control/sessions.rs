@@ -132,7 +132,10 @@ pub async fn create_session(
                 "agent {agent_id:?} not found"
             )));
         }
-        state.sessions.set_agent(&session.id, Some(agent_id)).await?;
+        state
+            .sessions
+            .set_agent(&session.id, Some(agent_id))
+            .await?;
         session = state
             .sessions
             .get(&session.id)
@@ -218,6 +221,7 @@ pub async fn update_session(
         .get(&id)
         .await?
         .ok_or_else(|| RouterError::session_not_found(&id))?;
+    state.runtimes.forget_agent(&id).await;
     Ok(Json(session))
 }
 
@@ -232,6 +236,7 @@ pub async fn delete_session(
         return Err(RouterError::session_not_found(&id));
     }
     state.scheduler.lock().await.release_session(&id);
+    state.runtimes.forget_agent(&id).await;
     Ok(Json(serde_json::json!({ "deleted": id })))
 }
 

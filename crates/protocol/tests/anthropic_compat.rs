@@ -6,9 +6,9 @@ use anthropic::types::messages::{
     MessageStreamEvent, StopReason,
 };
 use bicycle_protocol::anthropic::{
-    MessagesRequest, error_event_value, error_response, event_content_block_stop,
-    event_message_delta, event_message_start, event_message_stop, event_text_delta,
-    event_text_start, message_text, new_message, system_text, text_block, usage,
+    affinity, error_event_value, error_response, event_content_block_stop, event_message_delta,
+    event_message_start, event_message_stop, event_text_delta, event_text_start, message_text,
+    new_message, sampling_overrides, system_text, text_block, usage,
 };
 
 fn sample_response() -> Message {
@@ -105,10 +105,10 @@ fn sdk_built_request_deserializes_into_ours() {
     let mut json = serde_json::to_value(&params).unwrap();
     json["stream"] = serde_json::Value::Bool(true);
     json["temperature"] = serde_json::json!(0.2);
-    json["session_id"] = serde_json::json!("s-9");
+    json["metadata"] = serde_json::json!({"user_id": "s-9"});
 
-    let parsed: MessagesRequest = serde_json::from_value(json).unwrap();
-    assert_eq!(parsed.model_name(), "qwen");
+    let parsed: MessageCreateParams = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed.model.as_str(), "qwen");
     assert_eq!(parsed.messages.len(), 2);
     assert_eq!(message_text(&parsed.messages[0]), "你好");
     assert_eq!(parsed.max_tokens, 256);
@@ -116,18 +116,33 @@ fn sdk_built_request_deserializes_into_ours() {
         serde_json::to_value(&parsed).unwrap()["temperature"],
         serde_json::json!(0.2)
     );
+    let overrides = sampling_overrides(&parsed).unwrap();
+    assert_eq!(overrides.temperature, Some(0.2));
+    assert_eq!(overrides.top_p, None);
+    assert_eq!(overrides.top_k, None);
     assert_eq!(parsed.stop_sequences.as_deref().unwrap(), ["END"]);
-    assert!(parsed.is_streaming());
     assert_eq!(
         system_text(parsed.system.as_ref().unwrap()),
         "You are helpful."
     );
-    assert_eq!(parsed.session_id.as_deref(), Some("s-9"));
+    assert_eq!(affinity(&parsed), Some("s-9"));
+}
+
+#[test]
+fn sampling_overrides_reject_non_numeric_values() {
+    let parsed: MessageCreateParams = serde_json::from_value(serde_json::json!({
+        "model": "qwen",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}],
+        "top_k": "many"
+    }))
+    .unwrap();
+    assert!(sampling_overrides(&parsed).is_err());
 }
 
 #[test]
 fn block_params_keep_images_and_tools() {
-    let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+    let req: MessageCreateParams = serde_json::from_value(serde_json::json!({
         "model": "qwen",
         "max_tokens": 64,
         "messages": [{

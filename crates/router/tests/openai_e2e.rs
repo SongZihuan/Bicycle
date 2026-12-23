@@ -172,11 +172,9 @@ async fn openai_chat_completions_end_to_end() {
     assert_eq!(response["choices"][0]["finish_reason"], "stop");
     assert_eq!(response["usage"]["completion_tokens"], 4);
 
-    // The exchange is persisted for the session (default when `user` is unset).
-    let stored = sessions.messages("default").await.unwrap();
-    assert_eq!(stored.len(), 2, "user + assistant are persisted");
-    assert_eq!(stored[0].role, "user");
-    assert_eq!(stored[1].content, "Hello from mock!");
+    // Unkeyed requests are stateless and not persisted to a shared session.
+    assert!(sessions.messages("default").await.unwrap().is_empty());
+    assert!(sessions.list().await.unwrap().is_empty());
 
     // Stop sequences truncate the completion.
     let (status, body) = post(

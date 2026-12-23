@@ -1,24 +1,22 @@
 //! OpenAI-compatible wire types backed by `async-openai`'s SDK types.
 //!
-//! Requests and responses reuse `async-openai` structs directly. The only
-//! local wrappers are requests carrying Bicycle extension fields or fields
-//! (`tools`, `response_format`, ...) whose validation error shape must stay
-//! controllable on the router side.
-
-use std::ops::{Deref, DerefMut};
+//! Requests and responses reuse `async-openai` structs directly.
 
 use base64::Engine as _;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use async_openai::error::ApiError;
 pub use async_openai::types::chat::{
     ChatChoice, ChatChoiceStream, ChatCompletionMessageToolCall,
     ChatCompletionMessageToolCallChunk, ChatCompletionMessageToolCalls,
-    ChatCompletionRequestMessage, ChatCompletionResponseMessage, ChatCompletionStreamOptions,
-    ChatCompletionStreamResponseDelta, Choice, CompletionFinishReason, CompletionUsage,
-    CreateChatCompletionRequest, CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
-    FinishReason, FunctionCall, FunctionCallStream, FunctionType, Prompt, Role, StopConfiguration,
+    ChatCompletionNamedToolChoice, ChatCompletionRequestMessage, ChatCompletionResponseMessage,
+    ChatCompletionStreamOptions, ChatCompletionStreamResponseDelta, ChatCompletionTool,
+    ChatCompletionToolChoiceOption, ChatCompletionTools, Choice, CompletionFinishReason,
+    CompletionUsage, CreateChatCompletionRequest, CreateChatCompletionResponse,
+    CreateChatCompletionStreamResponse, FinishReason, FunctionCall, FunctionCallStream,
+    FunctionObject, FunctionType, Prompt, ResponseFormat, ResponseFormatJsonSchema, Role,
+    StopConfiguration, ToolChoiceOptions,
 };
 pub use async_openai::types::completions::{CreateCompletionRequest, CreateCompletionResponse};
 pub use async_openai::types::embeddings::{
@@ -30,7 +28,7 @@ pub use async_openai::types::responses::{
     AssistantRole, CreateConversationItemsRequest, CreateConversationRequest,
     DeleteConversationResponse, InputItem, Message as ConversationItemMessage,
     MessageContent as ConversationMessageContent, MessageRole as ConversationMessageRole,
-    MessageStatus as ConversationMessageStatus, OutputTextContent,
+    MessageStatus as ConversationMessageStatus, OutputTextContent, UpdateConversationRequest,
 };
 pub use async_openai::types::responses::{
     ConversationItem, ConversationItemList, ConversationResource,
@@ -61,6 +59,8 @@ pub type Conversation = ConversationResource;
 pub type ConversationDeleted = DeleteConversationResponse;
 pub type ItemList = ConversationItemList;
 pub type ItemCreateRequest = CreateConversationItemsRequest;
+pub type ConversationCreateRequest = CreateConversationRequest;
+pub type ConversationUpdateRequest = UpdateConversationRequest;
 pub type ErrorBody = ApiError;
 pub type CompletionResponse = CreateCompletionResponse;
 pub type CompletionChunk = CreateCompletionResponse;
@@ -202,214 +202,41 @@ pub fn encode_base64(vector: &[f32]) -> String {
 }
 
 // ============================================================================
-// Chat request (SDK `CreateChatCompletionRequest` + Bicycle extensions)
+// Request helpers on upstream SDK types
 // ============================================================================
 
-/// OpenAI chat request with Bicycle extensions and permissive tool/format fields.
-///
-/// `tools`, `tool_choice` and `response_format` stay as raw JSON on the wrapper
-/// so router validation can return field-specific `error.param` codes instead of
-/// failing body extraction.
-#[derive(Debug, Clone)]
-pub struct ChatCompletionRequest {
-    pub params: CreateChatCompletionRequest,
-    pub tools: Option<Value>,
-    pub tool_choice: Option<Value>,
-    pub response_format: Option<Value>,
-    pub session_id: Option<String>,
-    pub conversation_id: Option<String>,
-    pub top_k: Option<u32>,
-    pub repeat_penalty: Option<f32>,
-    pub auto_execute_tools: Option<bool>,
+pub fn chat_is_streaming(req: &CreateChatCompletionRequest) -> bool {
+    req.stream.unwrap_or(false)
 }
 
-impl Deref for ChatCompletionRequest {
-    type Target = CreateChatCompletionRequest;
-
-    fn deref(&self) -> &Self::Target {
-        &self.params
-    }
-}
-
-impl DerefMut for ChatCompletionRequest {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.params
-    }
-}
-
-impl ChatCompletionRequest {
-    pub fn is_streaming(&self) -> bool {
-        self.stream.unwrap_or(false)
-    }
-
-    /// Newer clients send `max_completion_tokens`; older ones `max_tokens`.
+/// Newer clients send `max_completion_tokens`; older ones `max_tokens`.
+pub fn chat_max_output_tokens(req: &CreateChatCompletionRequest) -> Option<u32> {
     #[allow(deprecated)]
-    pub fn max_output_tokens(&self) -> Option<u32> {
-        self.max_completion_tokens.or(self.max_tokens)
-    }
-
-    pub fn include_usage(&self) -> bool {
-        self.stream_options
-            .as_ref()
-            .and_then(|o| o.include_usage)
-            .unwrap_or(false)
-    }
-
-    /// Random seed override (`seed` is marked deprecated in the SDK).
-    #[allow(deprecated)]
-    pub fn seed_value(&self) -> Option<i64> {
-        self.seed
-    }
+    let legacy = req.max_tokens;
+    req.max_completion_tokens.or(legacy)
 }
 
-impl<'de> Deserialize<'de> for ChatCompletionRequest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut value = Value::deserialize(deserializer)?;
-        let mut take = |key: &str| -> Value {
-            value
-                .as_object_mut()
-                .and_then(|map| map.remove(key))
-                .unwrap_or(Value::Null)
-        };
-        fn take_opt<T: serde::de::DeserializeOwned>(
-            v: Value,
-        ) -> Result<Option<T>, serde_json::Error> {
-            serde_json::from_value(v)
-        }
-
-        let tools = non_null(take("tools"));
-        let tool_choice = non_null(take("tool_choice"));
-        let response_format = non_null(take("response_format"));
-        let session_id =
-            take_opt::<String>(take("session_id")).map_err(serde::de::Error::custom)?;
-        let conversation_id =
-            take_opt::<String>(take("conversation_id")).map_err(serde::de::Error::custom)?;
-        let top_k = take_opt::<u32>(take("top_k")).map_err(serde::de::Error::custom)?;
-        let repeat_penalty =
-            take_opt::<f32>(take("repeat_penalty")).map_err(serde::de::Error::custom)?;
-        let auto_execute_tools =
-            take_opt::<bool>(take("auto_execute_tools")).map_err(serde::de::Error::custom)?;
-
-        let params: CreateChatCompletionRequest =
-            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        Ok(Self {
-            params,
-            tools,
-            tool_choice,
-            response_format,
-            session_id,
-            conversation_id,
-            top_k,
-            repeat_penalty,
-            auto_execute_tools,
-        })
-    }
+pub fn chat_include_usage(req: &CreateChatCompletionRequest) -> bool {
+    req.stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false)
 }
 
-impl Serialize for ChatCompletionRequest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut value = serde_json::to_value(&self.params).map_err(serde::ser::Error::custom)?;
-        let map = value
-            .as_object_mut()
-            .expect("CreateChatCompletionRequest serializes as an object");
-        insert_opt(map, "tools", self.tools.clone());
-        insert_opt(map, "tool_choice", self.tool_choice.clone());
-        insert_opt(map, "response_format", self.response_format.clone());
-        insert_opt(
-            map,
-            "session_id",
-            self.session_id.clone().map(Value::String),
-        );
-        insert_opt(
-            map,
-            "conversation_id",
-            self.conversation_id.clone().map(Value::String),
-        );
-        insert_opt(map, "top_k", self.top_k.map(|v| serde_json::json!(v)));
-        insert_opt(
-            map,
-            "repeat_penalty",
-            self.repeat_penalty.map(|v| serde_json::json!(v)),
-        );
-        insert_opt(
-            map,
-            "auto_execute_tools",
-            self.auto_execute_tools.map(Value::Bool),
-        );
-        value.serialize(serializer)
-    }
+#[allow(deprecated)]
+pub fn chat_seed(req: &CreateChatCompletionRequest) -> Option<i64> {
+    req.seed
 }
 
-fn non_null(value: Value) -> Option<Value> {
-    (!value.is_null()).then_some(value)
+pub fn completion_is_streaming(req: &CreateCompletionRequest) -> bool {
+    req.stream.unwrap_or(false)
 }
 
-fn insert_opt(map: &mut serde_json::Map<String, Value>, key: &str, value: Option<Value>) {
-    if let Some(value) = value {
-        map.insert(key.to_owned(), value);
-    }
-}
-
-// ============================================================================
-// Legacy completions request (SDK `CreateCompletionRequest` + `session_id`)
-// ============================================================================
-
-#[derive(Debug, Clone)]
-pub struct CompletionsRequest {
-    pub params: CreateCompletionRequest,
-    pub session_id: Option<String>,
-}
-
-impl Deref for CompletionsRequest {
-    type Target = CreateCompletionRequest;
-
-    fn deref(&self) -> &Self::Target {
-        &self.params
-    }
-}
-
-impl DerefMut for CompletionsRequest {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.params
-    }
-}
-
-impl CompletionsRequest {
-    pub fn is_streaming(&self) -> bool {
-        self.stream.unwrap_or(false)
-    }
-
-    pub fn include_usage(&self) -> bool {
-        self.stream_options
-            .as_ref()
-            .and_then(|o| o.include_usage)
-            .unwrap_or(false)
-    }
-}
-
-impl<'de> Deserialize<'de> for CompletionsRequest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut value = Value::deserialize(deserializer)?;
-        let session_id = match value
-            .as_object_mut()
-            .and_then(|map| map.remove("session_id"))
-        {
-            Some(Value::Null) | None => None,
-            Some(v) => Some(serde_json::from_value::<String>(v).map_err(serde::de::Error::custom)?),
-        };
-        let params = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        Ok(Self { params, session_id })
-    }
-}
-
-impl Serialize for CompletionsRequest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut value = serde_json::to_value(&self.params).map_err(serde::ser::Error::custom)?;
-        if let Some(session_id) = &self.session_id {
-            value["session_id"] = Value::String(session_id.clone());
-        }
-        value.serialize(serializer)
-    }
+pub fn completion_include_usage(req: &CreateCompletionRequest) -> bool {
+    req.stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false)
 }
 
 // ============================================================================
@@ -756,8 +583,7 @@ pub fn conversation(id: &str, created_at: u64, metadata: Value) -> Conversation 
     }
 }
 
-/// List of conversations (`async-openai` has an items list type but no
-/// conversation list response type of its own).
+/// List of conversations (`async-openai` only defines conversation item lists).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationList {
     pub object: String,
@@ -779,39 +605,6 @@ impl ConversationList {
             has_more,
         }
     }
-}
-
-/// `POST /v1/conversations` with the Bicycle `model` extension field.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ConversationCreateRequest {
-    #[serde(flatten)]
-    pub inner: CreateConversationRequest,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-}
-
-impl Deref for ConversationCreateRequest {
-    type Target = CreateConversationRequest;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for ConversationCreateRequest {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-/// `POST|PATCH /v1/conversations/{id}`.
-///
-/// Kept as raw JSON `metadata` so non-object values still produce the router's
-/// `metadata must be a JSON object` error instead of a serde type error.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ConversationUpdateRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Value>,
 }
 
 /// Convert the SDK transparent [`async_openai::types::Metadata`] wrapper to a `Value`.

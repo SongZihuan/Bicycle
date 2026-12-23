@@ -23,9 +23,10 @@ bicycle-worker-core = { path = "../worker-core", optional = true }
 bicycle-worker-llama = { path = "../worker-llama", optional = true }
 if-addrs = "0.16"
 mdns-sd = { workspace = true }
+minijinja = { version = "3", features = ["json", "serde"] }
 rand = { workspace = true }
 qrcodegen = "1"
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["json", "stream"] }
 sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -46,8 +47,9 @@ tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+anthropic = { workspace = true }
 bicycle-worker-core = { path = "../worker-core" }
-async-openai = { workspace = true, features = ["chat-completion", "completions", "embedding", "model", "rustls-no-provider"] }
+async-openai = { workspace = true, features = ["chat-completion", "completions", "embedding", "model", "responses", "rustls-no-provider"] }
 tower = { workspace = true, features = ["util"] }
 
 # The KB eval runner is a test binary with its own CLI (`--base-url`, `--gate`,

@@ -55,7 +55,7 @@ agents(id TEXT PK, name, description, system_prompt, model_id,
 - `sessions.db` 同时存放历史工具审计表 `tool_audit`（已无写入）、外部工作区表 `workspace_roots` 与 Agent 档案表 `agents`（共享连接池）；迁移使用嵌入二进制的 `sqlx::migrate!`（`migrations/app/`），通过 `_sqlx_migrations` 表记录版本。
 - 首条用户消息自动成为会话标题（标题仍为 `新对话` 时）。
 - 只有 `status = complete` 的消息会回放进下一轮 prompt；失败或部分的回复只用于展示。
-- 每次请求最多回放最近 20 条完整消息（`chat::MAX_HISTORY_MESSAGES`）。
+- PC 会话已迁移到 `bicycle-llm` `Agent` 引擎：历史由会话缓存的 `ContextManager` 维护并与 SQLite `complete` 历史对账（缓存未命中/模型或工作区或档案变化时从 DB 重新水合），不再固定只回放最近 20 条。
 
 ---
 
@@ -89,7 +89,9 @@ agents(id TEXT PK, name, description, system_prompt, model_id,
 }
 ```
 
-`/v1/chat/completions` 仍然可用；显式传 `session_id` 时，只发一条新用户消息即可，Router 会从数据库回放历史。
+`/v1/chat/completions` 仍然可用；显式传 SDK 字段 `prompt_cache_key`（或 `user`）时，只发一条新用户消息即可，Router 会从数据库回放历史。私有 `session_id` / `conversation_id` 请求扩展已按上游 SDK 移除。
+
+`/v1` 兼容接口（`/v1/chat/completions`、`/v1/completions`、`/v1/messages`、`/v1/responses`）的亲和键分别为 `prompt_cache_key`/`user`、`user`、`metadata.user_id`、`prompt_cache_key`/`previous_response_id`：**提供非空亲和键**才创建/复用持久会话并写入会话库（同亲和键并发请求在会话锁上排队至 `ttft_timeout_secs + token_timeout_secs` 秒，超时才返回 `409 session_busy`）；**不传亲和键**的请求按无状态处理，不持有共享会话锁、不写入会话库。
 
 ---
 
@@ -100,6 +102,8 @@ agents(id TEXT PK, name, description, system_prompt, model_id,
 ```
 data: {"type":"started","request_id":"...","device_id":"phone-1","model_id":"...","prompt_tokens":123,"kv_reused":true}
 data: {"type":"token","text":"你"}
+data: {"type":"tool_call","name":"read_file","arguments":{"path":"notes.txt"}}
+data: {"type":"tool_result","name":"read_file","ok":true,"output":"..."}
 data: {"type":"finished","prompt_tokens":123,"completion_tokens":2,"finish_reason":"stop"}
 data: {"type":"saved","user_message_id":1,"assistant_message_id":2}
 data: [DONE]
@@ -107,6 +111,7 @@ data: [DONE]
 
 - `started`：真正开始解码后才有，携带服务设备和 KV 命中。
 - `error`：`{ "type": "error", "code": 7, "message": "..." }`，之后仍有 `saved`。
+- `tool_call` / `tool_result`：仅当会话绑定的 Agent 档案开启工具（`max_tool_rounds > 0`）时出现；`token` 只输出最终答复正文，绝不泄露工具信封 JSON。默认档案 `max_tool_rounds = 0` 为纯对话模式，直接流式输出纯文本。工作区根目录自动创建 `.bicycleignore`（gitignore 风格过滤规则）与标准 `AGENTS.md`（AI 规则，自动注入 system prompt，默认模板全为注释、0 额外 token）；修改这两份文件后下一轮消息会自动重建会话 Agent 生效。 会话内支持斜杠指令 `/init`：自动扫描工作区目录与清单脚本生成 `AGENTS.md` 并立即在当前会话生效（若已有实质规则正文则不覆盖，可用 `/init force` 重新生成覆盖）；该轮交互与普通对话一样持久化为 user/assistant 两条消息。目录树 `list_tree` 属只读工具默认开放；写文件 / 编辑文件 / 建目录 / 移动工具（`write_file` / `edit_file` / `make_dir` / `move_file`）需在档案 `allowed_tools` 中点名（或 `"*"`）才会开放；`delete_file` 必须显式写进 `allowed_tools`（`"*"` 也不含），且只删单文件或空目录、绝不递归删除。
 - 客户端断开：Router 关闭生成，`Generation` Drop 自动向 worker 发 `Stop`。
 
 ---
@@ -117,15 +122,15 @@ data: [DONE]
 POST /control/sessions/{id}/messages
  1. 鉴权、校验会话与模型
  2. 获取会话锁（已有一个生成时返回 409 session_busy）
- 3. 先落库用户消息（失败也保留）
- 4. 从数据库取完整历史 → 构造 GenerateRequest
- 5. dispatch_chat：
-      route（ready 优先，排除失败过的设备）
-      → 需要时 Switch 加载模型（on_busy=queue）
-      → dispatch Generate
-      → 预读至首个 token / 终止帧；首 token 前失败则换机重试一次
- 6. 流式转发 started/token/finished/error
- 7. 终态落库 assistant 消息（complete / partial / error）
+ 3. 解析 Agent 档案（AgentStore::effective）与工作区沙箱，计算 ContextBudget
+ 4. 复用或重建会话 Agent：与 DB `complete` 历史比对（条数、尾部 id/时间、内容哈希、配置指纹），
+    不一致则从 DB 水合；AgentOptions.apply_profile 应用档案（工具策略 / 纯对话 / system prompt）
+ 5. 先落库用户消息（失败也保留），后台任务运行 agent.run(&content)，
+    模型调用经 WorkerChatProvider 直连 dispatch_chat_with_sampling（继承调度器路由、换机、指标）：
+      route（ready 优先）→ Switch 加载模型 → dispatch Generate → 逐 token 流
+ 6. 实时转发 started（仅首次）/ token / tool_call / tool_result / finished / error；
+    水位压缩、原子工具对折叠成证据卡、摘要与召回索引在 Agent 上下文内自动完成
+ 7. 终态落库 assistant 消息（complete / partial / error），并把成功且上下文一致的 Agent 放回缓存
  8. 发送 saved，结束
 ```
 

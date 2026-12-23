@@ -789,9 +789,10 @@ impl Engine for LlamaEngine {
         // Never fall back to Q4_0 KV here: Q4_0 cache causes gibberish on
         // models such as Qwen (see normalize_kv_type). Keep Q8_0 (or the F16
         // fallback above) and halve the context instead.
+        let retry_floor = requested_ctx.min(tuning::MIN_CTX);
         let mut retry_ctx = n_ctx;
-        while ctx.is_null() && retry_ctx > tuning::MIN_CTX {
-            retry_ctx = (retry_ctx / 2).max(tuning::MIN_CTX);
+        while ctx.is_null() && retry_ctx > retry_floor {
+            retry_ctx = (retry_ctx / 2).max(retry_floor);
             tracing::warn!(
                 %model_id,
                 n_ctx = retry_ctx,
@@ -1424,8 +1425,14 @@ impl Drop for Sampler {
     }
 }
 
-/// Build the sampling chain: penalties -> top_k -> top_p -> temp -> grammar
+/// Build the sampling chain: grammar -> penalties -> top_k -> top_p -> temp
 /// -> distribution.
+///
+/// Grammar must run before top_k/top_p/temp (matching llama.cpp `common_sampler`).
+/// If top_k/top_p run first, the few surviving tokens may all be rejected by the
+/// grammar, leaving every logit at `-INFINITY`; `dist` then samples an arbitrary
+/// grammar-invalid token from NaN probabilities and `llama_grammar_accept_token`
+/// throws an uncaught C++ exception across the FFI boundary (aborting the process).
 ///
 /// # Safety
 /// `vocab` must belong to a loaded model and `grammar` must outlive the chain.
@@ -1442,6 +1449,18 @@ pub(crate) unsafe fn build_sampler(
     }
     let sampler = Sampler(chain);
 
+    if let Some(grammar) = grammar {
+        let root = c"root";
+        let grammar_sampler =
+            sys::llama_sampler_init_grammar(vocab, grammar.as_ptr(), root.as_ptr());
+        if grammar_sampler.is_null() {
+            // A null sampler in the chain dereferences on the first sample
+            // (llama.cpp has no null check); drop the chain and report a
+            // client error instead of crashing the process.
+            return Err(EngineError::InvalidGrammar);
+        }
+        sys::llama_sampler_chain_add(chain, grammar_sampler);
+    }
     let n_vocab = sys::llama_vocab_n_tokens(vocab);
     if sampling.repeat_penalty > 0.0 && sampling.repeat_penalty != 1.0 {
         sys::llama_sampler_chain_add(
@@ -1462,18 +1481,6 @@ pub(crate) unsafe fn build_sampler(
         sys::llama_sampler_chain_add(chain, sys::llama_sampler_init_top_p(sampling.top_p, 1));
     }
     sys::llama_sampler_chain_add(chain, sys::llama_sampler_init_temp(sampling.temperature));
-    if let Some(grammar) = grammar {
-        let root = c"root";
-        let grammar_sampler =
-            sys::llama_sampler_init_grammar(vocab, grammar.as_ptr(), root.as_ptr());
-        if grammar_sampler.is_null() {
-            // A null sampler in the chain dereferences on the first sample
-            // (llama.cpp has no null check); drop the chain and report a
-            // client error instead of crashing the process.
-            return Err(EngineError::InvalidGrammar);
-        }
-        sys::llama_sampler_chain_add(chain, grammar_sampler);
-    }
     let seed = if sampling.seed == 0 {
         DEFAULT_SEED
     } else {

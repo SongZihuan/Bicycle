@@ -13,10 +13,11 @@ use async_openai::types::embeddings::{
 };
 use async_openai::types::models::ListModelResponse;
 use bicycle_protocol::openai::{
-    ChatCompletionRequest, FinishReason, base64_embeddings_response, chat_chunk,
-    chat_completion_response, completion_choice, completion_chunk_text, completion_response,
-    content_chunk, embedding_texts, finish_chunk, float_embeddings_response, model, model_list,
-    usage, usage_chunk, wants_base64,
+    CreateChatCompletionRequest, FinishReason, base64_embeddings_response, chat_chunk,
+    chat_completion_response, chat_include_usage, chat_is_streaming, chat_max_output_tokens,
+    chat_seed, completion_choice, completion_chunk_text, completion_response, content_chunk,
+    embedding_texts, finish_chunk, float_embeddings_response, model, model_list, usage,
+    usage_chunk, wants_base64,
 };
 
 #[test]
@@ -128,43 +129,54 @@ fn async_openai_chat_request_parses_with_noop_defaults() {
         .unwrap();
 
     let json = serde_json::to_string(&sdk_req).unwrap();
-    let req: ChatCompletionRequest = serde_json::from_str(&json).unwrap();
+    let req: CreateChatCompletionRequest = serde_json::from_str(&json).unwrap();
     assert_eq!(req.model, "qwen");
     assert_eq!(req.messages.len(), 2);
     assert_eq!(
         bicycle_protocol::openai::message_text(&req.messages[1]),
         "你好"
     );
-    assert!(req.is_streaming());
-    assert!(req.include_usage());
-    assert_eq!(req.seed_value(), Some(-42));
-    assert_eq!(req.max_output_tokens(), Some(128));
-    assert_eq!(req.response_format.unwrap()["type"], "text");
-    assert_eq!(req.tools.unwrap(), serde_json::json!([]));
-    assert_eq!(req.tool_choice.unwrap(), serde_json::json!("none"));
+    assert!(chat_is_streaming(&req));
+    assert!(chat_include_usage(&req));
+    assert_eq!(chat_seed(&req), Some(-42));
+    assert_eq!(chat_max_output_tokens(&req), Some(128));
+    assert_eq!(
+        serde_json::to_value(&req.response_format).unwrap()["type"],
+        "text"
+    );
+    assert_eq!(
+        serde_json::to_value(&req.tools).unwrap(),
+        serde_json::json!([])
+    );
+    assert_eq!(
+        serde_json::to_value(&req.tool_choice).unwrap(),
+        serde_json::json!("none")
+    );
 }
 
 #[test]
-fn chat_request_preserves_bicycle_extensions_and_malformed_tools() {
-    let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+fn chat_request_enforces_sdk_tool_shapes_and_ignores_unknown_keys() {
+    let bad_tools = serde_json::from_value::<CreateChatCompletionRequest>(serde_json::json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": {"not": "an array"},
+        "stream": true
+    }));
+    assert!(
+        bad_tools.is_err(),
+        "SDK typed tools reject non-array values"
+    );
+
+    let req: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
         "session_id": "s1",
         "top_k": 40,
-        "repeat_penalty": 1.1,
-        "auto_execute_tools": true,
-        "tools": {"not": "an array"},
         "stream": true
     }))
     .unwrap();
-    assert_eq!(req.session_id.as_deref(), Some("s1"));
-    assert_eq!(req.top_k, Some(40));
-    assert_eq!(req.auto_execute_tools, Some(true));
-    assert_eq!(
-        req.tools.as_ref().unwrap()["not"],
-        serde_json::Value::String("an array".into())
-    );
-    assert!(req.is_streaming());
+    assert!(chat_is_streaming(&req));
+    assert_eq!(req.model, "m");
 }
 
 #[test]
@@ -178,9 +190,9 @@ fn legacy_completions_round_trip_with_async_openai() {
         })
         .build()
         .unwrap();
-    let req: bicycle_protocol::openai::CompletionsRequest =
+    let req: bicycle_protocol::openai::CreateCompletionRequest =
         serde_json::from_str(&serde_json::to_string(&sdk_req).unwrap()).unwrap();
-    assert!(req.include_usage());
+    assert!(bicycle_protocol::openai::completion_include_usage(&req));
     assert_eq!(
         bicycle_protocol::openai::prompt_single(&req.prompt),
         Some("Say hello")

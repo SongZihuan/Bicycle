@@ -317,7 +317,14 @@ async fn v1_validates_parameters_and_model() {
     }))
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["param"], "tools");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("tools"),
+        "{body}"
+    );
 
     // JSON mode is accepted; without a worker it fails at placement.
     let (status, body) = chat(json!({

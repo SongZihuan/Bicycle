@@ -1,24 +1,21 @@
 //! Anthropic-compatible wire types backed by the official `anthropic` SDK.
 
-use std::ops::{Deref, DerefMut};
-
 use anthropic::Nullable;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 pub use anthropic::types::messages::{
     ContentBlock, ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockParam,
     ContentBlockStartEvent, ContentBlockStartEventContentBlock, ContentBlockStopEvent,
-    InputJsonDelta, Message, MessageContentParam, MessageCreateParams, MessageCreateSystem,
-    MessageDeltaEvent, MessageDeltaEventDelta, MessageDeltaUsage, MessageParam, MessageStartEvent,
-    MessageStopEvent, MessageStreamEvent, Metadata, StopReason, TextBlock, TextBlockParam,
-    TextDelta, Tool, ToolChoice, ToolResultBlockParamContent, ToolUnion, ToolUseBlock, Usage,
+    InputJsonDelta, Message, MessageContentParam, MessageCountTokensParams, MessageCreateParams,
+    MessageCreateSystem, MessageDeltaEvent, MessageDeltaEventDelta, MessageDeltaUsage,
+    MessageParam, MessageStartEvent, MessageStopEvent, MessageStreamEvent, MessageTokensCount,
+    Metadata, StopReason, TextBlock, TextBlockParam, TextDelta, Tool, ToolChoice,
+    ToolResultBlockParamContent, ToolUnion, ToolUseBlock, Usage,
 };
 pub use anthropic::types::shared::{ErrorObject, ErrorResponse};
 
 pub type MessagesResponse = Message;
 pub type StreamEvent = MessageStreamEvent;
-pub const SSE_DONE: &str = "[DONE]";
 
 fn from_wire<T: serde::de::DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).expect("Anthropic wire value matches the SDK type")
@@ -169,107 +166,48 @@ pub fn message_text(message: &MessageParam) -> String {
     }
 }
 
-/// `POST /v1/messages` request backed by the SDK [`MessageCreateParams`].
+/// Session affinity key derived from SDK `metadata.user_id`.
+pub fn affinity(params: &MessageCreateParams) -> Option<&str> {
+    params.metadata.as_ref().and_then(|m| match &m.user_id {
+        Nullable::Some(id) if !id.is_empty() => Some(id.as_str()),
+        _ => None,
+    })
+}
+
+/// Sampling parameters sent as additional Anthropic body keys.
 ///
-/// Fields and sampling behavior match the SDK: `temperature`/`top_p`/`top_k` are
-/// not read (worker sampling uses server defaults) and `max_tokens` comes from
-/// `params`. Only `stream` (SSE switch), `session_id` (Bicycle affinity) and raw
-/// `tools`/`tool_choice` (for field-level error reporting) are layered on top.
-#[derive(Debug, Clone)]
-pub struct MessagesRequest {
-    pub params: MessageCreateParams,
-    pub stream: Option<bool>,
-    pub session_id: Option<String>,
-    pub tools: Option<Value>,
-    pub tool_choice: Option<Value>,
+/// `MessageCreateParams` has no typed `temperature` / `top_p` / `top_k` fields
+/// in `anthropic` 0.5; its deserializer keeps them as unknown fields and
+/// re-serializes them on the wire.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SamplingOverrides {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u32>,
 }
 
-impl Deref for MessagesRequest {
-    type Target = MessageCreateParams;
-
-    fn deref(&self) -> &Self::Target {
-        &self.params
-    }
-}
-
-impl DerefMut for MessagesRequest {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.params
-    }
-}
-
-impl MessagesRequest {
-    pub fn is_streaming(&self) -> bool {
-        self.stream.unwrap_or(false)
-    }
-
-    pub fn model_name(&self) -> &str {
-        self.params.model.as_str()
-    }
-
-    pub fn model_name_owned(&self) -> String {
-        self.model_name().to_owned()
-    }
-
-    /// Session affinity key: `session_id` extension, then `metadata.user_id`.
-    pub fn affinity(&self) -> Option<&str> {
-        self.session_id.as_deref().or_else(|| {
-            self.metadata.as_ref().and_then(|m| match &m.user_id {
-                Nullable::Some(id) => Some(id.as_str()),
-                Nullable::Null | Nullable::Unset => None,
-            })
-        })
-    }
-}
-
-impl<'de> Deserialize<'de> for MessagesRequest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut value = Value::deserialize(deserializer)?;
-        let mut take = |key: &str| -> Value {
-            value
-                .as_object_mut()
-                .and_then(|map| map.remove(key))
-                .unwrap_or(Value::Null)
-        };
-        fn opt<T: serde::de::DeserializeOwned>(v: Value) -> Result<Option<T>, serde_json::Error> {
-            serde_json::from_value(v)
+pub fn sampling_overrides(params: &MessageCreateParams) -> Result<SamplingOverrides, String> {
+    let value = serde_json::to_value(params).map_err(|err| err.to_string())?;
+    let number = |key: &str| -> Result<Option<f64>, String> {
+        match value.get(key).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => v
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .map(Some)
+                .ok_or_else(|| format!("`{key}` must be a number")),
         }
-        fn non_null(v: Value) -> Option<Value> {
-            (!v.is_null()).then_some(v)
-        }
-
-        let stream = opt::<bool>(take("stream")).map_err(serde::de::Error::custom)?;
-        let session_id = opt::<String>(take("session_id")).map_err(serde::de::Error::custom)?;
-        let tools = non_null(take("tools"));
-        let tool_choice = non_null(take("tool_choice"));
-
-        let params: MessageCreateParams =
-            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        Ok(Self {
-            params,
-            stream,
-            session_id,
-            tools,
-            tool_choice,
-        })
-    }
-}
-
-impl Serialize for MessagesRequest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut value = serde_json::to_value(&self.params).map_err(serde::ser::Error::custom)?;
-        if let Some(stream) = self.stream {
-            value["stream"] = Value::Bool(stream);
-        }
-        for (key, val) in [
-            ("session_id", self.session_id.clone().map(Value::String)),
-            ("tools", self.tools.clone()),
-            ("tool_choice", self.tool_choice.clone()),
-        ] {
-            if let Some(val) = val {
-                value[key] = val;
-            }
-        }
-        value.serialize(serializer)
-    }
+    };
+    let top_k = match value.get("top_k").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            serde_json::from_value::<u32>(v.clone())
+                .map_err(|_| "`top_k` must be a non-negative integer".to_owned())?,
+        ),
+    };
+    Ok(SamplingOverrides {
+        temperature: number("temperature")?,
+        top_p: number("top_p")?,
+        top_k,
+    })
 }

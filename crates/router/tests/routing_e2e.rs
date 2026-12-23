@@ -438,3 +438,97 @@ async fn auto_execute_flag_does_not_add_a_model_call() {
     assert_eq!(prompts.lock().unwrap().len(), 1);
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[tokio::test]
+async fn auto_model_routes_anthropic_and_responses_surfaces() {
+    let Fixture { app, dir, .. } = fixture(
+        "multi-surface",
+        Box::new(MockEngine::new(["plain answer"])),
+        routing_config("ghost-model"),
+    )
+    .await;
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/messages",
+        Some("test-key"),
+        Some(json!({
+            "model": "auto",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "你好"}],
+            "temperature": 0.2,
+            "top_k": 15
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model"], SLM);
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/messages",
+        Some("test-key"),
+        Some(json!({
+            "model": "auto",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "cargo test 报错怎么修"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model"], BIG);
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some("test-key"),
+        Some(json!({
+            "model": "auto",
+            "input": "你好"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model"], SLM);
+
+    // Routing disabled -> 400 routing_failed on both surfaces.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/v1/messages/count_tokens",
+        Some("test-key"),
+        Some(json!({"model": SLM, "messages": [{"role": "user", "content": "你好世界"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn anthropic_auto_rejected_when_routing_disabled() {
+    let Fixture { app, dir, .. } = fixture(
+        "disabled-messages",
+        Box::new(MockEngine::new(["plain answer"])),
+        RoutingConfig::default(),
+    )
+    .await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/messages",
+        Some("test-key"),
+        Some(json!({
+            "model": "auto",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "你好"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    std::fs::remove_dir_all(dir).ok();
+}

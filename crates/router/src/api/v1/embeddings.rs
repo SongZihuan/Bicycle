@@ -21,6 +21,7 @@ use crate::{
         errors::{embed_error_response, openai_error},
     },
     inference::embeddings::dispatch_embed,
+    inference::upstream,
     state::AppState,
 };
 
@@ -29,15 +30,23 @@ pub async fn embeddings(
     State(state): State<AppState>,
     OpenAiJson(req): OpenAiJson<bicycle_protocol::openai::EmbeddingsRequest>,
 ) -> Response {
-    if state.repo.get(&req.model).is_none() {
-        return openai_error(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            format!("The model `{}` does not exist.", req.model),
-            Some("model"),
-            Some("model_not_found"),
-        );
-    }
+    let fallback = match upstream::resolve_target(&state.config.upstreams, &state.repo, &req.model)
+    {
+        upstream::ModelTarget::Upstream(provider) => {
+            let upstream_model = provider.upstream_model(&req.model);
+            return upstream::embeddings(provider, &req, &upstream_model).await;
+        }
+        upstream::ModelTarget::Unknown => {
+            return openai_error(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                format!("The model `{}` does not exist.", req.model),
+                Some("model"),
+                Some("model_not_found"),
+            );
+        }
+        upstream::ModelTarget::Local { fallback } => fallback,
+    };
     if embedding_is_tokens(&req.input) {
         return openai_error(
             StatusCode::BAD_REQUEST,
@@ -61,13 +70,21 @@ pub async fn embeddings(
     let dimensions = req.dimensions;
     let model_name = req.model.clone();
     let worker_request = EmbedRequest {
-        model_id: req.model,
+        model_id: req.model.clone(),
         inputs,
     };
 
     let embed_response = match dispatch_embed(&state.inference(), &worker_request).await {
         Ok(response) => response,
-        Err(err) => return embed_error_response(err),
+        Err(err) => {
+            if let Some(provider) = fallback
+                && upstream::can_fallback_embed(&err)
+            {
+                let upstream_model = provider.upstream_model(&req.model);
+                return upstream::embeddings(provider, &req, &upstream_model).await;
+            }
+            return embed_error_response(err);
+        }
     };
 
     let prompt_tokens = embed_response.prompt_tokens;

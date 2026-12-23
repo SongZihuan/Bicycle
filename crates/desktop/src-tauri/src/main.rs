@@ -78,6 +78,7 @@ fn main() -> tauri::Result<()> {
                     tracing::error!("bicycle router stopped: {err:#}");
                 }
             });
+            
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![router_access, pick_directory])

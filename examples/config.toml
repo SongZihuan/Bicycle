@@ -83,3 +83,20 @@ max_files = 7            # 保留最近 7 个文件，0 表示全部保留
 # intent = "tool_use"
 # model = "qwen2.5-7b-instruct-q4_k_m"
 # device = "phone-1"     # 可选：优先节点；不能服务或不健康时自动回退
+
+# 外部上游 provider 转接：本地 worker 不提供的模型（或 prefer = true 的同名模型）
+# 可转发到 OpenAI 兼容或 Anthropic 兼容服务；支持跨协议转换与本地无节点时自动回退。
+# [[upstreams]]
+# name = "openai"
+# kind = "openai"
+# base_url = "https://api.openai.com"
+# api_key_env = "OPENAI_API_KEY"
+# models = ["gpt-4o-mini"]
+#
+# [[upstreams]]
+# name = "claude"
+# kind = "anthropic"
+# base_url = "https://api.anthropic.com"
+# api_key_env = "ANTHROPIC_API_KEY"
+# models = ["claude-sonnet-4-5"]
+# prefer = false

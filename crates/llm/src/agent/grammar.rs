@@ -84,8 +84,9 @@ fn envelope_grammar(tools: &[ToolSpec], choice: &ToolChoice, allow_final: bool) 
         .map(|name| literal(&serde_json::to_string(name).expect("tool name is a string")))
         .collect::<Vec<_>>()
         .join(" | ");
-    // `{{`/`}}` are format escapes; the grammar itself has single braces.
-    let final_rule = r#""{{\"action\":\"final\",\"content\":" json-string "}""#;
+    // `final_rule` is interpolated by name (not passed through format! itself),
+    // so it must use a single `{`; `tool_rule` goes through format! and keeps `{{`.
+    let final_rule = r#""{\"action\":\"final\",\"content\":" json-string "}""#;
     let tool_rule = format!(
         r#""{{\"action\":\"tool\",\"name\":" ({name_rule}) ",\"arguments\":" json-value "}}""#
     );

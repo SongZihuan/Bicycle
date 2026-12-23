@@ -170,14 +170,7 @@ async fn agent_profiles_crud_validation_and_session_binding() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Read and update.
-    let (status, fetched) = call(
-        &app,
-        "GET",
-        "/control/agents/reviewer",
-        Some(&token),
-        None,
-    )
-    .await;
+    let (status, fetched) = call(&app, "GET", "/control/agents/reviewer", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(fetched["name"], "代码审查");
 
@@ -240,14 +233,7 @@ async fn agent_profiles_crud_validation_and_session_binding() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    let (status, _) = call(
-        &app,
-        "DELETE",
-        "/control/agents/tools",
-        Some(&token),
-        None,
-    )
-    .await;
+    let (status, _) = call(&app, "DELETE", "/control/agents/tools", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
     let (_, detail) = call(
         &app,

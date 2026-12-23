@@ -139,7 +139,7 @@ async fn configured_cors_allows_and_exposes_request_and_range_headers() {
                 .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
                 .header(
                     header::ACCESS_CONTROL_REQUEST_HEADERS,
-                    "x-request-id, authorization",
+                    "x-request-id, authorization, x-api-key, x-stainless-lang, x-stainless-package-version, anthropic-dangerous-direct-browser-access",
                 )
                 .body(Body::empty())
                 .unwrap(),
@@ -154,6 +154,14 @@ async fn configured_cors_allows_and_exposes_request_and_range_headers() {
         .unwrap_or("")
         .to_ascii_lowercase();
     assert!(allow_headers.contains("x-request-id"), "{allow_headers}");
+    assert!(
+        allow_headers.contains("x-stainless-lang"),
+        "{allow_headers}"
+    );
+    assert!(
+        allow_headers.contains("x-stainless-package-version"),
+        "{allow_headers}"
+    );
 
     let response = get(&app, "/healthz", &[("origin", "https://console.example")]).await;
     let expose = response

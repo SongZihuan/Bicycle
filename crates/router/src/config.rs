@@ -64,6 +64,10 @@ pub struct RouterConfig {
     pub agent: AgentConfig,
     /// Small-model task routing (`"model": "auto"`).
     pub routing: RoutingConfig,
+    /// External OpenAI / Anthropic compatible upstream providers. Models they
+    /// serve are relayed over HTTP when local workers do not handle them (or
+    /// immediately when the upstream sets `prefer = true`).
+    pub upstreams: Vec<UpstreamProvider>,
     pub log: LogConfig,
 }
 
@@ -222,6 +226,7 @@ impl Default for RouterConfig {
             api: ApiConfig::default(),
             agent: AgentConfig::default(),
             routing: RoutingConfig::default(),
+            upstreams: Vec::new(),
             log: LogConfig::default(),
             data_dir,
         }
@@ -297,6 +302,109 @@ pub struct RoutingRule {
     /// back to the scheduler's normal order.
     #[serde(default)]
     pub device: Option<String>,
+}
+
+/// Upstream wire protocol spoken by an external model provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamKind {
+    /// OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`).
+    #[default]
+    OpenAi,
+    /// Anthropic-compatible (`/v1/messages`, `/v1/messages/count_tokens`).
+    Anthropic,
+}
+
+/// One external OpenAI- or Anthropic-compatible model endpoint.
+///
+/// ```toml
+/// [[upstreams]]
+/// name = "openai"
+/// kind = "openai"
+/// base_url = "https://api.openai.com/v1"
+/// api_key_env = "OPENAI_API_KEY"
+/// models = ["gpt-4o-mini"]
+/// # prefer = true            # use upstream even for same-id local repo models
+/// # model_map = { "my-alias" = "gpt-4o-mini" }
+/// # ["*"] in `models` catches models no other route or worker claims.
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpstreamProvider {
+    /// Label reported as `owned_by` in `/v1/models` and used in logs.
+    pub name: String,
+    /// Wire protocol of this endpoint (`openai` or `anthropic`).
+    pub kind: UpstreamKind,
+    /// Base URL, with or without a trailing `/v1`.
+    pub base_url: String,
+    /// Literal API key sent upstream (`Authorization: Bearer` for OpenAI,
+    /// `x-api-key` for Anthropic).
+    pub api_key: Option<String>,
+    /// Environment variable read for the API key (used when `api_key` is unset).
+    pub api_key_env: Option<String>,
+    /// Public model ids routed here. `"*"` matches any model not matched exactly.
+    pub models: Vec<String>,
+    /// Optional public-name → upstream-model-id alias table.
+    pub model_map: std::collections::BTreeMap<String, String>,
+    /// Route listed models here even if the local repository has the same id.
+    pub prefer: bool,
+    /// Max seconds to wait for upstream response headers (time-to-first-byte).
+    pub timeout_secs: u64,
+}
+
+impl Default for UpstreamProvider {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: UpstreamKind::default(),
+            base_url: String::new(),
+            api_key: None,
+            api_key_env: None,
+            models: Vec::new(),
+            model_map: std::collections::BTreeMap::new(),
+            prefer: false,
+            timeout_secs: 300,
+        }
+    }
+}
+
+impl UpstreamProvider {
+    /// Exact (non-wildcard) match: listed in `models` or a key of `model_map`.
+    pub fn serves_exact(&self, model: &str) -> bool {
+        self.models.iter().any(|entry| entry == model) || self.model_map.contains_key(model)
+    }
+
+    /// Whether this upstream can serve `model` (including `"*"` catch-all).
+    pub fn serves(&self, model: &str) -> bool {
+        self.serves_exact(model) || self.models.iter().any(|entry| entry == "*")
+    }
+
+    /// Model id to send to the upstream (`model_map` alias, else `model` itself).
+    pub fn upstream_model(&self, model: &str) -> String {
+        self.model_map
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| model.to_owned())
+    }
+
+    /// Resolved API key: literal `api_key` first, then `api_key_env`.
+    pub fn api_key(&self) -> Option<String> {
+        if let Some(key) = self
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            return Some(key.to_owned());
+        }
+        let env_name = self.api_key_env.as_deref()?.trim();
+        if env_name.is_empty() {
+            return None;
+        }
+        std::env::var(env_name)
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+    }
 }
 
 impl Default for LogConfig {

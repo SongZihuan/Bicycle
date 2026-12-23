@@ -5,6 +5,7 @@ pub mod auth;
 pub mod control;
 pub mod errors;
 pub mod public;
+pub mod server;
 pub mod sse;
 pub mod v1;
 
@@ -87,6 +88,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(v1::routes(&state))
         .merge(control::routes(&state))
+        .merge(server::routes(&state))
         .merge(public::routes())
         .layer(middleware)
         .with_state(state)
@@ -125,6 +127,14 @@ pub(crate) fn cors_layer(api: &ApiConfig) -> CorsLayer {
             axum::http::HeaderName::from_static("x-api-key"),
             axum::http::HeaderName::from_static("anthropic-version"),
             axum::http::HeaderName::from_static("anthropic-beta"),
+            axum::http::HeaderName::from_static("anthropic-dangerous-direct-browser-access"),
+            axum::http::HeaderName::from_static("x-stainless-lang"),
+            axum::http::HeaderName::from_static("x-stainless-os"),
+            axum::http::HeaderName::from_static("x-stainless-arch"),
+            axum::http::HeaderName::from_static("x-stainless-runtime"),
+            axum::http::HeaderName::from_static("x-stainless-runtime-version"),
+            axum::http::HeaderName::from_static("x-stainless-package-version"),
+            axum::http::HeaderName::from_static("x-stainless-async"),
         ])
         .expose_headers(expose)
 }
@@ -168,6 +178,113 @@ where
                     None,
                     Some(code),
                 )
+            })
+    }
+}
+
+/// JSON body extractor for Anthropic `/v1/messages*` handlers, returning the
+/// Anthropic error envelope (`{"type":"error","error":{...}}`) on bad bodies.
+/// Body extractor for `/v1/messages` returning the SDK [`anthropic::types::messages::MessageCreateParams`]
+/// plus the `stream` flag (the SDK type intentionally ignores `stream` in its body deserializer).
+pub struct MessagesJson(
+    pub bicycle_protocol::anthropic::MessageCreateParams,
+    pub bool,
+);
+
+impl<S> axum::extract::FromRequest<S> for MessagesJson
+where
+    S: Send + Sync,
+{
+    type Rejection = axum::response::Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        use axum::extract::rejection::JsonRejection;
+        use axum::response::IntoResponse;
+
+        let value = match Json::<serde_json::Value>::from_request(req, state).await {
+            Ok(Json(value)) => value,
+            Err(err) => {
+                let status = match &err {
+                    JsonRejection::MissingJsonContentType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    JsonRejection::JsonSyntaxError(_) | JsonRejection::JsonDataError(_) => {
+                        StatusCode::BAD_REQUEST
+                    }
+                    _ => err.status(),
+                };
+                return Err((
+                    status,
+                    Json(bicycle_protocol::anthropic::error_response(
+                        "invalid_request_error",
+                        err.body_text(),
+                    )),
+                )
+                    .into_response());
+            }
+        };
+        let stream = match value.get("stream").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => match v.as_bool() {
+                Some(flag) => flag,
+                None => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        Json(bicycle_protocol::anthropic::error_response(
+                            "invalid_request_error",
+                            "stream: input should be a valid boolean",
+                        )),
+                    )
+                        .into_response());
+                }
+            },
+        };
+        match serde_json::from_value::<bicycle_protocol::anthropic::MessageCreateParams>(value) {
+            Ok(params) => Ok(Self(params, stream)),
+            Err(err) => Err((
+                StatusCode::BAD_REQUEST,
+                Json(bicycle_protocol::anthropic::error_response(
+                    "invalid_request_error",
+                    err.to_string(),
+                )),
+            )
+                .into_response()),
+        }
+    }
+}
+
+pub struct AnthropicJson<T>(pub T);
+
+impl<S, T> axum::extract::FromRequest<S> for AnthropicJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = axum::response::Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        use axum::extract::rejection::JsonRejection;
+        use axum::response::IntoResponse;
+
+        Json::<T>::from_request(req, state)
+            .await
+            .map(|Json(value)| Self(value))
+            .map_err(|err| {
+                let (status, kind) = match &err {
+                    JsonRejection::MissingJsonContentType(_) => {
+                        (StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request_error")
+                    }
+                    JsonRejection::JsonSyntaxError(_) | JsonRejection::JsonDataError(_) => {
+                        (StatusCode::BAD_REQUEST, "invalid_request_error")
+                    }
+                    _ => (err.status(), "invalid_request_error"),
+                };
+                (
+                    status,
+                    Json(bicycle_protocol::anthropic::error_response(
+                        kind,
+                        err.body_text(),
+                    )),
+                )
+                    .into_response()
             })
     }
 }

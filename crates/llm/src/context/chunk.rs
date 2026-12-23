@@ -98,6 +98,105 @@ pub fn split_text(text: &str, max_chars: usize, overlap: usize) -> Vec<TextChunk
     chunks
 }
 
+/// Split `text` into windows bounded by *estimated tokens* rather than raw
+/// characters, packing whole lines whenever possible.
+///
+/// English and source code tokenize to far fewer tokens per character than
+/// Chinese. Splitting by characters underfills code chunks and multiplies the
+/// number of map calls an on-device model must run; splitting by estimated
+/// tokens keeps each chunk close to `max_tokens` for both scripts. `overlap_tokens`
+/// of trailing lines are repeated in the next window for continuity.
+/// Split `text` into windows bounded by *estimated tokens* rather than raw
+/// characters, packing whole lines whenever possible.
+///
+/// English and source code tokenize to far fewer tokens per character than
+/// Chinese. Splitting by characters underfills code chunks and multiplies the
+/// number of map calls an on-device model must run; splitting by estimated
+/// tokens keeps each chunk close to `max_tokens` for both scripts. `overlap_tokens`
+/// of trailing lines are repeated in the next window for continuity.
+pub fn split_text_by_tokens(
+    text: &str,
+    max_tokens: usize,
+    overlap_tokens: usize,
+) -> Vec<TextChunk> {
+    use super::budget::estimate_tokens;
+
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let max_tokens = max_tokens.max(16);
+    let overlap_tokens = overlap_tokens.min(max_tokens / 3);
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    // Drop only the synthetic empty trailing piece after a final newline.
+    let lines = if raw_lines.last().is_some_and(|last| last.is_empty()) {
+        &raw_lines[..raw_lines.len() - 1]
+    } else {
+        &raw_lines[..]
+    };
+
+    let mut chunks = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+
+    let flush = |cur: &mut Vec<usize>, chunks: &mut Vec<TextChunk>| {
+        if cur.is_empty() {
+            return;
+        }
+        let first = cur[0];
+        let last = cur[cur.len() - 1];
+        let body = lines[first..=last].join("\n");
+        if !body.trim().is_empty() {
+            chunks.push(TextChunk {
+                index: chunks.len(),
+                start_line: first + 1,
+                end_line: last + 1,
+                text: body,
+            });
+        }
+        cur.clear();
+    };
+
+    for (i, line) in lines.iter().enumerate() {
+        let line_tokens = estimate_tokens(line) + 1;
+        if line_tokens > max_tokens {
+            flush(&mut cur, &mut chunks);
+            // 1 char costs at most 1 estimated token, so max_chars = max_tokens
+            // guarantees every piece stays inside the token budget.
+            for piece in split_text(line, max_tokens, overlap_tokens) {
+                chunks.push(TextChunk {
+                    index: chunks.len(),
+                    start_line: i + 1,
+                    end_line: i + 1,
+                    text: piece.text,
+                });
+            }
+            continue;
+        }
+
+        let cur_tokens: usize = cur.iter().map(|&idx| estimate_tokens(lines[idx]) + 1).sum();
+        if !cur.is_empty() && cur_tokens + line_tokens > max_tokens {
+            let overlap_indices: Vec<usize> = {
+                let mut rev = Vec::new();
+                let mut used = 0usize;
+                for &idx in cur.iter().rev() {
+                    let t = estimate_tokens(lines[idx]) + 1;
+                    if used + t > overlap_tokens {
+                        break;
+                    }
+                    used += t;
+                    rev.push(idx);
+                }
+                rev.reverse();
+                rev
+            };
+            flush(&mut cur, &mut chunks);
+            cur = overlap_indices;
+        }
+        cur.push(i);
+    }
+    flush(&mut cur, &mut chunks);
+    chunks
+}
+
 /// Byte offset after `count` characters starting at `start`.
 fn advance_chars(text: &str, start: usize, count: usize) -> usize {
     if count == 0 {
@@ -177,5 +276,45 @@ mod tests {
         // the end; overlap may repeat characters, which is intentional.
         assert!(chunks.iter().all(|chunk| text.contains(&chunk.text)));
         assert!(text.ends_with(&chunks.last().unwrap().text));
+    }
+
+    #[test]
+    fn token_split_fits_budget_for_cjk_and_code() {
+        use super::super::budget::estimate_tokens;
+
+        let cjk = (1..=200)
+            .map(|i| format!("第 {i} 行中文内容，用于测试按 token 分块的效果与行号范围。"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let chunks = split_text_by_tokens(&cjk, 120, 20);
+        assert!(chunks.len() > 3);
+        assert!(
+            chunks
+                .iter()
+                .all(|c| estimate_tokens(&c.text) <= 120 || c.text.chars().count() <= 120)
+        );
+        assert_eq!(chunks.first().unwrap().start_line, 1);
+        assert_eq!(chunks.last().unwrap().end_line, 200);
+        assert!(
+            chunks
+                .windows(2)
+                .all(|w| w[1].start_line <= w[0].end_line + 1)
+        );
+
+        // ASCII code: 120 tokens is ~480 chars, so lines should pack denser
+        // than a naive 120-char splitter.
+        let code = (1..=200)
+            .map(|i| format!("pub fn function_number_{i}() -> u32 {{ {i} * 2 }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let by_tokens = split_text_by_tokens(&code, 120, 12);
+        let by_chars = split_text(&code, 120, 12);
+        assert!(
+            by_tokens.len() < by_chars.len() / 2,
+            "{} vs {}",
+            by_tokens.len(),
+            by_chars.len()
+        );
+        assert!(by_tokens.iter().all(|c| estimate_tokens(&c.text) <= 120));
     }
 }

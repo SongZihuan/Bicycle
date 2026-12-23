@@ -155,25 +155,6 @@ fn worker_error_parts(
     (status, kind, message, None, Some(code))
 }
 
-/// Shared OpenAI error body for an aggregation failure (used by SSE streams).
-pub(crate) fn aggregate_error_body(err: &AggregateError) -> ErrorResponse {
-    match err {
-        AggregateError::Worker { code, message, .. } => worker_error_body(*code, message.clone()),
-        AggregateError::Timeout { .. } => ErrorResponse::new(
-            "timeout",
-            "The worker did not answer in time.",
-            None,
-            Some("worker_timeout"),
-        ),
-        AggregateError::Disconnected { .. } => ErrorResponse::new(
-            "server_error",
-            "The worker connection closed before the request finished.",
-            None,
-            Some("worker_disconnected"),
-        ),
-    }
-}
-
 /// HTTP response for a non-streaming aggregation failure.
 pub(crate) fn aggregate_error_response(err: &AggregateError) -> Response {
     match err {
@@ -414,9 +395,9 @@ impl IntoResponse for SendMessageError {
                 StatusCode::NOT_FOUND
             }
             SendMessageError::SessionBusy => StatusCode::CONFLICT,
-            SendMessageError::EmptyContent | SendMessageError::ModelRequired => {
-                StatusCode::BAD_REQUEST
-            }
+            SendMessageError::EmptyContent
+            | SendMessageError::ModelRequired
+            | SendMessageError::Workspace(_) => StatusCode::BAD_REQUEST,
         };
         control_error(status, self.to_string())
     }

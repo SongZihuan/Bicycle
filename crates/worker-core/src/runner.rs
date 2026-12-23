@@ -1006,6 +1006,9 @@ fn switch_model(
     let mut seq = Seq::default();
     let target = request.model_id;
     let requested_ctx = request.n_ctx;
+    // Reload a resident model when the router explicitly asks for a different
+    // context size than it was loaded with (e.g. a small preload context).
+    let context_matches = requested_ctx == 0 || requested_ctx == active_load.n_ctx;
 
     // A previous failed load may have left the engine in an unknown state.
     if *lifecycle == Lifecycle::Failed {
@@ -1025,7 +1028,10 @@ fn switch_model(
 
     // Switching to the serving model is a no-op, but still terminal for the
     // request's event stream.
-    if *lifecycle == Lifecycle::Ready && previous.as_deref() == Some(target.as_str()) {
+    if *lifecycle == Lifecycle::Ready
+        && previous.as_deref() == Some(target.as_str())
+        && context_matches
+    {
         send_switch(
             events,
             &mut seq,
@@ -1717,6 +1723,40 @@ mod tests {
         switch_outcome(&mut rx, "sw-2").await;
         wait_switch_done(&handle).await;
         assert_eq!(last_load.lock().unwrap().n_ctx, 2048);
+    }
+
+    #[tokio::test]
+    async fn same_model_switch_reloads_when_requested_context_differs() {
+        let engine = MockEngine::default();
+        let last_load = engine.last_load.clone();
+        let unloads = engine.unloads.clone();
+        let handle = RunnerHandle::spawn(Box::new(engine), 8);
+        let (tx, mut rx) = mpsc::channel(64);
+        handle
+            .load("load-a".into(), "a".into(), 512, tx.clone())
+            .await
+            .unwrap();
+        wait_model_ready(&mut rx, "a").await;
+        assert_eq!(last_load.lock().unwrap().n_ctx, 512);
+
+        // Same model, same n_ctx -> no reload.
+        let mut req = switch_request("a", BusyPolicy::Drain);
+        req.n_ctx = 512;
+        handle.switch("sw-same".into(), req, tx.clone()).await.unwrap();
+        let (_, err) = switch_outcome(&mut rx, "sw-same").await;
+        assert!(err.is_empty(), "{err}");
+        wait_switch_done(&handle).await;
+        assert_eq!(unloads.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Same model, different explicit n_ctx -> reload with new context.
+        let mut req = switch_request("a", BusyPolicy::Drain);
+        req.n_ctx = 8192;
+        handle.switch("sw-diff".into(), req, tx).await.unwrap();
+        let (_, err) = switch_outcome(&mut rx, "sw-diff").await;
+        assert!(err.is_empty(), "{err}");
+        wait_switch_done(&handle).await;
+        assert_eq!(last_load.lock().unwrap().n_ctx, 8192);
+        assert_eq!(unloads.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

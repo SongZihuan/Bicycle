@@ -126,6 +126,9 @@ pub struct CompletionRequest {
     pub max_tokens: u32,
     pub temperature: f32,
     pub stop: Vec<String>,
+    /// Optional GBNF grammar for constrained decoding on workers that support
+    /// it (`GenerateRequest.grammar_gbnf`). `None` means unconstrained sampling.
+    pub grammar_gbnf: Option<String>,
 }
 
 impl CompletionRequest {
@@ -136,6 +139,7 @@ impl CompletionRequest {
             max_tokens: 512,
             temperature: 0.2,
             stop: Vec::new(),
+            grammar_gbnf: None,
         }
     }
 }
@@ -184,9 +188,9 @@ impl CompletionStream {
         }
     }
 
-    pub(crate) fn from_receiver(
-        receiver: mpsc::Receiver<Result<StreamEvent, ProviderError>>,
-    ) -> Self {
+    /// Wrap a channel of stream events into a `CompletionStream` (for custom
+    /// providers bridging external runtimes such as local worker loops).
+    pub fn from_receiver(receiver: mpsc::Receiver<Result<StreamEvent, ProviderError>>) -> Self {
         Self {
             buffered: VecDeque::new(),
             receiver: Some(receiver),

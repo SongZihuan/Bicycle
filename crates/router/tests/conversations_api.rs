@@ -248,7 +248,7 @@ async fn v1_conversations_require_a_key_when_configured() {
 }
 
 #[tokio::test]
-async fn chat_rejects_unknown_conversation_id() {
+async fn chat_ignores_private_conversation_id_extension() {
     let dir = temp_dir("chat");
     let model_dir = dir.join("repo").join("models").join("mock-model");
     std::fs::create_dir_all(&model_dir).unwrap();
@@ -280,8 +280,10 @@ async fn chat_rejects_unknown_conversation_id() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "conversation_not_found");
+    // `conversation_id` is not on the OpenAI chat SDK type; it is ignored as an
+    // unknown key rather than 404ing on a conversation lookup.
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_ne!(body["error"]["code"], "conversation_not_found");
 
     std::fs::remove_dir_all(dir).unwrap();
 }

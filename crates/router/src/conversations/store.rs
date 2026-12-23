@@ -692,6 +692,106 @@ pub fn truncate_title(text: &str) -> String {
     title
 }
 
+/// One cached Responses API object (local `store: true` or bridged upstream).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredResponse {
+    pub id: String,
+    pub model: String,
+    pub status: String,
+    pub body: serde_json::Value,
+    pub input_items: serde_json::Value,
+    /// Flattened prior chat messages (`ChatMessage` JSON) for `previous_response_id`.
+    pub context_messages: serde_json::Value,
+    /// Upstream provider name when cached from an OpenAI upstream (`""` = local).
+    pub provider: String,
+    pub upstream_id: String,
+}
+
+const STORED_RESPONSE_COLS: &str =
+    "id, model, status, body, input_items, context_messages,      provider, upstream_id";
+
+#[derive(sqlx::FromRow)]
+struct StoredResponseRow {
+    id: String,
+    model: String,
+    status: String,
+    body: String,
+    input_items: String,
+    context_messages: String,
+    provider: String,
+    upstream_id: String,
+}
+
+impl From<StoredResponseRow> for StoredResponse {
+    fn from(row: StoredResponseRow) -> Self {
+        Self {
+            id: row.id,
+            model: row.model,
+            status: row.status,
+            body: serde_json::from_str(&row.body).unwrap_or(serde_json::Value::Null),
+            input_items: serde_json::from_str(&row.input_items)
+                .unwrap_or_else(|_| serde_json::json!([])),
+            context_messages: serde_json::from_str(&row.context_messages)
+                .unwrap_or_else(|_| serde_json::json!([])),
+            provider: row.provider,
+            upstream_id: row.upstream_id,
+        }
+    }
+}
+
+impl SessionStore {
+    /// Insert or replace a cached response; caps the cache at 10,000 newest rows.
+    pub async fn put_stored_response(&self, record: &StoredResponse) -> Result<(), SessionError> {
+        let body = serde_json::to_string(&record.body).unwrap_or_else(|_| "null".to_owned());
+        let input_items =
+            serde_json::to_string(&record.input_items).unwrap_or_else(|_| "[]".to_owned());
+        let context_messages =
+            serde_json::to_string(&record.context_messages).unwrap_or_else(|_| "[]".to_owned());
+        sqlx::query(
+            "INSERT INTO stored_responses (id, model, status, body, input_items, context_messages, provider, upstream_id, created_at)              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)              ON CONFLICT(id) DO UPDATE SET model = excluded.model, status = excluded.status, body = excluded.body,              input_items = excluded.input_items, context_messages = excluded.context_messages,              provider = excluded.provider, upstream_id = excluded.upstream_id, created_at = excluded.created_at",
+        )
+        .bind(&record.id)
+        .bind(&record.model)
+        .bind(&record.status)
+        .bind(body)
+        .bind(input_items)
+        .bind(context_messages)
+        .bind(&record.provider)
+        .bind(&record.upstream_id)
+        .bind(self.next_ms())
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "DELETE FROM stored_responses WHERE id IN (              SELECT id FROM stored_responses ORDER BY created_at DESC LIMIT -1 OFFSET 10000)",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_stored_response(
+        &self,
+        id: &str,
+    ) -> Result<Option<StoredResponse>, SessionError> {
+        let row = sqlx::query_as::<_, StoredResponseRow>(&format!(
+            "SELECT {STORED_RESPONSE_COLS} FROM stored_responses WHERE id = ?1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    /// Delete a cached response; returns false when the id was unknown.
+    pub async fn delete_stored_response(&self, id: &str) -> Result<bool, SessionError> {
+        let result = sqlx::query("DELETE FROM stored_responses WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
     #[error("sqlite: {0}")]
@@ -707,6 +807,30 @@ pub enum SessionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stored_responses_upsert_get_and_delete() {
+        let store = SessionStore::open_in_memory().await.unwrap();
+        assert!(store.get_stored_response("r1").await.unwrap().is_none());
+        let mut rec = StoredResponse {
+            id: "r1".into(),
+            model: "m".into(),
+            status: "completed".into(),
+            body: serde_json::json!({ "id": "r1", "status": "completed" }),
+            input_items: serde_json::json!([{ "role": "user", "content": "hi" }]),
+            context_messages: serde_json::json!([]),
+            provider: String::new(),
+            upstream_id: String::new(),
+        };
+        store.put_stored_response(&rec).await.unwrap();
+        rec.status = "in_progress".into();
+        store.put_stored_response(&rec).await.unwrap();
+        let got = store.get_stored_response("r1").await.unwrap().unwrap();
+        assert_eq!(got.status, "in_progress");
+        assert_eq!(got.input_items[0]["role"], "user");
+        assert!(store.delete_stored_response("r1").await.unwrap());
+        assert!(!store.delete_stored_response("r1").await.unwrap());
+    }
 
     #[tokio::test]
     async fn create_append_list_and_delete() {
@@ -807,7 +931,10 @@ mod tests {
         );
 
         assert!(store.set_agent(&session.id, None).await.unwrap());
-        assert_eq!(store.get(&session.id).await.unwrap().unwrap().agent_id, None);
+        assert_eq!(
+            store.get(&session.id).await.unwrap().unwrap().agent_id,
+            None
+        );
         assert!(!store.set_agent("missing", Some("tools")).await.unwrap());
     }
 

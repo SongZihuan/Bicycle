@@ -7,8 +7,11 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+use tokio::sync::mpsc;
+
 use crate::{
-    agent::{Agent, AgentError, AgentOptions, AgentOutcome},
+    agent::{Agent, AgentError, AgentEvent, AgentOptions, AgentOutcome},
+    context::ContextManager,
     mcp::{McpConfig, McpManager, McpTools},
     provider::{HttpProvider, ProviderConfig, ProviderError, ProviderKind},
     workspace::{Workspace, WorkspaceError},
@@ -140,7 +143,16 @@ impl AgentRuntime {
         &self.config
     }
 
-    /// Run one prompt to completion in the current task.
+    /// Start a stateful multi-turn session sharing this configuration.
+    ///
+    /// Unlike [`run_once`](Self::run_once), the returned [`AgentSession`] keeps
+    /// conversation context, session digest, recall index and MCP connections
+    /// across prompts, and consolidates history after every completed turn.
+    pub async fn session(&self) -> Result<AgentSession, RuntimeError> {
+        AgentSession::new(self.config.clone()).await
+    }
+
+    /// Run one prompt to completion in a fresh session (no cross-turn memory).
     pub async fn run_once(&self, prompt: &str) -> Result<AgentOutcome, RuntimeError> {
         let provider = HttpProvider::new(self.config.provider.clone())?;
         let workspace = Workspace::open(self.config.workspace.clone())?;
@@ -178,5 +190,106 @@ impl AgentRuntime {
         let runtime = self.clone();
         let prompt = prompt.into();
         tokio::spawn(async move { runtime.run_once(&prompt).await })
+    }
+}
+
+/// A multi-turn session with persistent context, recall and MCP connections.
+pub struct AgentSession {
+    config: RuntimeConfig,
+    mcp_tools: McpTools,
+    events: Option<mpsc::UnboundedSender<AgentEvent>>,
+    agent: Agent<HttpProvider, McpTools>,
+}
+
+impl AgentSession {
+    /// Build a session, connecting any configured stdio MCP servers.
+    pub async fn new(config: RuntimeConfig) -> Result<Self, RuntimeError> {
+        Self::with_events(config, None).await
+    }
+
+    /// Build a session that also emits progress [`AgentEvent`]s.
+    pub async fn with_events(
+        config: RuntimeConfig,
+        events: Option<mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Result<Self, RuntimeError> {
+        let mcp_tools = McpTools::new(Arc::new(McpManager::connect(&config.mcp).await));
+        let agent = build_session_agent(&config, &mcp_tools, events.clone())?;
+        Ok(Self {
+            config,
+            mcp_tools,
+            events,
+            agent,
+        })
+    }
+
+    /// Run one user turn and consolidate session memory afterwards.
+    pub async fn send(&mut self, prompt: &str) -> Result<AgentOutcome, RuntimeError> {
+        self.agent.run(prompt).await.map_err(RuntimeError::Agent)
+    }
+
+    /// Answer a question about a file with bounded, line-cited reading.
+    pub async fn deep_read(
+        &mut self,
+        path: &str,
+        question: &str,
+    ) -> Result<crate::agent::DeepReadOutcome, RuntimeError> {
+        self.agent
+            .deep_read(path, question)
+            .await
+            .map_err(RuntimeError::Agent)
+    }
+
+    pub fn context(&self) -> &ContextManager {
+        self.agent.context()
+    }
+
+    /// Clear conversation history and session digest while keeping MCP servers
+    /// alive (no subprocess respawn).
+    pub fn reset(&mut self) -> Result<(), RuntimeError> {
+        self.agent = build_session_agent(&self.config, &self.mcp_tools, self.events.clone())?;
+        Ok(())
+    }
+}
+
+fn build_session_agent(
+    config: &RuntimeConfig,
+    mcp_tools: &McpTools,
+    events: Option<mpsc::UnboundedSender<AgentEvent>>,
+) -> Result<Agent<HttpProvider, McpTools>, RuntimeError> {
+    let provider = HttpProvider::new(config.provider.clone())?;
+    let workspace = Workspace::open(config.workspace.clone())?;
+    let mut agent = Agent::with_tools(provider, workspace, config.agent.clone(), mcp_tools.clone());
+    if let Some(events) = events {
+        agent = agent.with_events(events);
+    }
+    Ok(agent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_reset_keeps_agent_ready_without_network_calls() {
+        let dir = std::env::temp_dir().join(format!(
+            "bicycle-llm-session-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let provider =
+            ProviderConfig::new(ProviderKind::OpenAi, "http://127.0.0.1:9/v1", "edge-model");
+        let config = RuntimeConfig::new(provider, &dir);
+        let mut session = AgentSession::new(config).await.expect("session builds");
+        assert_eq!(session.context().current_turn(), 0);
+        session.reset().expect("reset rebuilds agent");
+        assert_eq!(session.context().current_turn(), 0);
+        assert!(
+            session.context().segments().next().is_some(),
+            "system prompt re-pinned"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

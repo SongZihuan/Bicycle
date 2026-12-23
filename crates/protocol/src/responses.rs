@@ -1,18 +1,17 @@
 //! OpenAI Responses API wire types backed by `async-openai`'s SDK types.
 
-use std::ops::{Deref, DerefMut};
-
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 pub use async_openai::types::chat::StopConfiguration;
 pub use async_openai::types::responses::{
-    AssistantRole, CreateResponse, IncompleteDetails, InputItem, InputParam, Instructions,
-    OutputContent, OutputItem, OutputMessage, OutputMessageContent, OutputStatus,
-    OutputTextContent, Response, ResponseContentPartAddedEvent, ResponseContentPartDoneEvent,
-    ResponseCreatedEvent, ResponseError, ResponseErrorCode, ResponseFailedEvent,
+    AssistantRole, CreateResponse, FunctionTool, FunctionToolCall, IncompleteDetails, InputItem,
+    InputParam, Instructions, OutputContent, OutputItem, OutputMessage, OutputMessageContent,
+    OutputStatus, OutputTextContent, Response, ResponseContentPartAddedEvent,
+    ResponseContentPartDoneEvent, ResponseCreatedEvent, ResponseError, ResponseErrorCode,
+    ResponseFailedEvent, ResponseFunctionCallArgumentsDeltaEvent,
+    ResponseFunctionCallArgumentsDoneEvent, ResponseOutputItemAddedEvent,
     ResponseOutputItemDoneEvent, ResponseStreamEvent, ResponseTextDeltaEvent,
-    ResponseTextDoneEvent, Status as ResponseStatus,
+    ResponseTextDoneEvent, Status as ResponseStatus, TextResponseFormatConfiguration,
 };
 pub use async_openai::types::responses::{ResponseCompletedEvent, ResponseUsage};
 
@@ -66,113 +65,6 @@ pub fn input_messages(input: &InputParam) -> Vec<InputMessageText> {
                 }
             })
             .collect(),
-    }
-}
-
-/// `POST /v1/responses` request wrapping the SDK [`CreateResponse`].
-///
-/// `stop` (not part of the SDK's `CreateResponse`), `session_id` and `input`
-/// optionality live on the wrapper. `tools` stays raw JSON so the router can
-/// reject tool requests with its own error body instead of a serde error.
-#[derive(Debug, Clone)]
-pub struct ResponsesRequest {
-    pub params: CreateResponse,
-    pub input: Option<InputParam>,
-    pub stop: Option<Stop>,
-    pub session_id: Option<String>,
-    pub tools: Option<Value>,
-}
-
-impl Deref for ResponsesRequest {
-    type Target = CreateResponse;
-
-    fn deref(&self) -> &Self::Target {
-        &self.params
-    }
-}
-
-impl DerefMut for ResponsesRequest {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.params
-    }
-}
-
-impl ResponsesRequest {
-    pub fn is_streaming(&self) -> bool {
-        self.stream.unwrap_or(false)
-    }
-
-    pub fn model_name(&self) -> &str {
-        self.model.as_deref().unwrap_or("")
-    }
-}
-
-impl<'de> Deserialize<'de> for ResponsesRequest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut value = Value::deserialize(deserializer)?;
-        let mut take = |key: &str| -> Value {
-            value
-                .as_object_mut()
-                .and_then(|map| map.remove(key))
-                .unwrap_or(Value::Null)
-        };
-        let input_raw = take("input");
-        let input = if input_raw.is_null() {
-            None
-        } else {
-            Some(
-                serde_json::from_value::<InputParam>(input_raw)
-                    .map_err(serde::de::Error::custom)?,
-            )
-        };
-        let stop = serde_json::from_value::<Option<Stop>>(take("stop"))
-            .map_err(serde::de::Error::custom)?;
-        let session_id = serde_json::from_value::<Option<String>>(take("session_id"))
-            .map_err(serde::de::Error::custom)?;
-        let tools = take("tools");
-        let tools = (!tools.is_null()).then_some(tools);
-
-        // `CreateResponse.input` is non-optional on the SDK type; feed a stub
-        // when the client omitted `input` so router can emit its own 400.
-        value["input"] = match &input {
-            Some(input) => serde_json::to_value(input).map_err(serde::de::Error::custom)?,
-            None => Value::String(String::new()),
-        };
-        let params: CreateResponse =
-            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        Ok(Self {
-            params,
-            input,
-            stop,
-            session_id,
-            tools,
-        })
-    }
-}
-
-impl Serialize for ResponsesRequest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut value = serde_json::to_value(&self.params).map_err(serde::ser::Error::custom)?;
-        match &self.input {
-            Some(input) => {
-                value["input"] = serde_json::to_value(input).map_err(serde::ser::Error::custom)?
-            }
-            None => {
-                if let Some(map) = value.as_object_mut() {
-                    map.remove("input");
-                }
-            }
-        }
-        if let Some(stop) = &self.stop {
-            value["stop"] = serde_json::to_value(stop).map_err(serde::ser::Error::custom)?;
-        }
-        if let Some(session_id) = &self.session_id {
-            value["session_id"] = Value::String(session_id.clone());
-        }
-        if let Some(tools) = &self.tools {
-            value["tools"] = tools.clone();
-        }
-        value.serialize(serializer)
     }
 }
 
@@ -245,13 +137,81 @@ pub fn event_name(event: &ResponseStreamEvent) -> &'static str {
         ResponseStreamEvent::ResponseCreated(_) => "response.created",
         ResponseStreamEvent::ResponseCompleted(_) => "response.completed",
         ResponseStreamEvent::ResponseFailed(_) => "response.failed",
+        ResponseStreamEvent::ResponseInProgress(_) => "response.in_progress",
+        ResponseStreamEvent::ResponseOutputItemAdded(_) => "response.output_item.added",
         ResponseStreamEvent::ResponseOutputItemDone(_) => "response.output_item.done",
+        ResponseStreamEvent::ResponseFunctionCallArgumentsDelta(_) => {
+            "response.function_call_arguments.delta"
+        }
+        ResponseStreamEvent::ResponseFunctionCallArgumentsDone(_) => {
+            "response.function_call_arguments.done"
+        }
         ResponseStreamEvent::ResponseContentPartAdded(_) => "response.content_part.added",
         ResponseStreamEvent::ResponseOutputTextDelta(_) => "response.output_text.delta",
         ResponseStreamEvent::ResponseOutputTextDone(_) => "response.output_text.done",
         ResponseStreamEvent::ResponseContentPartDone(_) => "response.content_part.done",
         _ => "response.event",
     }
+}
+
+/// Function-call output item (`type: "function_call"`).
+pub fn output_function_call(
+    item_id: &str,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    status: OutputStatus,
+) -> OutputItem {
+    OutputItem::FunctionCall(FunctionToolCall {
+        arguments: arguments.to_owned(),
+        call_id: call_id.to_owned(),
+        namespace: None,
+        name: name.to_owned(),
+        id: Some(item_id.to_owned()),
+        status: Some(status),
+        caller: None,
+        r#async: None,
+    })
+}
+
+pub fn response_output_item_added(seq: u64, index: u32, item: OutputItem) -> ResponseStreamEvent {
+    ResponseStreamEvent::ResponseOutputItemAdded(ResponseOutputItemAddedEvent {
+        sequence_number: seq,
+        output_index: index,
+        item,
+    })
+}
+
+pub fn response_function_call_arguments_delta(
+    seq: u64,
+    item_id: &str,
+    output_index: u32,
+    delta: impl Into<String>,
+) -> ResponseStreamEvent {
+    ResponseStreamEvent::ResponseFunctionCallArgumentsDelta(
+        ResponseFunctionCallArgumentsDeltaEvent {
+            sequence_number: seq,
+            item_id: item_id.to_owned(),
+            output_index,
+            delta: delta.into(),
+        },
+    )
+}
+
+pub fn response_function_call_arguments_done(
+    seq: u64,
+    item_id: &str,
+    name: Option<String>,
+    output_index: u32,
+    arguments: impl Into<String>,
+) -> ResponseStreamEvent {
+    ResponseStreamEvent::ResponseFunctionCallArgumentsDone(ResponseFunctionCallArgumentsDoneEvent {
+        name,
+        sequence_number: seq,
+        item_id: item_id.to_owned(),
+        output_index,
+        arguments: arguments.into(),
+    })
 }
 
 pub fn response_created(seq: u64, response: Response) -> ResponseStreamEvent {
@@ -286,12 +246,13 @@ pub fn response_output_item_done(seq: u64, index: u32, item: OutputItem) -> Resp
 pub fn response_content_part_added(
     seq: u64,
     item_id: &str,
+    output_index: u32,
     part: OutputContent,
 ) -> ResponseStreamEvent {
     ResponseStreamEvent::ResponseContentPartAdded(ResponseContentPartAddedEvent {
         sequence_number: seq,
         item_id: item_id.to_owned(),
-        output_index: 0,
+        output_index,
         content_index: 0,
         part,
     })
@@ -300,12 +261,13 @@ pub fn response_content_part_added(
 pub fn response_content_part_done(
     seq: u64,
     item_id: &str,
+    output_index: u32,
     part: OutputContent,
 ) -> ResponseStreamEvent {
     ResponseStreamEvent::ResponseContentPartDone(ResponseContentPartDoneEvent {
         sequence_number: seq,
         item_id: item_id.to_owned(),
-        output_index: 0,
+        output_index,
         content_index: 0,
         part,
     })
@@ -314,12 +276,13 @@ pub fn response_content_part_done(
 pub fn response_output_text_delta(
     seq: u64,
     item_id: &str,
+    output_index: u32,
     delta: impl Into<String>,
 ) -> ResponseStreamEvent {
     ResponseStreamEvent::ResponseOutputTextDelta(ResponseTextDeltaEvent {
         sequence_number: seq,
         item_id: item_id.to_owned(),
-        output_index: 0,
+        output_index,
         content_index: 0,
         delta: delta.into(),
         logprobs: None,
@@ -329,12 +292,13 @@ pub fn response_output_text_delta(
 pub fn response_output_text_done(
     seq: u64,
     item_id: &str,
+    output_index: u32,
     text: impl Into<String>,
 ) -> ResponseStreamEvent {
     ResponseStreamEvent::ResponseOutputTextDone(ResponseTextDoneEvent {
         sequence_number: seq,
         item_id: item_id.to_owned(),
-        output_index: 0,
+        output_index,
         content_index: 0,
         text: text.into(),
         logprobs: None,

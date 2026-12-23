@@ -209,7 +209,7 @@ async fn anthropic_messages_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.trim_end().ends_with("data: [DONE]"), "{body}");
+    assert!(!body.contains("[DONE]"), "{body}");
 
     let mut events: Vec<(String, Value)> = Vec::new();
     let mut lines = body.lines();
@@ -218,9 +218,6 @@ async fn anthropic_messages_end_to_end() {
             continue;
         };
         let data = lines.next().unwrap().strip_prefix("data: ").unwrap();
-        if data == "[DONE]" {
-            continue;
-        }
         events.push((name.to_owned(), serde_json::from_str(data).unwrap()));
     }
 

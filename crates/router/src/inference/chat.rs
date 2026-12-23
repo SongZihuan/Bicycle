@@ -228,6 +228,12 @@ async fn dispatch_chat_inner(
     // (the only worker is excluded), this is the error worth reporting, not
     // "no worker has the model".
     let mut first_error: Option<ChatError> = None;
+    // Cold-start model switches exclude the worker from routing until the
+    // switch finishes; concurrent requests for that model wait for the load
+    // instead of failing 503 immediately.
+    let switch_wait_budget =
+        Duration::from_secs(ctx.config.api.ttft_timeout_secs.max(1)).min(MODEL_SWITCH_TIMEOUT);
+    let mut switch_wait_deadline: Option<Instant> = None;
 
     loop {
         let routed = {
@@ -250,7 +256,23 @@ async fn dispatch_chat_inner(
         };
         let (decision, switch, lease) = match routed {
             Ok(placed) => placed,
-            Err(err) => return Err(first_error.unwrap_or(ChatError::Route(err))),
+            Err(err) => {
+                if matches!(&err, RouteError::AllWorkersBusy(_)) && excluded.is_empty() {
+                    let now = Instant::now();
+                    let deadline =
+                        *switch_wait_deadline.get_or_insert_with(|| now + switch_wait_budget);
+                    if now < deadline {
+                        tokio::time::sleep(
+                            deadline
+                                .saturating_duration_since(now)
+                                .min(Duration::from_millis(100)),
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+                return Err(first_error.unwrap_or(ChatError::Route(err)));
+            }
         };
         let device_id = decision.device_id.clone();
 
@@ -563,32 +585,50 @@ pub fn finish_reason(reason: i32) -> bicycle_protocol::openai::FinishReason {
 /// from *now*: callers pass the TTFT budget on the first call and switch to
 /// the per-token timeout from then on.
 pub async fn next_event(generation: &mut Generation, timeout: Duration) -> PumpEvent {
+    use crate::inference::metrics;
+
+    let request_id = generation.request_id.clone();
+    let request_id = request_id.as_str();
+    metrics::track_poll(request_id);
     let deadline = Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            metrics::record_done(request_id);
             return PumpEvent::Timeout;
         }
         let frame = match tokio::time::timeout(left, generation.next()).await {
-            Err(_) => return PumpEvent::Timeout,
-            Ok(None) => return PumpEvent::Disconnected,
+            Err(_) => {
+                metrics::record_done(request_id);
+                return PumpEvent::Timeout;
+            }
+            Ok(None) => {
+                metrics::record_done(request_id);
+                return PumpEvent::Disconnected;
+            }
             Ok(Some(frame)) => frame,
         };
         match frame.body {
             Some(worker_message::Body::GenEvent(event)) => match event.event {
                 Some(gen_event::Event::Started(stats)) => {
+                    metrics::record_started(request_id, stats.prompt_tokens);
                     return PumpEvent::Started {
                         prompt_tokens: stats.prompt_tokens,
                     };
                 }
-                Some(gen_event::Event::Token(token)) => return PumpEvent::Token(token.text),
+                Some(gen_event::Event::Token(token)) => {
+                    metrics::record_token(request_id);
+                    return PumpEvent::Token(token.text);
+                }
                 Some(gen_event::Event::Finished(stats)) => {
+                    metrics::record_done(request_id);
                     return PumpEvent::Finished {
                         usage: openai::usage(stats.prompt_tokens, stats.completion_tokens),
                         finish: finish_reason(stats.finish_reason),
                     };
                 }
                 Some(gen_event::Event::Error(err)) => {
+                    metrics::record_done(request_id);
                     return PumpEvent::Failed {
                         code: err.code,
                         message: err.message,
@@ -597,6 +637,7 @@ pub async fn next_event(generation: &mut Generation, timeout: Duration) -> PumpE
                 None => {}
             },
             Some(worker_message::Body::Error(err)) => {
+                metrics::record_done(request_id);
                 return PumpEvent::Failed {
                     code: err.code,
                     message: err.message,
@@ -621,6 +662,7 @@ pub struct TurnRecorder {
     assistant_saved: bool,
     user_id: Option<i64>,
     assistant_id: Option<i64>,
+    persist: bool,
 }
 
 impl TurnRecorder {
@@ -641,6 +683,20 @@ impl TurnRecorder {
             assistant_saved: false,
             user_id: None,
             assistant_id: None,
+            persist: true,
+        }
+    }
+
+    /// Recorder for stateless turns: never writes to the session store.
+    pub fn stateless(
+        sessions: Arc<SessionStore>,
+        session_id: String,
+        model: String,
+        user_text: Option<String>,
+    ) -> Self {
+        Self {
+            persist: false,
+            ..Self::new(sessions, session_id, model, String::new(), user_text)
         }
     }
 
@@ -650,7 +706,7 @@ impl TurnRecorder {
 
     /// Save the user message once; returns its row id.
     pub async fn begin(&mut self) -> Option<i64> {
-        if self.user_saved {
+        if self.user_saved || !self.persist {
             return self.user_id;
         }
         self.user_saved = true;
@@ -711,6 +767,9 @@ impl TurnRecorder {
         usage: Option<Usage>,
         error: Option<&str>,
     ) -> Option<i64> {
+        if !self.persist {
+            return None;
+        }
         self.begin().await;
         if self.assistant_saved {
             return self.assistant_id;
