@@ -10,7 +10,7 @@ use axum::{
     Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
-    response::sse::{Event, Sse},
+    response::sse::{Event, KeepAlive, Sse},
 };
 use axum_extra::extract::Query;
 use serde::{Deserialize, Serialize};
@@ -259,5 +259,17 @@ pub async fn send_message(
         .chain(tokio_stream::once(Ok::<Event, Infallible>(
             Event::default().data("[DONE]"),
         )));
-    Ok(Sse::new(frames))
+    Ok(Sse::new(frames).keep_alive(KeepAlive::default()))
+}
+
+/// `POST /control/sessions/{id}/stop`: explicitly stop the running turn of a
+/// session (unlike closing the SSE stream, which lets the turn finish).
+pub async fn stop_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, RouterError> {
+    authorize(&state, &headers)?;
+    let stopped = state.runtimes.cancel_turn(&id);
+    Ok(Json(serde_json::json!({ "stopped": stopped })))
 }

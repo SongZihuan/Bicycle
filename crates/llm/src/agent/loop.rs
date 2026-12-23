@@ -578,7 +578,8 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
             self.emit(AgentEvent::TurnStarted { round });
             let request =
                 self.envelope_request(messages, self.options.max_output_tokens, ToolChoice::Auto);
-            let (raw_reply, finish_reason) = self.complete_turn(request, &mut usage).await?;
+            let (raw_reply, finish_reason, visible_reply) =
+                self.complete_turn(request, &mut usage).await?;
             let reply = raw_reply.trim().to_owned();
 
             if self.options.plain_chat {
@@ -653,6 +654,24 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                     );
                 }
                 None => {
+                    // A final-answer envelope that broke off after streaming
+                    // visible text (e.g. hit max_tokens mid-JSON): the user
+                    // already saw `visible_reply`. Return exactly that clean
+                    // decoded text instead of re-generating (which would append
+                    // a second answer onto the streamed prefix) or returning
+                    // raw JSON. Only unexecuted tool envelopes (no visible text
+                    // streamed) use the corrective repair rounds below.
+                    if !self.options.plain_chat && !visible_reply.is_empty() {
+                        self.context
+                            .push(SegmentKind::Assistant, visible_reply.clone());
+                        return Ok(AgentOutcome {
+                            text: visible_reply,
+                            tool_calls: None,
+                            usage,
+                            finish: finish_reason,
+                            rounds: round + 1,
+                        });
+                    }
                     if finish_reason == FinishReason::Length
                         && repairs < self.options.max_repairs
                         && round + 1 < max_rounds
@@ -719,9 +738,10 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
             self.options.max_output_tokens,
             ToolChoice::None,
         );
-        let (raw, finish) = self.complete_turn(request, &mut usage).await?;
+        let (raw, finish, visible) = self.complete_turn(request, &mut usage).await?;
         let text = match parse_envelope(&raw) {
             Some(Envelope::Final(content)) if !content.trim().is_empty() => content,
+            _ if !visible.trim().is_empty() && looks_like_envelope(raw.trim()) => visible,
             _ if !looks_like_envelope(raw.trim()) && !raw.trim().is_empty() => raw.trim().to_owned(),
             _ => "已执行上述工具操作并记录了结果（工具轮数已达上限）。请查看本轮工具结果，或告诉我继续深入哪一部分。".to_owned(),
         };
@@ -1112,7 +1132,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         &self,
         request: CompletionRequest,
         usage: &mut Usage,
-    ) -> Result<(String, FinishReason), AgentError> {
+    ) -> Result<(String, FinishReason, String), AgentError> {
         let policy = self.options.retry;
         if !self.options.stream_tokens {
             let mut retries = 0usize;
@@ -1120,7 +1140,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                 match self.provider.complete(request.clone()).await {
                     Ok(completion) => {
                         usage.add(completion.usage);
-                        return Ok((completion.text, completion.finish));
+                        return Ok((completion.text, completion.finish, String::new()));
                     }
                     Err(err) => {
                         if !self.can_retry(&err, retries, policy) {
@@ -1173,14 +1193,15 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
     }
 
-    /// One streaming model-call attempt. Returns `(raw, finish)` on a clean
-    /// `Finished` event; a stream that ends without `Finished` is a failure.
+    /// One streaming model-call attempt. Returns `(raw, finish, visible)` on a
+    /// clean `Finished` event; a stream that ends without `Finished` is a failure.
+    /// `visible` is every user-visible delta emitted by this attempt.
     /// The `usize` in `Err` is how many visible answer chunks were emitted.
     async fn stream_once(
         &self,
         request: CompletionRequest,
         usage: &mut Usage,
-    ) -> Result<(String, FinishReason), (AgentError, usize)> {
+    ) -> Result<(String, FinishReason, String), (AgentError, usize)> {
         let mut stream = self
             .provider
             .complete_stream(request)
@@ -1191,20 +1212,22 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         let mut attempt_usage = Usage::default();
         let mut decoder = EnvelopeStreamDecoder::new();
         let plain = self.options.plain_chat;
-        let mut visible_emitted = 0usize;
+        let mut visible = String::new();
         let mut finished = false;
         while let Some(event) = stream.next().await {
             match event {
                 Ok(StreamEvent::Text(delta)) => {
-                    let visible = if plain {
+                    let visible_delta = if plain {
                         delta.clone()
                     } else {
                         decoder.feed(&delta)
                     };
                     raw.push_str(&delta);
-                    if !visible.is_empty() {
-                        visible_emitted += 1;
-                        self.emit(AgentEvent::TokenDelta { text: visible });
+                    if !visible_delta.is_empty() {
+                        self.emit(AgentEvent::TokenDelta {
+                            text: visible_delta.clone(),
+                        });
+                        visible.push_str(&visible_delta);
                     }
                 }
                 Ok(StreamEvent::Finished {
@@ -1216,7 +1239,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                     finished = true;
                 }
                 Err(err) => {
-                    return Err((AgentError::Provider(err), visible_emitted));
+                    return Err((AgentError::Provider(err), usize::from(!visible.is_empty())));
                 }
             }
         }
@@ -1225,7 +1248,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                 AgentError::Provider(ProviderError::Stream(
                     "provider stream closed before completion".to_owned(),
                 )),
-                visible_emitted,
+                usize::from(!visible.is_empty()),
             ));
         }
         let tail = if plain {
@@ -1234,10 +1257,11 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
             decoder.finish()
         };
         if !tail.is_empty() {
+            visible.push_str(&tail);
             self.emit(AgentEvent::TokenDelta { text: tail });
         }
         usage.add(attempt_usage);
-        Ok((raw, finish))
+        Ok((raw, finish, visible))
     }
 
     async fn complete_once(
@@ -2888,6 +2912,67 @@ mod tests {
             }
         }
         assert_eq!(tool_ok, Some(false), "denied tool must fail policy check");
+    }
+
+    #[tokio::test]
+    async fn length_truncated_final_envelope_returns_streamed_text_without_repair() {
+        struct TruncatedFinalProvider {
+            requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl ChatProvider for TruncatedFinalProvider {
+            fn model(&self) -> &str {
+                "trunc-model"
+            }
+            async fn complete(
+                &self,
+                _request: CompletionRequest,
+            ) -> Result<crate::provider::Completion, ProviderError> {
+                unreachable!("streaming turn uses complete_stream")
+            }
+            async fn complete_stream(
+                &self,
+                _request: CompletionRequest,
+            ) -> Result<crate::provider::CompletionStream, ProviderError> {
+                self.requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel(8);
+                for chunk in [
+                    r#"{"action":"final","content":"当前项目"#,
+                    r#"。\n根目录包含 "#,
+                ] {
+                    let _ = tx.send(Ok(StreamEvent::Text(chunk.to_owned()))).await;
+                }
+                let _ = tx
+                    .send(Ok(StreamEvent::Finished {
+                        usage: Usage::new(10, 32),
+                        finish: FinishReason::Length,
+                    }))
+                    .await;
+                drop(tx);
+                Ok(crate::provider::CompletionStream::from_receiver(rx))
+            }
+        }
+
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = TruncatedFinalProvider {
+            requests: requests.clone(),
+        };
+        let mut opts = options();
+        opts.stream_tokens = true;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(provider, workspace(), opts).with_events(tx);
+        let outcome = agent.run("分析项目").await.unwrap();
+        assert_eq!(outcome.text, "当前项目。\n根目录包含 ");
+        assert_eq!(outcome.finish, FinishReason::Length);
+
+        let mut streamed = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::TokenDelta { text } = event {
+                streamed.push_str(&text);
+            }
+        }
+        assert_eq!(streamed, outcome.text);
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

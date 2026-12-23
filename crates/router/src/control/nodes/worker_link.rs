@@ -8,6 +8,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
+    path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicU64, Ordering},
@@ -26,6 +27,7 @@ use bicycle_protocol::{
     version::PROTOCOL_VERSION,
 };
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc};
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
@@ -110,12 +112,113 @@ pub struct WorkerHandle {
     pub cancel: CancellationToken,
 }
 
+/// Router-side per-device sampling defaults configured on the console device
+/// card. Unset fields fall back to the phone-reported `Hello` defaults (and
+/// then router defaults); persisted to `<data_dir>/device-sampling.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SamplingPatch {
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub repeat_penalty: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+}
+
+impl SamplingPatch {
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none()
+            && self.top_p.is_none()
+            && self.top_k.is_none()
+            && self.repeat_penalty.is_none()
+            && self.max_tokens.is_none()
+            && self.seed.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(v) = self.temperature
+            && (!v.is_finite() || !(0.0..=2.0).contains(&v))
+        {
+            return Err("temperature 必须在 0–2 之间".to_owned());
+        }
+        if let Some(v) = self.top_p
+            && (!v.is_finite() || v <= 0.0 || v > 1.0)
+        {
+            return Err("top_p 必须在 (0, 1] 之间".to_owned());
+        }
+        if let Some(v) = self.top_k
+            && v == 0
+        {
+            return Err("top_k 必须大于 0".to_owned());
+        }
+        if let Some(v) = self.repeat_penalty
+            && (!v.is_finite() || v <= 0.0)
+        {
+            return Err("repeat_penalty 必须大于 0".to_owned());
+        }
+        if let Some(v) = self.max_tokens
+            && v == 0
+        {
+            return Err("max_tokens 必须大于 0".to_owned());
+        }
+        Ok(())
+    }
+
+    fn apply_to(&self, base: &mut v1::SamplingParams) {
+        if let Some(v) = self.temperature {
+            base.temperature = v;
+        }
+        if let Some(v) = self.top_p {
+            base.top_p = v;
+        }
+        if let Some(v) = self.top_k {
+            base.top_k = v;
+        }
+        if let Some(v) = self.repeat_penalty {
+            base.repeat_penalty = v;
+        }
+        if let Some(v) = self.max_tokens {
+            base.max_tokens = v;
+        }
+        if let Some(v) = self.seed {
+            base.seed = v;
+        }
+    }
+}
+
+fn merge_sampling(
+    reported: Option<v1::SamplingParams>,
+    patch: &SamplingPatch,
+) -> Option<v1::SamplingParams> {
+    if reported.is_none() && patch.is_empty() {
+        return None;
+    }
+    let mut base = reported.unwrap_or(v1::SamplingParams {
+        temperature: 0.7,
+        top_p: 0.95,
+        top_k: 40,
+        repeat_penalty: 1.1,
+        max_tokens: 4096,
+        seed: 0,
+    });
+    patch.apply_to(&mut base);
+    Some(base)
+}
+
 /// Handle to every currently connected worker, shared by the gRPC service and
 /// the HTTP layer.
 #[derive(Debug, Clone, Default)]
 pub struct ConnectionManager {
     inner: Arc<Mutex<HashMap<String, WorkerHandle>>>,
     next_connection_id: Arc<AtomicU64>,
+    sampling_patches: Arc<StdMutex<HashMap<String, SamplingPatch>>>,
+    sampling_file: Arc<StdMutex<Option<PathBuf>>>,
 }
 
 impl ConnectionManager {
@@ -182,23 +285,104 @@ impl ConnectionManager {
             .is_some_and(|w| w.supports_embeddings)
     }
 
-    /// Default sampling parameters reported by the worker at Hello time.
+    /// Default sampling parameters for a device: phone-reported `Hello`
+    /// defaults overlaid with the router's console-configured device patch.
     pub async fn default_sampling(&self, device_id: &str) -> Option<v1::SamplingParams> {
-        self.inner
+        let reported = self
+            .inner
             .lock()
             .await
             .get(device_id)
-            .and_then(|w| w.default_sampling)
+            .and_then(|w| w.default_sampling);
+        let patch = self
+            .sampling_patches
+            .lock()
+            .ok()
+            .and_then(|map| map.get(device_id).cloned())
+            .unwrap_or_default();
+        merge_sampling(reported, &patch)
     }
 
     /// Default sampling parameters of all connected workers that reported them.
     pub async fn default_samplings(&self) -> HashMap<String, v1::SamplingParams> {
+        let patches = self.sampling_patches();
         self.inner
             .lock()
             .await
             .iter()
-            .filter_map(|(id, w)| w.default_sampling.map(|sampling| (id.clone(), sampling)))
+            .filter_map(|(id, w)| {
+                let patch = patches.get(id).cloned().unwrap_or_default();
+                merge_sampling(w.default_sampling, &patch).map(|merged| (id.clone(), merged))
+            })
             .collect()
+    }
+
+    /// Load persisted device sampling patches from `path` at startup.
+    pub fn load_sampling_patches(&self, path: PathBuf) {
+        let map: HashMap<String, SamplingPatch> = match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|err| {
+                tracing::warn!(%err, path = %path.display(), "ignoring corrupt device-sampling.json");
+                HashMap::new()
+            }),
+            Err(_) => HashMap::new(),
+        };
+        if let Ok(mut guard) = self.sampling_patches.lock() {
+            *guard = map;
+        }
+        if let Ok(mut slot) = self.sampling_file.lock() {
+            *slot = Some(path);
+        }
+    }
+
+    /// Raw router-configured patch for a device (only fields set in the UI).
+    pub fn sampling_patch(&self, device_id: &str) -> SamplingPatch {
+        self.sampling_patches
+            .lock()
+            .ok()
+            .and_then(|map| map.get(device_id).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn sampling_patches(&self) -> HashMap<String, SamplingPatch> {
+        self.sampling_patches
+            .lock()
+            .map(|map| map.clone())
+            .unwrap_or_default()
+    }
+
+    /// Save a device's router-configured sampling patch (all-None clears it)
+    /// and atomically persist it to disk when a store path is configured.
+    pub async fn set_sampling_patch(
+        &self,
+        device_id: &str,
+        patch: SamplingPatch,
+    ) -> Result<(), String> {
+        patch.validate()?;
+        let next_map = {
+            let mut map = self
+                .sampling_patches
+                .lock()
+                .map_err(|_| "sampling map lock poisoned".to_owned())?;
+            if patch.is_empty() {
+                map.remove(device_id);
+            } else {
+                map.insert(device_id.to_owned(), patch);
+            }
+            map.clone()
+        };
+        let path = self.sampling_file.lock().ok().and_then(|slot| slot.clone());
+        if let Some(path) = path {
+            let text = serde_json::to_string_pretty(&next_map)
+                .map_err(|err| format!("serialize device sampling: {err}"))?;
+            let tmp = path.with_extension("json.tmp");
+            tokio::fs::write(&tmp, text)
+                .await
+                .map_err(|err| format!("save device sampling failed: {err}"))?;
+            tokio::fs::rename(&tmp, &path)
+                .await
+                .map_err(|err| format!("save device sampling failed: {err}"))?;
+        }
+        Ok(())
     }
 
     /// Status snapshot of every connected worker.
@@ -1330,5 +1514,71 @@ mod tests {
         assert_ne!(failure_key("phone", Some(a)), failure_key("phone", Some(b)));
         assert_eq!(failure_key("phone", Some(a)), failure_key("phone", Some(a)));
         assert_eq!(failure_key("phone", None), "phone");
+    }
+}
+
+#[cfg(test)]
+mod sampling_patch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn device_sampling_patch_persists_merges_and_validates() {
+        let dir = std::env::temp_dir().join(format!(
+            "bicycle-sampling-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("device-sampling.json");
+
+        let mgr = ConnectionManager::default();
+        mgr.load_sampling_patches(path.clone());
+        assert!(mgr.default_sampling("dev-1").await.is_none());
+
+        mgr.set_sampling_patch(
+            "dev-1",
+            SamplingPatch {
+                temperature: Some(0.3),
+                max_tokens: Some(1024),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let merged = mgr.default_sampling("dev-1").await.unwrap();
+        assert!((merged.temperature - 0.3).abs() < 1e-6);
+        assert_eq!(merged.max_tokens, 1024);
+        assert!(mgr.sampling_patch("dev-1").top_p.is_none());
+
+        // A fresh manager loading the same file sees the persisted patch.
+        let reloaded = ConnectionManager::default();
+        reloaded.load_sampling_patches(path);
+        assert_eq!(
+            reloaded.sampling_patch("dev-1"),
+            mgr.sampling_patch("dev-1")
+        );
+
+        assert!(
+            mgr.set_sampling_patch(
+                "dev-1",
+                SamplingPatch {
+                    temperature: Some(9.0),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+        );
+        // Clearing removes the patch from disk and memory.
+        mgr.set_sampling_patch("dev-1", SamplingPatch::default())
+            .await
+            .unwrap();
+        let cleared = ConnectionManager::default();
+        cleared.load_sampling_patches(dir.join("device-sampling.json"));
+        assert!(cleared.sampling_patch("dev-1").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

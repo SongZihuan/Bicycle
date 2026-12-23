@@ -4579,6 +4579,19 @@ tbody tr:last-child td {
   border-top: none;
 }
 
+.device-sampling-block {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.device-sampling-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
 .device-panel .inline-error {
   margin: 10px 0 0;
 }

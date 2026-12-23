@@ -52,6 +52,8 @@ export interface WorkerView {
     /** 0 means a fresh random seed per request. */
     seed: number;
   } | null;
+  /** Router-side default sampling parameters for this device (edited on device page). */
+  sampling_overrides: GenerationSettings | null;
 }
 
 export interface ModelView {
@@ -457,4 +459,10 @@ export interface WorkspaceDir {
   value: string;
   label: string;
   group: string;
+}
+
+export interface WorkspaceBrowse {
+  parent: string;
+  directories: { path: string; name: string }[];
+  exact: string | null;
 }

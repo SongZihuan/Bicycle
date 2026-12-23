@@ -80,6 +80,133 @@ pub struct DirsResponse {
     pub directories: Vec<WorkspaceDir>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BrowseQuery {
+    /// Absolute path (or `~/…` shorthand) typed after `@workspace`.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BrowseDirEntry {
+    /// Full absolute path of the child directory (usable as session `workspace`).
+    pub path: String,
+    /// Leaf directory name shown in the completion row.
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BrowseResponse {
+    /// Directory whose children were listed.
+    pub parent: String,
+    /// Child directories matching the last path segment.
+    pub directories: Vec<BrowseDirEntry>,
+    /// Canonical path when the typed `path` itself is an existing directory.
+    pub exact: Option<String>,
+}
+
+/// `GET /control/workspace/browse?path=/abs/prefix`: list child directories for
+/// `@workspace` path completion. Read-only and local to the router host.
+pub async fn browse(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<BrowseQuery>,
+) -> Result<Json<BrowseResponse>, RouterError> {
+    authorize(&state, &headers)?;
+    Ok(Json(browse_dirs(query.path.as_deref())))
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::path::MAIN_SEPARATOR.to_string()))
+}
+
+fn expand_home(raw: &str) -> String {
+    if raw == "~" {
+        return home_dir().to_string_lossy().into_owned();
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return home_dir().join(rest).to_string_lossy().into_owned();
+    }
+    raw.to_owned()
+}
+
+fn browse_dirs(raw_path: Option<&str>) -> BrowseResponse {
+    let raw = raw_path.unwrap_or("").trim();
+    let expanded = if raw.is_empty() {
+        home_dir()
+    } else {
+        PathBuf::from(expand_home(raw))
+    };
+    let has_trailing_sep = raw.ends_with('/') || raw.ends_with('\\');
+    let (parent_dir, prefix) = if has_trailing_sep {
+        (expanded.clone(), String::new())
+    } else {
+        let prefix = expanded
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parent = expanded.parent().map(PathBuf::from).unwrap_or_else(home_dir);
+        (parent, prefix)
+    };
+
+    let exact = expanded
+        .canonicalize()
+        .ok()
+        .filter(|p| p.is_dir() && p.parent().is_some())
+        .map(|p| p.to_string_lossy().into_owned());
+
+    let mut directories: Vec<BrowseDirEntry> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&parent_dir) {
+        let needle = prefix.to_lowercase();
+        let mut candidates: Vec<(bool, BrowseDirEntry)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') && !prefix.starts_with('.') {
+                    return None;
+                }
+                let lower = name.to_lowercase();
+                if !needle.is_empty() && !lower.contains(&needle) {
+                    return None;
+                }
+                let path = entry.path();
+                if !path.is_dir() {
+                    return None;
+                }
+                Some((
+                    lower.starts_with(&needle),
+                    BrowseDirEntry {
+                        path: path.to_string_lossy().into_owned(),
+                        name,
+                    },
+                ))
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0).then_with(|| {
+                a.1.name
+                    .to_lowercase()
+                    .cmp(&b.1.name.to_lowercase())
+                    .then_with(|| a.1.name.cmp(&b.1.name))
+            })
+        });
+        directories = candidates
+            .into_iter()
+            .take(30)
+            .map(|(_, entry)| entry)
+            .collect();
+    }
+
+    BrowseResponse {
+        parent: parent_dir.to_string_lossy().into_owned(),
+        directories,
+        exact,
+    }
+}
+
 /// `GET /control/workspace`: files under the workspace root.
 pub async fn list(
     State(state): State<AppState>,
@@ -210,4 +337,52 @@ async fn workspace_root(state: &AppState, root: Option<&str>) -> Result<PathBuf,
         &state.workspace_roots().await,
         root.unwrap_or(""),
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browse_dirs_completes_prefixes_and_tilde() {
+        let root = std::env::temp_dir().join(format!(
+            "bicycle-browse-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(root.join("alpha-sub")).unwrap();
+        std::fs::create_dir_all(root.join("beta")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::write(root.join("alpha.txt"), b"not a dir").unwrap();
+
+        // Trailing separator lists all visible children of that directory.
+        let listed = browse_dirs(Some(&format!("{}/", root.display())));
+        assert_eq!(listed.directories.len(), 2);
+        assert!(listed.directories.iter().any(|d| d.name == "alpha-sub"));
+
+        // Partial segment filters and ranks prefix matches first.
+        let partial = browse_dirs(Some(&format!("{}/al", root.display())));
+        assert_eq!(partial.directories.len(), 1);
+        assert_eq!(partial.directories[0].name, "alpha-sub");
+        assert_eq!(partial.exact, None);
+
+        // Exact existing directory is reported via `exact` (canonicalized).
+        let expected_exact = root
+            .join("beta")
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let exact = browse_dirs(Some(&root.join("beta").to_string_lossy()));
+        assert_eq!(exact.exact.as_deref(), Some(expected_exact.as_str()));
+
+        // Tilde expansion resolves to home directory.
+        let home = expand_home("~");
+        assert_eq!(home, home_dir().to_string_lossy().into_owned());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 
-import { deleteWorkerModel, streamSync, switchModel, unloadModel } from "../api";
+import { deleteWorkerModel, setWorkerSampling, streamSync, switchModel, unloadModel } from "../api";
+import { GenerationPanel } from "./chat/GenerationPanel";
 import { Icon } from "./Icon";
 import { useToast } from "./Toast";
-import type { ModelView, SyncView, WorkerView } from "../types";
+import type { GenerationSettings, ModelView, SyncView, WorkerView } from "../types";
 
 const GB = 1024 ** 3;
 
@@ -41,10 +42,45 @@ export function DevicePanel({
   const [selected, setSelected] = useState(worker.installed_models[0] ?? "");
   const [syncTarget, setSyncTarget] = useState("");
   const [busy, setBusy] = useState<"switch" | "unload" | "delete" | null>(null);
+  const [sampling, setSampling] = useState<GenerationSettings>(() => ({
+    ...(worker.sampling_overrides ?? {}),
+  }));
+  const [samplingDirty, setSamplingDirty] = useState(false);
+  const [savingSampling, setSavingSampling] = useState(false);
   const [sync, setSync] = useState<SyncView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const syncAbort = useRef<AbortController | null>(null);
   const notify = useToast();
+
+  // Reset the editor only when switching to another device item; polling
+  // refreshes of `worker` must not clobber values being typed.
+  useEffect(() => {
+    setSampling({ ...(worker.sampling_overrides ?? {}) });
+    setSamplingDirty(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [worker.device_id]);
+
+  async function saveSampling(reset = false) {
+    setSavingSampling(true);
+    setError(null);
+    try {
+      const payload = reset ? {} : sampling;
+      await setWorkerSampling(worker.device_id, payload);
+      setSampling({ ...payload });
+      setSamplingDirty(false);
+      notify(
+        reset
+          ? `已恢复 ${worker.name} 的设备默认采样参数`
+          : `已保存 ${worker.name} 的默认采样参数`,
+        "ok",
+      );
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingSampling(false);
+    }
+  }
 
   const available = models.filter((model) => !worker.installed_models.includes(model.id));
 
@@ -266,6 +302,39 @@ export function DevicePanel({
               )}
             </div>
           )}
+        </div>
+      </div>
+
+      <div className="device-sampling-block">
+        <div className="device-block-head">
+          <span className="device-block-title">默认采样参数</span>
+          <span className="muted tiny">由路由端保存并自动填入该设备的推理请求</span>
+        </div>
+        <GenerationPanel
+          settings={sampling}
+          defaults={worker.default_sampling ?? undefined}
+          onChange={(next) => {
+            setSampling(next);
+            setSamplingDirty(true);
+          }}
+          hideResetButton
+          footerHint="留空项使用手机上报的默认参数；API 显式传参优先于此处默认值。"
+        />
+        <div className="device-sampling-actions">
+          <button
+            className="ghost small"
+            disabled={savingSampling || (Object.keys(sampling).length === 0 && !samplingDirty)}
+            onClick={() => void saveSampling(true)}
+          >
+            恢复默认
+          </button>
+          <button
+            className="small"
+            disabled={savingSampling || !samplingDirty}
+            onClick={() => void saveSampling(false)}
+          >
+            {savingSampling ? "保存中…" : "保存参数"}
+          </button>
         </div>
       </div>
 

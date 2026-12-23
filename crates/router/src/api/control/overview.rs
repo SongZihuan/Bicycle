@@ -11,6 +11,7 @@ use bicycle_protocol::{
 
 use crate::{
     api::{RouterError, auth::authorize},
+    control::worker_link::SamplingPatch,
     state::AppState,
 };
 
@@ -61,8 +62,11 @@ pub struct WorkerView {
     /// Model the phone runs by default, reported at registration even while
     /// nothing is loaded.
     pub default_model: Option<String>,
-    /// Default sampling parameters reported proactively at Hello time.
+    /// Default sampling parameters reported proactively at Hello time
+    /// (overlaid with router-configured `sampling_overrides`).
     pub default_sampling: Option<SamplingParamsView>,
+    /// Router-side per-device sampling defaults edited on the device page.
+    pub sampling_overrides: Option<SamplingPatch>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,6 +170,7 @@ pub async fn overview(
     let statuses = state.workers.list().await;
     // Fetched before locking `registry` (a std mutex must not be held across await).
     let default_samplings = state.workers.default_samplings().await;
+    let sampling_patches = state.workers.sampling_patches();
     let registry = state.registry.lock().expect("registry poisoned");
 
     let mut workers: Vec<WorkerView> = Vec::new();
@@ -202,6 +207,10 @@ pub async fn overview(
             default_sampling: default_samplings
                 .get(&entry.id)
                 .map(SamplingParamsView::from),
+            sampling_overrides: sampling_patches
+                .get(&entry.id)
+                .filter(|p| !p.is_empty())
+                .cloned(),
         });
     }
     // Workers that connected without a registry entry (tests, manual pairing).
@@ -232,6 +241,10 @@ pub async fn overview(
                 default_sampling: default_samplings
                     .get(&status.device_id)
                     .map(SamplingParamsView::from),
+                sampling_overrides: sampling_patches
+                    .get(&status.device_id)
+                    .filter(|p| !p.is_empty())
+                    .cloned(),
             });
         }
     }

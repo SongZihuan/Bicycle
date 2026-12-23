@@ -20,6 +20,7 @@ use bicycle_protocol::{openai, v1::ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::RouterConfig,
@@ -213,10 +214,12 @@ pub enum SendMessageError {
 
 /// Validate and start a turn, returning the domain event stream.
 ///
-/// The spawned task holds the session single-flight guard until the stream
-/// ends and persists user/assistant messages via [`TurnRecorder`]. Dropping
-/// the returned receiver cancels the agent turn (stopping the worker) and
-/// records the partial reply.
+/// The spawned task holds the session single-flight guard until the turn
+/// finishes and persists user/assistant messages via [`TurnRecorder`].
+/// Dropping the returned SSE receiver (client disconnect / network drop) does
+/// NOT cancel the turn: the agent runs to completion and persists the full
+/// reply so a reconnecting client can reload it. Explicit cancellation goes
+/// through [`SessionRuntimes::cancel_turn`] (`POST /control/sessions/{id}/stop`).
 pub async fn send_message_stream(
     ctx: &ConversationContext,
     id: &str,
@@ -238,13 +241,21 @@ pub async fn send_message_stream(
             bicycle_llm::agent::profile::AgentProfile::fallback()
         });
     // Model precedence: explicit request override, session model, then profile.
-    let model_id = body
+    // `"auto"` (or an omitted body override on an auto session) is resolved by
+    // the router to a concrete chat model before context sizing and dispatch.
+    let requested_model = body
         .model_id
         .clone()
-        .filter(|m| !m.trim().is_empty())
-        .or_else(|| (!session.model_id.is_empty()).then(|| session.model_id.clone()))
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty())
+        .or_else(|| (!session.model_id.trim().is_empty()).then(|| session.model_id.clone()))
         .or_else(|| profile.model_id.clone().filter(|m| !m.trim().is_empty()))
         .ok_or(SendMessageError::ModelRequired)?;
+    let model_id = if requested_model == crate::inference::routing::AUTO_MODEL {
+        resolve_auto_session_model(ctx, &body.content, profile.model_id.as_deref()).await?
+    } else {
+        requested_model
+    };
     if ctx.repo.get(&model_id).is_none() {
         return Err(SendMessageError::ModelNotFound(model_id));
     }
@@ -252,6 +263,10 @@ pub async fn send_message_stream(
     let Some(session_guard) = ctx.runtimes.try_lock(id).await else {
         return Err(SendMessageError::SessionBusy);
     };
+    // Registered only after acquiring the single-flight guard so a rejected
+    // concurrent request can never overwrite a running turn's cancel token.
+    let turn_guard = ctx.runtimes.register_turn(id);
+    let cancel_token = turn_guard.token.clone();
 
     // Resolve the session workspace sandbox for read-only file tools.
     let extra_roots = crate::workspace::workspace_roots(&ctx.config, &ctx.sessions).await;
@@ -402,12 +417,14 @@ pub async fn send_message_stream(
             serde_json::from_str(&fingerprint).unwrap_or_else(|_| serde_json::json!({}));
         tokio::spawn(async move {
             let _session_guard = session_guard;
+            let _turn_guard = turn_guard;
             let init_result = {
                 let init_fut = agent.init_agents_md(&prompt, force);
                 tokio::pin!(init_fut);
                 tokio::select! {
                     res = &mut init_fut => Some(res),
                     _ = tx.closed() => None,
+                    _ = cancel_token.cancelled() => None,
                 }
             };
             match init_result {
@@ -499,8 +516,11 @@ pub async fn send_message_stream(
     }
 
     tokio::spawn(async move {
-        // Keep the session single-flight until the stream ends.
+        // Keep the session single-flight until the turn finishes.
         let _session_guard = session_guard;
+        let _turn_guard = turn_guard;
+        let cancel_fut = cancel_token.cancelled();
+        tokio::pin!(cancel_fut);
         let mut agent_event_rx = agent_event_rx;
         let mut notice_rx = notice_rx;
         let mut emitted = String::new();
@@ -511,6 +531,7 @@ pub async fn send_message_stream(
 
         let mut run_result = None;
         let mut client_gone = false;
+        let mut cancelled_by_user = false;
         {
             let run_fut = agent.run(&prompt);
             tokio::pin!(run_fut);
@@ -524,27 +545,39 @@ pub async fn send_message_stream(
                             continue;
                         }
                         started_sent = true;
-                        if !send_event(&tx, SessionEvent::Started {
-                            request_id: notice.request_id,
-                            device_id: notice.device_id,
-                            model_id: notice.model_id,
-                            prompt_tokens: notice.prompt_tokens,
-                            kv_reused: false,
-                        }).await {
+                        if !client_gone
+                            && !send_event(&tx, SessionEvent::Started {
+                                request_id: notice.request_id,
+                                device_id: notice.device_id,
+                                model_id: notice.model_id,
+                                prompt_tokens: notice.prompt_tokens,
+                                kv_reused: false,
+                            }).await
+                        {
                             client_gone = true;
-                            break;
                         }
                     }
                     Some(event) = agent_event_rx.recv() => {
                         if let Some(frame) = map_agent_event(event, &mut emitted, &mut tool_trace)
+                            && !client_gone
                             && !send_event(&tx, frame).await
                         {
+                            // Keep running the turn to completion: dropping
+                            // `run_fut` here used to throw away finished tool
+                            // calls and persist a truncated `Partial` (`./`)
+                            // with no error reason. The client can reload the
+                            // full answer from the session store afterwards.
                             client_gone = true;
-                            break;
                         }
                     }
                     result = &mut run_fut => {
                         run_result = Some(result);
+                        break;
+                    }
+                    _ = &mut cancel_fut => {
+                        // Explicit user stop: drop `run_fut` (cancels in-flight
+                        // model call / tool loop) and persist partial progress.
+                        cancelled_by_user = true;
                         break;
                     }
                 }
@@ -552,7 +585,8 @@ pub async fn send_message_stream(
 
             // Drain trailing agent events emitted just before completion.
             while let Ok(event) = agent_event_rx.try_recv() {
-                if let Some(frame) = map_agent_event(event, &mut emitted, &mut tool_trace) {
+                let frame = map_agent_event(event, &mut emitted, &mut tool_trace);
+                if !client_gone && let Some(frame) = frame {
                     let _ = tx.send(frame).await;
                 }
             }
@@ -561,18 +595,29 @@ pub async fn send_message_stream(
         recorder.set_tool_trace(tool_trace_json(&tool_trace));
 
         let Some(result) = run_result else {
-            // Client went away (or channel closed): persist partial reply and
-            // whatever tool steps already ran.
+            // Explicit stop only (SSE disconnect no longer reaches here).
+            debug_assert!(cancelled_by_user);
             if !emitted.is_empty() || !tool_trace.is_empty() {
                 recorder
                     .finish(&emitted, MessageStatus::Partial, "cancelled", None, None)
                     .await;
             }
+            if !client_gone {
+                let _ = send_event(
+                    &tx,
+                    SessionEvent::Finished {
+                        prompt_tokens,
+                        completion_tokens: 0,
+                        finish_reason: "cancelled".to_owned(),
+                    },
+                )
+                .await;
+            }
             return;
         };
 
         match result {
-            Ok(outcome) if !client_gone => {
+            Ok(outcome) => {
                 let st = stats.lock().map(|s| s.clone()).unwrap_or_default();
                 if !st.device_id.is_empty() {
                     last_device = st.device_id;
@@ -601,16 +646,18 @@ pub async fn send_message_stream(
                         None,
                     )
                     .await;
-                let _ = send_event(
-                    &tx,
-                    SessionEvent::Finished {
-                        prompt_tokens,
-                        completion_tokens,
-                        finish_reason,
-                    },
-                )
-                .await;
-                send_saved(&tx, user_message_id, assistant_id).await;
+                if !client_gone {
+                    let _ = send_event(
+                        &tx,
+                        SessionEvent::Finished {
+                            prompt_tokens,
+                            completion_tokens,
+                            finish_reason,
+                        },
+                    )
+                    .await;
+                    send_saved(&tx, user_message_id, assistant_id).await;
+                }
 
                 // Put the consolidated agent back into the session cache with
                 // a fresh durable-history watermark for next-turn matching.
@@ -636,14 +683,6 @@ pub async fn send_message_stream(
                         .await;
                 }
             }
-            Ok(outcome) => {
-                // Client gone after run finished: keep the completed answer.
-                recorder.set_device(&last_device);
-                let assistant_id = recorder
-                    .finish(&outcome.text, MessageStatus::Complete, "stop", None, None)
-                    .await;
-                send_saved(&tx, user_message_id, assistant_id).await;
-            }
             Err(err) => {
                 let message = err.to_string();
                 recorder.set_device(&last_device);
@@ -656,15 +695,17 @@ pub async fn send_message_stream(
                         Some(&message),
                     )
                     .await;
-                let _ = send_event(
-                    &tx,
-                    SessionEvent::Error {
-                        code: ErrorCode::Internal as i32,
-                        message,
-                    },
-                )
-                .await;
-                send_saved(&tx, user_message_id, assistant_id).await;
+                if !client_gone {
+                    let _ = send_event(
+                        &tx,
+                        SessionEvent::Error {
+                            code: ErrorCode::Internal as i32,
+                            message,
+                        },
+                    )
+                    .await;
+                    send_saved(&tx, user_message_id, assistant_id).await;
+                }
             }
         }
         // Dropping `tx` closes the channel; the HTTP adapter appends `[DONE]`.
@@ -679,6 +720,106 @@ pub async fn send_message_stream(
 /// (smallest across candidates, since the scheduler may pick any of them),
 /// because worker auto-tuning may shrink it well below the catalog default.
 /// Falls back to the catalog-resolved context (min 1024) when none is loaded.
+/// Whether a catalog manifest is a text-generation model (never an embedding
+/// encoder such as MiniLM).
+fn is_chat_manifest(m: &bicycle_protocol::manifest::ModelManifest) -> bool {
+    if m.family.as_deref() == Some("minilm") {
+        return false;
+    }
+    let label = format!("{} {}", m.id, m.display_name).to_lowercase();
+    !(label.contains("embed") || label.contains("minilm") || label.contains("bge-"))
+}
+
+/// Pure fallback order for `"auto"` when no `[routing]` policy matched:
+/// 1. a chat model already loaded on an online worker (no model switch);
+/// 2. a chat model installed on an online worker (router loads on demand);
+/// 3. the agent profile's preferred model;
+/// 4. a chat model downloaded in the PC repository (phones can pull over LAN);
+/// 5. any chat model in the repository.
+fn choose_auto_fallback_model(
+    // Online workers in load order: `(active_model, installed_models)`.
+    online_workers: &[(Option<String>, Vec<String>)],
+    profile_model: Option<&str>,
+    // `(model_id, downloaded)` restricted to chat models in the repo.
+    repo_chat_models: &[(String, bool)],
+) -> Option<String> {
+    let in_repo = |id: &str| repo_chat_models.iter().any(|(m, _)| m == id);
+
+    if let Some(active) = online_workers
+        .iter()
+        .filter_map(|(active, _)| active.as_deref())
+        .find(|id| !id.is_empty() && in_repo(id))
+    {
+        return Some(active.to_owned());
+    }
+    if let Some(installed) = online_workers
+        .iter()
+        .flat_map(|(_, installed)| installed.iter())
+        .find(|id| in_repo(id))
+    {
+        return Some(installed.clone());
+    }
+    if let Some(profile_model) = profile_model.filter(|id| !id.trim().is_empty() && in_repo(id)) {
+        return Some(profile_model.to_owned());
+    }
+    repo_chat_models
+        .iter()
+        .find(|(_, downloaded)| *downloaded)
+        .or_else(|| repo_chat_models.first())
+        .map(|(id, _)| id.clone())
+}
+
+async fn resolve_auto_session_model(
+    ctx: &ConversationContext,
+    user_text: &str,
+    profile_model: Option<&str>,
+) -> Result<String, SendMessageError> {
+    // Respect the operator's `[routing]` rules when explicitly enabled; any
+    // miss (or default-disabled routing) falls through to the pool heuristic.
+    if ctx.config.routing.enabled
+        && let Ok(Some(decision)) = crate::inference::routing::resolve(
+            &ctx.inference,
+            user_text,
+            crate::inference::routing::AUTO_MODEL,
+        )
+        .await
+        && ctx.repo.get(&decision.model).is_some()
+    {
+        return Ok(decision.model);
+    }
+
+    let mut workers: Vec<_> = {
+        let scheduler = ctx.inference.scheduler.lock().await;
+        scheduler
+            .workers()
+            .filter(|w| w.online)
+            .map(|w| {
+                (
+                    w.queue_depth,
+                    w.inflight.load(std::sync::atomic::Ordering::Relaxed),
+                    w.active_model.clone(),
+                    w.installed_models.clone(),
+                )
+            })
+            .collect()
+    };
+    workers.sort_by_key(|(queue, inflight, _, _)| (*queue, *inflight));
+    let online: Vec<_> = workers
+        .into_iter()
+        .map(|(_, _, active, installed)| (active, installed))
+        .collect();
+    let repo_chat: Vec<(String, bool)> = ctx
+        .repo
+        .list()
+        .iter()
+        .filter(|m| is_chat_manifest(m))
+        .map(|m| (m.id.clone(), ctx.repo.is_downloaded(m)))
+        .collect();
+
+    choose_auto_fallback_model(&online, profile_model, &repo_chat)
+        .ok_or(SendMessageError::ModelRequired)
+}
+
 fn effective_session_window(
     statuses: &[bicycle_protocol::v1::DeviceStatus],
     model_id: &str,
@@ -760,11 +901,59 @@ async fn send_saved(
 pub struct SessionRuntimes {
     inner: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     agents: Arc<tokio::sync::Mutex<HashMap<String, CachedSession>>>,
+    turns: Arc<std::sync::Mutex<HashMap<String, CancellationToken>>>,
+}
+
+/// Keeps a running turn's cancel token registered; removes it on drop once the
+/// single-flight session guard is released (or just before it drops).
+struct TurnCancelGuard {
+    runtimes: SessionRuntimes,
+    session_id: String,
+    token: CancellationToken,
+}
+
+impl Drop for TurnCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.runtimes.turns.lock() {
+            map.remove(&self.session_id);
+        }
+    }
 }
 
 impl std::fmt::Debug for SessionRuntimes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionRuntimes").finish_non_exhaustive()
+    }
+}
+
+impl SessionRuntimes {
+    fn register_turn(&self, session_id: &str) -> TurnCancelGuard {
+        let token = CancellationToken::new();
+        if let Ok(mut map) = self.turns.lock() {
+            map.insert(session_id.to_owned(), token.clone());
+        }
+        TurnCancelGuard {
+            runtimes: self.clone(),
+            session_id: session_id.to_owned(),
+            token,
+        }
+    }
+
+    /// Signal the running turn of `session_id` to stop. Returns `false` when
+    /// no turn is currently running for that session.
+    pub fn cancel_turn(&self, session_id: &str) -> bool {
+        let token = self
+            .turns
+            .lock()
+            .ok()
+            .and_then(|map| map.get(session_id).cloned());
+        match token {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -869,6 +1058,57 @@ mod tests {
         assert!(
             runtimes.try_lock("s1").await.is_some(),
             "released after the guard drops"
+        );
+    }
+
+    #[test]
+    fn auto_fallback_prefers_loaded_then_installed_then_profile_then_repo() {
+        let repo = vec![
+            ("chat-a".to_owned(), true),
+            ("chat-b".to_owned(), true),
+            ("chat-c".to_owned(), false),
+        ];
+        // Embedding model loaded on a busier worker must be skipped.
+        let workers = vec![
+            (Some("embedding-x".to_owned()), vec![]),
+            (Some("chat-b".to_owned()), vec!["chat-a".to_owned()]),
+        ];
+        assert_eq!(
+            choose_auto_fallback_model(&workers, Some("chat-c"), &repo).as_deref(),
+            Some("chat-b")
+        );
+
+        // No active model -> first installed chat model on an online worker.
+        let idle = vec![(None, vec!["chat-c".to_owned()])];
+        assert_eq!(
+            choose_auto_fallback_model(&idle, Some("chat-a"), &repo).as_deref(),
+            Some("chat-c")
+        );
+
+        // Nothing on workers -> profile model before repo downloads.
+        assert_eq!(
+            choose_auto_fallback_model(&[], Some("chat-c"), &repo).as_deref(),
+            Some("chat-c")
+        );
+        // Profile points to unknown/non-chat id -> downloaded repo chat model.
+        assert_eq!(
+            choose_auto_fallback_model(&[], Some("missing"), &repo).as_deref(),
+            Some("chat-a")
+        );
+        assert_eq!(choose_auto_fallback_model(&[], None, &[]), None);
+    }
+
+    #[test]
+    fn turn_cancel_tokens_cancel_and_clean_up_on_drop() {
+        let runtimes = SessionRuntimes::default();
+        assert!(!runtimes.cancel_turn("s1"), "nothing running yet");
+        let guard = runtimes.register_turn("s1");
+        assert!(runtimes.cancel_turn("s1"));
+        assert!(guard.token.is_cancelled());
+        drop(guard);
+        assert!(
+            !runtimes.cancel_turn("s1"),
+            "token unregistered after turn ends"
         );
     }
 

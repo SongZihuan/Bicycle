@@ -276,7 +276,14 @@ impl ChatProvider for WorkerChatProvider {
             let mut saw_token = false;
             let mut emitted_tokens = 0usize;
             loop {
-                match chat::next_event(&mut generation, timeout).await {
+                let event = tokio::select! {
+                    biased;
+                    // Client dropped the stream: exit now so `generation`
+                    // drops and sends Stop to the worker immediately.
+                    _ = tx.closed() => break,
+                    event = chat::next_event(&mut generation, timeout) => event,
+                };
+                match event {
                     PumpEvent::Started { prompt_tokens } => {
                         // `Started` is emitted before prefill finishes; keep the
                         // TTFT budget until the first real token arrives.

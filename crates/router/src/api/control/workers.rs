@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     api::{RouterError, auth::authorize},
     control::{
-        discovery::advertise_host, model_pull::file_server_base_url, worker_link::RequestKind,
+        discovery::advertise_host,
+        model_pull::file_server_base_url,
+        worker_link::{RequestKind, SamplingPatch},
     },
     inference::chat::mark_worker_model,
     state::AppState,
@@ -739,4 +741,27 @@ async fn sync_before_switch(
             _ => {}
         }
     }
+}
+
+/// `PUT /control/workers/{device_id}/sampling`: save router-side default
+/// sampling parameters for a device. Unset fields fall back to the phone's
+/// reported defaults; an all-null body clears the overrides.
+pub async fn set_worker_sampling(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SamplingPatch>,
+) -> Result<Json<serde_json::Value>, RouterError> {
+    authorize(&state, &headers)?;
+    state
+        .workers
+        .set_sampling_patch(&device_id, body.clone())
+        .await
+        .map_err(RouterError::bad_request)?;
+    let merged = state.workers.default_sampling(&device_id).await;
+    Ok(Json(serde_json::json!({
+        "saved": true,
+        "sampling_overrides": if body.is_empty() { None } else { Some(body) },
+        "default_sampling": merged.map(|s| super::overview::SamplingParamsView::from(&s)),
+    })))
 }

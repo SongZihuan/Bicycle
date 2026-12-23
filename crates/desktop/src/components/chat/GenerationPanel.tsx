@@ -11,26 +11,30 @@ interface Field {
 
 const FIELDS: Field[] = [
   { key: "temperature", label: "Temperature", hint: "0–2", step: "0.05", min: 0, max: 2 },
-  { key: "top_p", label: "Top P", hint: "0–1", step: "0.05", min: 0, max: 1 },
-  { key: "top_k", label: "Top K", hint: "整数", step: "1", min: 0 },
-  { key: "max_tokens", label: "Max Tokens", hint: "每轮上限", step: "1", min: 1 },
-  { key: "repeat_penalty", label: "Repeat Penalty", hint: "≥ 1", step: "0.05", min: 0 },
+  { key: "top_p", label: "Top P", hint: "0–1", step: "0.05", min: 0.01, max: 1 },
+  { key: "top_k", label: "Top K", hint: "≥ 1", step: "1", min: 1 },
+  { key: "max_tokens", label: "Max Tokens", hint: "上限", step: "1", min: 1 },
+  { key: "repeat_penalty", label: "Repeat Penalty", hint: "> 0", step: "0.05", min: 0.01 },
   { key: "seed", label: "Seed", hint: "0 = 随机", step: "1", min: 0 },
 ];
 
 /**
- * Per-turn sampling overrides. Empty inputs are omitted from the request, so
- * the target device's reported defaults (or router defaults) apply to them.
+ * Default sampling parameters. Empty inputs are omitted so the fallback
+ * defaults apply to them. Used on the device card to edit per-device defaults.
  */
 export function GenerationPanel({
   settings,
   defaults,
   onChange,
+  footerHint = "留空项使用手机上报的默认采样参数。",
+  hideResetButton = false,
 }: {
   settings: GenerationSettings;
-  /** Device-reported defaults shown as input placeholders when present. */
+  /** Fallback defaults shown as input placeholders when present. */
   defaults?: GenerationSettings;
   onChange: (next: GenerationSettings) => void;
+  footerHint?: string;
+  hideResetButton?: boolean;
 }) {
   function setField(key: keyof GenerationSettings, raw: string) {
     const next = { ...settings };
@@ -69,12 +73,8 @@ export function GenerationPanel({
         ))}
       </div>
       <div className="gen-foot">
-        <span className="muted">
-          {defaults
-            ? "留空使用设备上报的默认参数（若调度到其他设备则按其默认值），只作用于之后的生成。"
-            : "留空使用路由端默认值，只作用于之后的生成。"}
-        </span>
-        {modified && (
+        <span className="muted">{footerHint}</span>
+        {modified && !hideResetButton && (
           <button className="ghost small" onClick={() => onChange({})}>
             恢复默认
           </button>

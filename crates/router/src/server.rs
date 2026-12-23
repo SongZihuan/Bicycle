@@ -206,6 +206,7 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
             .await
             .context("open knowledge base")?,
     );
+    workers.load_sampling_patches(config.data_dir.join("device-sampling.json"));
     let state = AppState {
         config: Arc::new(config),
         repo,

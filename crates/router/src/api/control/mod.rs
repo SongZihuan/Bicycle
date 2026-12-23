@@ -13,7 +13,7 @@ pub mod workspace;
 
 use axum::{
     Router,
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 
 use crate::state::AppState;
@@ -40,6 +40,10 @@ pub fn routes(_state: &AppState) -> Router<AppState> {
         .route(
             "/control/workers/{device_id}/sync",
             post(workers::sync_worker),
+        )
+        .route(
+            "/control/workers/{device_id}/sampling",
+            put(workers::set_worker_sampling),
         )
         .route(
             "/control/workers/{device_id}/delete-model",
@@ -88,6 +92,7 @@ pub fn routes(_state: &AppState) -> Router<AppState> {
             "/control/sessions/{id}/messages",
             post(sessions::send_message),
         )
+        .route("/control/sessions/{id}/stop", post(sessions::stop_message))
         .route(
             "/control/agents",
             get(agents::list_agents).post(agents::create_agent),
@@ -132,4 +137,5 @@ pub fn routes(_state: &AppState) -> Router<AppState> {
             get(workspace::dirs).post(workspace::create_dir),
         )
         .route("/control/workspace/roots", post(workspace::add_root))
+        .route("/control/workspace/browse", get(workspace::browse))
 }
