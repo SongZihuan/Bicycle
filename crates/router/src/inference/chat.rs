@@ -663,6 +663,7 @@ pub struct TurnRecorder {
     user_id: Option<i64>,
     assistant_id: Option<i64>,
     persist: bool,
+    tool_trace: Option<String>,
 }
 
 impl TurnRecorder {
@@ -684,6 +685,7 @@ impl TurnRecorder {
             user_id: None,
             assistant_id: None,
             persist: true,
+            tool_trace: None,
         }
     }
 
@@ -702,6 +704,11 @@ impl TurnRecorder {
 
     pub fn set_device(&mut self, device_id: &str) {
         self.device_id = device_id.to_owned();
+    }
+
+    /// Attach the JSON-encoded tool trace of this turn to the assistant row.
+    pub fn set_tool_trace(&mut self, trace: Option<String>) {
+        self.tool_trace = trace;
     }
 
     /// Save the user message once; returns its row id.
@@ -774,7 +781,7 @@ impl TurnRecorder {
         if self.assistant_saved {
             return self.assistant_id;
         }
-        if text.is_empty() && error.is_none() {
+        if text.is_empty() && error.is_none() && self.tool_trace.is_none() {
             return None;
         }
         self.assistant_saved = true;
@@ -785,6 +792,7 @@ impl TurnRecorder {
             completion_tokens: usage.as_ref().map(|u| u.completion_tokens),
             finish_reason: Some(finish_reason.to_owned()),
             error: error.map(str::to_owned),
+            tool_trace: self.tool_trace.clone(),
         };
         match self
             .sessions
@@ -849,7 +857,8 @@ pub async fn aggregate(
 
     let (usage, mut finish) = loop {
         match next_event(generation, timeout).await {
-            PumpEvent::Started { .. } => timeout = token_timeout,
+            // Workers emit `Started` before prefill runs, so TTFT must still apply.
+            PumpEvent::Started { .. } => {}
             PumpEvent::Token(token) => {
                 timeout = token_timeout;
                 text.push_str(&token);

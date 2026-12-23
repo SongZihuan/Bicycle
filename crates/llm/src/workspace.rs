@@ -825,13 +825,16 @@ impl Workspace {
             };
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            let relative = if path.trim().is_empty() {
-                name.to_string_lossy().into_owned()
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let base = path.trim().trim_end_matches('/');
+            let relative = if base.is_empty() || base == "." {
+                name_str.to_string()
             } else {
-                format!("{}/{}", path.trim_end_matches('/'), name.to_string_lossy())
+                format!("{base}/{name_str}")
             };
-            if name_str.starts_with('.') || self.is_ignored_with_hint(&relative, file_type.is_dir())
-            {
+            if self.is_ignored_with_hint(&relative, file_type.is_dir()) {
                 continue;
             }
             entries.push(DirEntry {

@@ -319,6 +319,22 @@ pub enum ProviderError {
     Stream(String),
 }
 
+impl ProviderError {
+    /// Whether retrying the same request may succeed (network faults,
+    /// timeouts, overload/rate limits). Protocol, auth and context-overflow
+    /// errors are never retried automatically.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Http(err) => !err.is_builder(),
+            Self::Api { status, .. } => {
+                matches!(*status, 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504)
+            }
+            Self::Stream(_) => true,
+            Self::InvalidResponse(_) | Self::EmptyRequest | Self::EmptyReply => false,
+        }
+    }
+}
+
 /// HTTP implementation for OpenAI- and Anthropic-compatible endpoints.
 #[derive(Debug, Clone)]
 pub struct HttpProvider {

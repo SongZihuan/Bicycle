@@ -65,6 +65,87 @@ pub struct SendMessageBody {
     pub seed: Option<u64>,
 }
 
+/// One persisted tool step on an assistant message. `ok = None` only appears
+/// while a turn is in flight; stored traces always carry the final outcome.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolTraceEntry {
+    pub name: String,
+    pub arguments: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub output: String,
+}
+
+/// Step name used in the trace for model-call retry records (not a tool).
+const RETRY_STEP_NAME: &str = "自动重试";
+
+/// Update the running tool trace and map an agent event to a stream frame.
+fn map_agent_event(
+    event: AgentEvent,
+    emitted: &mut String,
+    tool_trace: &mut Vec<ToolTraceEntry>,
+) -> Option<SessionEvent> {
+    match event {
+        AgentEvent::TokenDelta { text } => {
+            emitted.push_str(&text);
+            Some(SessionEvent::Token { text })
+        }
+        AgentEvent::ToolStarted { name, arguments } => {
+            tool_trace.push(ToolTraceEntry {
+                name: name.clone(),
+                arguments: arguments.clone(),
+                ok: None,
+                output: String::new(),
+            });
+            Some(SessionEvent::ToolCall { name, arguments })
+        }
+        AgentEvent::ToolFinished { name, ok, output } => {
+            if let Some(entry) = tool_trace
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.ok.is_none() && entry.name == name)
+            {
+                entry.ok = Some(ok);
+                entry.output = output.clone();
+            }
+            Some(SessionEvent::ToolResult { name, ok, output })
+        }
+        AgentEvent::Retrying {
+            retry,
+            max_retries,
+            delay_ms,
+            reason,
+        } => {
+            tool_trace.push(ToolTraceEntry {
+                name: RETRY_STEP_NAME.to_owned(),
+                arguments: serde_json::json!({
+                    "retry": retry,
+                    "max_retries": max_retries,
+                    "delay_ms": delay_ms,
+                }),
+                ok: Some(true),
+                output: reason.clone(),
+            });
+            Some(SessionEvent::Retrying {
+                retry,
+                max_retries,
+                delay_ms,
+                reason,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn tool_trace_json(trace: &[ToolTraceEntry]) -> Option<String> {
+    if trace.is_empty() {
+        None
+    } else {
+        serde_json::to_string(trace).ok()
+    }
+}
+
 /// One frame of the native session stream (`data: {...}`).
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -87,6 +168,12 @@ pub enum SessionEvent {
         name: String,
         ok: bool,
         output: String,
+    },
+    Retrying {
+        retry: usize,
+        max_retries: usize,
+        delay_ms: u64,
+        reason: String,
     },
     Finished {
         prompt_tokens: u32,
@@ -187,6 +274,15 @@ pub async fn send_message_stream(
         max_tokens.min((window_tokens / 2) as u32).max(64) as usize,
     );
     let temperature = body.temperature.unwrap_or(api.sampling.temperature);
+    let retry_policy = bicycle_llm::RetryPolicy {
+        max_retries: ctx.config.agent.max_retries.min(10),
+        base_delay_ms: ctx.config.agent.retry_base_delay_ms.max(1),
+        max_delay_ms: ctx
+            .config
+            .agent
+            .retry_max_delay_ms
+            .max(ctx.config.agent.retry_base_delay_ms.max(1)),
+    };
 
     // Fingerprint excludes per-turn sampling so temperature tweaks reuse context.
     let fingerprint = serde_json::json!({
@@ -244,6 +340,7 @@ pub async fn send_message_stream(
             agent.options_mut().max_output_tokens = max_tokens;
             agent.options_mut().budget = budget;
             agent.options_mut().finalize_after_tools = true;
+            agent.options_mut().retry = retry_policy;
             agent
         }
         _ => {
@@ -266,6 +363,7 @@ pub async fn send_message_stream(
             options.apply_profile(&profile);
             options.stream_tokens = true;
             options.finalize_after_tools = true;
+            options.retry = retry_policy;
             let mut agent = Agent::new(provider, workspace, options).with_events(agent_event_tx);
             let history_messages: Vec<bicycle_llm::Message> = complete_history
                 .iter()
@@ -406,6 +504,7 @@ pub async fn send_message_stream(
         let mut agent_event_rx = agent_event_rx;
         let mut notice_rx = notice_rx;
         let mut emitted = String::new();
+        let mut tool_trace: Vec<ToolTraceEntry> = Vec::new();
         let mut last_device = String::new();
         let mut prompt_tokens = 0u32;
         let mut started_sent = false;
@@ -437,20 +536,7 @@ pub async fn send_message_stream(
                         }
                     }
                     Some(event) = agent_event_rx.recv() => {
-                        let mapped = match event {
-                            AgentEvent::TokenDelta { text } => {
-                                emitted.push_str(&text);
-                                Some(SessionEvent::Token { text })
-                            }
-                            AgentEvent::ToolStarted { name, arguments } => {
-                                Some(SessionEvent::ToolCall { name, arguments })
-                            }
-                            AgentEvent::ToolFinished { name, ok, output } => {
-                                Some(SessionEvent::ToolResult { name, ok, output })
-                            }
-                            _ => None,
-                        };
-                        if let Some(frame) = mapped
+                        if let Some(frame) = map_agent_event(event, &mut emitted, &mut tool_trace)
                             && !send_event(&tx, frame).await
                         {
                             client_gone = true;
@@ -466,16 +552,18 @@ pub async fn send_message_stream(
 
             // Drain trailing agent events emitted just before completion.
             while let Ok(event) = agent_event_rx.try_recv() {
-                if let AgentEvent::TokenDelta { text } = event {
-                    emitted.push_str(&text);
-                    let _ = tx.send(SessionEvent::Token { text }).await;
+                if let Some(frame) = map_agent_event(event, &mut emitted, &mut tool_trace) {
+                    let _ = tx.send(frame).await;
                 }
             }
         }
 
+        recorder.set_tool_trace(tool_trace_json(&tool_trace));
+
         let Some(result) = run_result else {
-            // Client went away (or channel closed): persist partial reply.
-            if !emitted.is_empty() {
+            // Client went away (or channel closed): persist partial reply and
+            // whatever tool steps already ran.
+            if !emitted.is_empty() || !tool_trace.is_empty() {
                 recorder
                     .finish(&emitted, MessageStatus::Partial, "cancelled", None, None)
                     .await;
@@ -735,6 +823,35 @@ impl SessionRuntimes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_events_are_streamed_and_recorded_in_tool_trace() {
+        let mut emitted = String::new();
+        let mut trace = Vec::new();
+        let mapped = map_agent_event(
+            AgentEvent::Retrying {
+                retry: 1,
+                max_retries: 3,
+                delay_ms: 1000,
+                reason: "the worker did not answer in time".to_owned(),
+            },
+            &mut emitted,
+            &mut trace,
+        );
+        assert!(matches!(
+            mapped,
+            Some(SessionEvent::Retrying {
+                retry: 1,
+                max_retries: 3,
+                ..
+            })
+        ));
+        assert_eq!(trace.len(), 1);
+        assert_eq!(trace[0].name, RETRY_STEP_NAME);
+        let json = tool_trace_json(&trace).unwrap();
+        assert!(json.contains("\"自动重试\""));
+        assert!(emitted.is_empty());
+    }
 
     #[tokio::test]
     async fn session_locks_are_single_flight() {

@@ -234,13 +234,31 @@ impl Default for RouterConfig {
 }
 
 /// Router workspace configuration for the console and embedded agent.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
     /// Extra directories a session may use as its workspace, besides
     /// `<data_dir>/workspace`. Absolute paths; the desktop console lists them
     /// in its workspace selector.
     pub workspace_roots: Vec<PathBuf>,
+    /// Max automatic retries per model call on transient failures (network,
+    /// timeout, 429/5xx). Default 3 (up to 4 attempts total).
+    pub max_retries: usize,
+    /// First retry backoff in milliseconds (doubles per retry).
+    pub retry_base_delay_ms: u64,
+    /// Backoff ceiling in milliseconds.
+    pub retry_max_delay_ms: u64,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            workspace_roots: Vec::new(),
+            max_retries: 3,
+            retry_base_delay_ms: 1000,
+            retry_max_delay_ms: 8000,
+        }
+    }
 }
 
 /// Task routing: a small classifier model (or a heuristic fallback) labels a

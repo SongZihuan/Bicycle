@@ -16,7 +16,7 @@ pub mod tools;
 pub use init::{InitAgentsReport, parse_init_command};
 pub use r#loop::{
     Agent, AgentError, AgentEvent, AgentOptions, AgentOutcome, DeepReadOutcome,
-    MAX_DEEP_READ_BYTES, NoTools, SessionPolicy, ToolCall, ToolError, Toolset,
+    MAX_DEEP_READ_BYTES, NoTools, RetryPolicy, SessionPolicy, ToolCall, ToolError, Toolset,
 };
 pub use profile::{
     AgentInput, AgentProfile, DEFAULT_AGENT_ID, ID_MAX_LEN, MAX_TOOL_ROUNDS, NAME_MAX_CHARS,

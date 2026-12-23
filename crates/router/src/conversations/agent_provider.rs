@@ -187,6 +187,20 @@ fn chat_error_http_status(err: &ChatError) -> u16 {
     }
 }
 
+fn dispatch_error(err: ChatError) -> ProviderError {
+    let status = chat_error_http_status(&err);
+    let message = match &err {
+        ChatError::Timeout => {
+            "the worker did not answer in time (model load, queue or prefill timed out)".to_owned()
+        }
+        ChatError::LoadTimeout => {
+            "the worker did not answer in time (model switch timed out)".to_owned()
+        }
+        _ => err.to_string(),
+    };
+    ProviderError::Api { status, message }
+}
+
 impl ChatProvider for WorkerChatProvider {
     fn model(&self) -> &str {
         &self.model_id
@@ -204,15 +218,25 @@ impl ChatProvider for WorkerChatProvider {
             &self.overrides,
         )
         .await
-        .map_err(|err: ChatError| ProviderError::Api {
-            status: chat_error_http_status(&err),
-            message: err.to_string(),
-        })?;
+        .map_err(dispatch_error)?;
         let mut generation = dispatched.generation;
         let (ttft, token_timeout) = self.timeouts();
         let aggregated = chat::aggregate(&mut generation, None, ttft, token_timeout)
             .await
-            .map_err(|err| ProviderError::Stream(err.to_string()))?;
+            .map_err(|err| match &err {
+                chat::AggregateError::Timeout { .. } => ProviderError::Api {
+                    status: 504,
+                    message: format!("{err} (auxiliary prefill or generation timed out)"),
+                },
+                chat::AggregateError::Disconnected { .. } => ProviderError::Api {
+                    status: 502,
+                    message: err.to_string(),
+                },
+                chat::AggregateError::Worker { .. } => ProviderError::Api {
+                    status: 503,
+                    message: err.to_string(),
+                },
+            })?;
         Ok(Completion {
             text: aggregated.text,
             usage: aggregated.usage.map(map_usage).unwrap_or_default(),
@@ -235,10 +259,7 @@ impl ChatProvider for WorkerChatProvider {
             &self.overrides,
         )
         .await
-        .map_err(|err: ChatError| ProviderError::Api {
-            status: chat_error_http_status(&err),
-            message: err.to_string(),
-        })?;
+        .map_err(dispatch_error)?;
         let device_id = dispatched.device_id.clone();
         let mut generation = dispatched.generation;
         let request_id = generation.request_id.clone();
@@ -252,10 +273,13 @@ impl ChatProvider for WorkerChatProvider {
             // Keep `generation` in this task scope: dropping it on early exit
             // (client disconnect or dropped receiver) sends Stop to the worker.
             let mut timeout = ttft;
+            let mut saw_token = false;
+            let mut emitted_tokens = 0usize;
             loop {
                 match chat::next_event(&mut generation, timeout).await {
                     PumpEvent::Started { prompt_tokens } => {
-                        timeout = token_timeout;
+                        // `Started` is emitted before prefill finishes; keep the
+                        // TTFT budget until the first real token arrives.
                         if let Ok(slot) = notice_tx.lock()
                             && let Some(sender) = slot.as_ref()
                         {
@@ -272,6 +296,8 @@ impl ChatProvider for WorkerChatProvider {
                     }
                     PumpEvent::Token(text) => {
                         timeout = token_timeout;
+                        saw_token = true;
+                        emitted_tokens += 1;
                         if tx.send(Ok(StreamEvent::Text(text))).await.is_err() {
                             break;
                         }
@@ -303,10 +329,19 @@ impl ChatProvider for WorkerChatProvider {
                         break;
                     }
                     PumpEvent::Timeout => {
+                        let detail = if saw_token {
+                            format!(
+                                "token stream stalled for {}s after {emitted_tokens} tokens",
+                                token_timeout.as_secs()
+                            )
+                        } else {
+                            format!("prefill or first token exceeded {}s", ttft.as_secs())
+                        };
                         let _ = tx
-                            .send(Err(ProviderError::Stream(
-                                "the worker did not answer in time".to_owned(),
-                            )))
+                            .send(Err(ProviderError::Api {
+                                status: 504,
+                                message: format!("the worker did not answer in time ({detail})"),
+                            }))
                             .await;
                         break;
                     }

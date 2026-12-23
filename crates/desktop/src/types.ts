@@ -243,6 +243,15 @@ export interface SessionPage {
 
 export type MessageStatus = "complete" | "partial" | "error";
 
+/** One step of an agent tool chain (live or persisted in `StoredMessage.tool_trace`). */
+export interface ToolTraceItem {
+  name: string;
+  arguments?: unknown;
+  /** `undefined` while the tool is still running. */
+  ok?: boolean;
+  output?: string;
+}
+
 /** One persisted message with the metadata of the turn that produced it. */
 export interface StoredMessage {
   id: number;
@@ -256,6 +265,8 @@ export interface StoredMessage {
   finish_reason: string | null;
   error: string | null;
   created_at: number;
+  /** JSON-encoded array of `ToolTraceItem`, `null` when no tools ran. */
+  tool_trace: string | null;
 }
 
 export interface MessagePage {
@@ -342,6 +353,13 @@ export type SessionStreamEvent =
       name: string;
       ok: boolean;
       output: string;
+    }
+  | {
+      type: "retrying";
+      retry: number;
+      max_retries: number;
+      delay_ms: number;
+      reason: string;
     }
   | {
       type: "finished";

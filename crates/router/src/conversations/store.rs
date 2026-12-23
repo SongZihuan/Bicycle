@@ -27,7 +27,7 @@ const SESSION_SUMMARY_COLS: &str = "s.id, s.title, s.model_id, s.created_at, s.u
      s.agent_id, s.metadata";
 /// Column list for `StoredMessage` reads (mapped by name).
 const MESSAGE_COLS: &str = "id, role, content, status, model_id, device_id, \
-     prompt_tokens, completion_tokens, finish_reason, error, created_at";
+     prompt_tokens, completion_tokens, finish_reason, error, created_at, tool_trace";
 
 /// One conversation, without its messages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -85,6 +85,8 @@ pub struct MessageMeta {
     pub completion_tokens: Option<u32>,
     pub finish_reason: Option<String>,
     pub error: Option<String>,
+    /// JSON-encoded array of tool trace steps (`ToolTraceEntry` in `service`).
+    pub tool_trace: Option<String>,
 }
 
 /// One stored message.
@@ -102,6 +104,7 @@ pub struct StoredMessage {
     pub finish_reason: Option<String>,
     pub error: Option<String>,
     pub created_at: i64,
+    pub tool_trace: Option<String>,
 }
 
 /// One page of sessions, newest first.
@@ -304,8 +307,8 @@ impl SessionStore {
         let inserted = sqlx::query(
             "INSERT INTO messages
                  (session_id, role, content, status, model_id, device_id,
-                  prompt_tokens, completion_tokens, finish_reason, error, created_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+                  prompt_tokens, completion_tokens, finish_reason, error, created_at, tool_trace)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
              WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
         )
         .bind(session_id)
@@ -319,6 +322,7 @@ impl SessionStore {
         .bind(meta.finish_reason.as_deref())
         .bind(meta.error.as_deref())
         .bind(now)
+        .bind(meta.tool_trace.as_deref())
         .execute(&mut *tx)
         .await?;
         let rowid = inserted.last_insert_rowid();
@@ -949,6 +953,7 @@ mod tests {
             completion_tokens: Some(2),
             finish_reason: Some("stop".into()),
             error: None,
+            tool_trace: None,
         };
 
         let id = store

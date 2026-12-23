@@ -491,6 +491,16 @@ impl App {
                     "上下文已压缩：归档 {evicted} 段早期对话，摘要约 {summary_tokens} tokens"
                 ));
             }
+            UiMsg::Agent(AgentEvent::Retrying {
+                retry,
+                max_retries,
+                delay_ms,
+                reason,
+            }) => {
+                self.push_notice(format!(
+                    "模型调用失败（{reason}），{delay_ms}ms 后自动重试 {retry}/{max_retries}"
+                ));
+            }
             UiMsg::Agent(AgentEvent::Recalled { items, tokens }) => {
                 self.status = format!("已自动召回 {items} 段相关历史（约 {tokens} tokens）…");
             }

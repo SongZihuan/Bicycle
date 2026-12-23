@@ -21,7 +21,7 @@ pub mod workspace;
 
 pub use agent::{
     Agent, AgentError, AgentEvent, AgentOptions, AgentOutcome, DeepReadOutcome, NoTools,
-    SessionPolicy, ToolCall, ToolError, ToolPolicy, Toolset,
+    RetryPolicy, SessionPolicy, ToolCall, ToolError, ToolPolicy, Toolset,
 };
 pub use context::{ContextBudget, ContextManager, RecallHit, Segment, SegmentKind, split_text};
 pub use provider::{

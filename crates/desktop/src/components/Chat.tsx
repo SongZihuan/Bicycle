@@ -21,10 +21,12 @@ import type {
   ModelView,
   SessionSummary,
   StoredMessage,
+  ToolTraceItem,
   WorkerView,
   WorkspaceDir,
   WorkspaceFile,
 } from "../types";
+import { AgentTrace, parseToolTrace } from "./chat/AgentTrace";
 import { GenerationPanel } from "./chat/GenerationPanel";
 import { Markdown } from "./chat/Markdown";
 import {
@@ -153,8 +155,8 @@ function errorInfo(raw: string, partial: boolean): { title: string; hint: string
   const lower = raw.toLowerCase();
   if (lower.includes("did not answer in time") || lower.includes("timeout")) {
     return {
-      title: partial ? "回复中断：设备响应超时" : "设备响应超时",
-      hint: "手机端未在限定时间内完成推理（常见于长上下文、刚切换模型或后台休眠）。可在「设备」页确认模型已就绪后重试。",
+      title: partial ? "回复中断：推理响应超时" : "推理响应超时",
+      hint: "推理未在限定时间内返回（常见于长上下文预填充、多轮工具调用、刚切换模型或设备繁忙/休眠）。下方保留了已完成的工具执行链路，确认模型在线后可直接重试。",
     };
   }
   if (lower.includes("worker_disconnected") || lower.includes("disconnected")) {
@@ -181,6 +183,17 @@ function formatTranscript(title: string, items: StoredMessage[], modelName: (id:
     }
   }
   return lines.join("\n");
+}
+
+/** Stage-aware waiting hint that avoids internal token/protocol jargon. */
+function waitingText(hasPlacement: boolean, tools: ToolTraceItem[]): string {
+  const running = tools.find((tool) => tool.ok === undefined);
+  if (running) return `正在执行 ${running.name} 工具，请稍候…`;
+  const last = tools[tools.length - 1];
+  if (last?.name === "自动重试") return "模型响应出现波动，正在自动重试…";
+  if (tools.length > 0) return "已获取工具结果，正在继续生成回复…";
+  if (hasPlacement) return "模型正在理解上下文，准备生成回复…";
+  return "正在连接推理服务并分配模型…";
 }
 
 async function copyText(text: string): Promise<void> {
@@ -240,9 +253,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [draftAgent, setDraftAgent] = useState("");
   /** Tool activity of the running turn, newest last. */
-  const [toolFeed, setToolFeed] = useState<
-    { name: string; ok?: boolean; output?: string }[]
-  >([]);
+  const [toolFeed, setToolFeed] = useState<ToolTraceItem[]>([]);
   const [railOpen, setRailOpen] = useState(true);
   const [openFileView, setOpenFileView] = useState<string | null>(null);
   const [copiedAll, setCopiedAll] = useState(false);
@@ -862,7 +873,10 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
               setDraft((prev) => prev + event.text);
               break;
             case "tool_call":
-              setToolFeed((prev) => [...prev, { name: event.name }]);
+              setToolFeed((prev) => [
+                ...prev,
+                { name: event.name, arguments: event.arguments },
+              ]);
               break;
             case "tool_result":
               setToolFeed((prev) => {
@@ -870,11 +884,31 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                 const index = next.findIndex(
                   (tool) => tool.name === event.name && tool.ok === undefined,
                 );
-                const entry = { name: event.name, ok: event.ok, output: event.output };
+                const entry: ToolTraceItem = {
+                  name: event.name,
+                  arguments: index >= 0 ? next[index].arguments : undefined,
+                  ok: event.ok,
+                  output: event.output,
+                };
                 if (index >= 0) next[index] = entry;
                 else next.push(entry);
                 return next;
               });
+              break;
+            case "retrying":
+              setToolFeed((prev) => [
+                ...prev,
+                {
+                  name: "自动重试",
+                  arguments: {
+                    retry: event.retry,
+                    max_retries: event.max_retries,
+                    delay_ms: event.delay_ms,
+                  },
+                  ok: true,
+                  output: event.reason,
+                },
+              ]);
               break;
             case "error":
               setError(event.message);
@@ -899,8 +933,26 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       if (controller.signal.aborted) {
         await new Promise<void>((resolve) => setTimeout(() => resolve(), 300));
       }
-      await refreshSessions();
-      await openSession(sessionId);
+      // Reload persisted messages (including the tool trace) before clearing
+      // the live overlay, and apply them in one render so the chain does not
+      // disappear in between or clobber an error already shown by the card.
+      try {
+        await refreshSessions();
+        const detail = await fetchSession(sessionId);
+        if (selectedRef.current === sessionId) {
+          setMessages(detail.messages.messages);
+          setNextBefore(detail.messages.next_before);
+          setModel(detail.session.model_id);
+          setError(null);
+        }
+      } catch {
+        await openSession(sessionId);
+      }
+      setStreaming(false);
+      setPendingUser(null);
+      setDraft("");
+      setPlacement(null);
+      setToolFeed([]);
     }
   }
 
@@ -1242,6 +1294,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                 const info = errorInfo(message.error || "", partial);
                 const retryRaw = retryPrompts.get(message.id);
                 const modelObj = models.find((m) => m.id === message.model_id);
+                const traceItems = parseToolTrace(message.tool_trace);
 
                 return (
                   <div key={message.id} className={`msg assistant ${message.status}`}>
@@ -1265,6 +1318,13 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                           </span>
                         )}
                       </div>
+
+                      {traceItems.length > 0 && (
+                        <AgentTrace
+                          items={traceItems}
+                          defaultOpen={message.status !== "complete"}
+                        />
+                      )}
 
                       {failed && (message.error || message.status !== "complete") ? (
                         <div className={`msg-card msg-error-card ${failed ? "error" : "partial"}`}>
@@ -1361,35 +1421,13 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                       <strong>{placement?.model ?? currentModel?.display_name ?? "Bicycle"}</strong>
                       <span className="msg-stream-status">
                         <span className="dot ok" />
-                        {placement ? `${placement.device} · 推理中 ${elapsedSec}s` : `路由分配中 · ${elapsedSec}s`}
+                        {placement ? `${placement.device} · 推理中 ${elapsedSec}s` : `正在路由分配 · ${elapsedSec}s`}
                       </span>
                     </div>
+                    {toolFeed.length > 0 && (
+                      <AgentTrace items={toolFeed} defaultOpen={true} />
+                    )}
                     <div className="msg-card">
-                      {toolFeed.length > 0 && (
-                        <div className="tool-feed">
-                          {toolFeed.map((tool, index) => (
-                            <div
-                              key={`${tool.name}-${index}`}
-                              className={`tool-feed-item ${
-                                tool.ok === undefined ? "running" : tool.ok ? "ok" : "failed"
-                              }`}
-                            >
-                              <Icon
-                                name={
-                                  tool.ok === undefined ? "clock" : tool.ok ? "check" : "alert"
-                                }
-                                size={12}
-                              />
-                              <span className="tool-feed-name mono">{tool.name}</span>
-                              {tool.output && (
-                                <span className="tool-feed-output muted tiny">
-                                  {tool.output.slice(0, 160)}
-                                </span>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
                       {draft ? (
                         <div className="stream-md">
                           <Markdown text={draft} />
@@ -1399,7 +1437,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                         <div className="typing-block">
                           <span className="typing-dots"><i /><i /><i /></span>
                           <span className="muted">
-                            {placement ? "等待手机端返回首个 token…" : "正在路由到在线设备…"}
+                            {waitingText(Boolean(placement), toolFeed)}
                           </span>
                         </div>
                       )}

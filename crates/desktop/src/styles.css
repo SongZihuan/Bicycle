@@ -2522,7 +2522,194 @@ tbody tr:last-child td {
   animation-delay: 0.16s;
 }
 
-/* Agent tool activity inside the streaming card */
+/* Agent execution chain (live and persisted on assistant turns) */
+.agent-trace {
+  margin-bottom: 8px;
+  background: color-mix(in srgb, var(--surface) 92%, var(--surface-2));
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.agent-trace.open {
+  border-color: color-mix(in srgb, var(--border) 65%, var(--accent-border));
+}
+
+.agent-trace-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 11px;
+  font-size: 12px;
+  color: var(--text);
+  text-align: left;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+
+.agent-trace-bar:hover {
+  background: color-mix(in srgb, var(--surface-2) 65%, transparent);
+}
+
+.agent-trace-icon {
+  display: inline-flex;
+  color: var(--accent);
+}
+
+.agent-trace-title {
+  font-weight: 600;
+  flex: none;
+}
+
+.agent-trace-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.agent-trace-spacer {
+  flex: 1;
+  min-width: 4px;
+}
+
+.agent-trace-badge {
+  flex: none;
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.agent-trace-badge.running {
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+
+.agent-trace-badge.ok {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+}
+
+.agent-trace-badge.failed {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
+.agent-trace-list {
+  list-style: none;
+  margin: 0;
+  padding: 2px 11px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.agent-trace-step {
+  border-top: 1px dashed color-mix(in srgb, var(--border) 70%, transparent);
+  padding-top: 5px;
+  font-size: 11.5px;
+}
+
+.agent-trace-step-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 3px 2px;
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.agent-trace-step-head:hover {
+  background: color-mix(in srgb, var(--surface-2) 60%, transparent);
+}
+
+.agent-trace-step-status {
+  display: inline-flex;
+  flex: none;
+}
+
+.agent-trace-step.ok .agent-trace-step-status,
+.agent-trace-step.ok .agent-trace-state {
+  color: var(--ok);
+}
+
+.agent-trace-step.failed .agent-trace-step-status,
+.agent-trace-step.failed .agent-trace-state {
+  color: var(--danger);
+}
+
+.agent-trace-step.running .agent-trace-step-status,
+.agent-trace-step.running .agent-trace-state {
+  color: var(--accent);
+}
+
+.agent-trace-step.retry .agent-trace-step-status,
+.agent-trace-step.retry .agent-trace-state {
+  color: var(--accent);
+}
+
+.agent-trace-name {
+  flex: none;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.agent-trace-args {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.agent-trace-state {
+  flex: none;
+  font-size: 10.5px;
+}
+
+.agent-trace-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 5px 0 2px 19px;
+  padding-left: 9px;
+  border-left: 2px solid color-mix(in srgb, var(--border) 85%, transparent);
+}
+
+.agent-trace-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.agent-trace-pre {
+  margin: 0;
+  padding: 7px 9px;
+  max-height: 240px;
+  overflow: auto;
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: color-mix(in srgb, var(--surface-2) 80%, #000);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+}
+
 .tool-feed {
   display: flex;
   flex-direction: column;

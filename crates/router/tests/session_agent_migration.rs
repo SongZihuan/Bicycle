@@ -324,6 +324,11 @@ async fn tool_profile_emits_tool_events_and_never_leaks_envelope_json() {
     assert_eq!(stored.len(), 2);
     assert_eq!(stored[1].content, "文件里的密钥是 7391。");
     assert_eq!(stored[1].status.as_str(), "complete");
+    let trace: Value = serde_json::from_str(stored[1].tool_trace.as_deref().unwrap()).unwrap();
+    assert_eq!(trace[0]["name"], "read_file");
+    assert_eq!(trace[0]["arguments"]["path"], "notes.txt");
+    assert_eq!(trace[0]["ok"], true);
+    assert!(trace[0]["output"].as_str().unwrap().contains("7391"));
 
     // Second turn reuses the cached Agent whose context carries the folded
     // evidence card from turn 1's file read.

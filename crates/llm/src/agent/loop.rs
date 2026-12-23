@@ -70,6 +70,43 @@ pub struct AgentOptions {
     /// never receive an empty answer. Default `false` preserves the
     /// `FinishReason::ToolCalls` hand-off contract.
     pub finalize_after_tools: bool,
+    /// Automatic retry of failed model calls on transient errors.
+    pub retry: RetryPolicy,
+}
+
+/// Retry policy for transient model/provider failures (network errors,
+/// timeouts, rate limits, overload, mid-stream disconnects).
+///
+/// Only calls that have not yet emitted user-visible answer text are retried,
+/// so a retry never duplicates streamed text or repeats completed tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Maximum number of retries after the initial attempt (`0` disables).
+    pub max_retries: usize,
+    /// Backoff for the first retry, in milliseconds.
+    pub base_delay_ms: u64,
+    /// Upper bound on a single backoff delay, in milliseconds.
+    pub max_delay_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            base_delay_ms: 1000,
+            max_delay_ms: 8000,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Exponential backoff for retry ordinal `retry` (1-based).
+    pub fn delay_ms_for(&self, retry: usize) -> u64 {
+        let shift = retry.saturating_sub(1).min(16) as u32;
+        self.base_delay_ms
+            .saturating_mul(1u64 << shift)
+            .min(self.max_delay_ms)
+    }
 }
 
 impl AgentOptions {
@@ -150,6 +187,7 @@ impl Default for AgentOptions {
             plain_chat: false,
             stream_tokens: false,
             finalize_after_tools: false,
+            retry: RetryPolicy::default(),
         }
     }
 }
@@ -189,6 +227,14 @@ pub enum AgentEvent {
         name: String,
         ok: bool,
         output: String,
+    },
+    /// A model call failed on a retryable error and will be retried after
+    /// `delay_ms`. `retry` is the 1-based retry ordinal (`1..=max_retries`).
+    Retrying {
+        retry: usize,
+        max_retries: usize,
+        delay_ms: u64,
+        reason: String,
     },
     Compacted {
         evicted: usize,
@@ -668,8 +714,11 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
             "工具调用次数已用完。不要再调用工具，直接输出最终回答 JSON：             {\"action\":\"final\",\"content\":\"<根据以上工具结果得出的回答>\"}。",
         );
         let prepared = self.prepare_for_turn(&mut usage).await;
-        let request =
-            self.envelope_request(prepared.messages, self.options.max_output_tokens, ToolChoice::None);
+        let request = self.envelope_request(
+            prepared.messages,
+            self.options.max_output_tokens,
+            ToolChoice::None,
+        );
         let (raw, finish) = self.complete_turn(request, &mut usage).await?;
         let text = match parse_envelope(&raw) {
             Some(Envelope::Final(content)) if !content.trim().is_empty() => content,
@@ -1064,19 +1113,89 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         request: CompletionRequest,
         usage: &mut Usage,
     ) -> Result<(String, FinishReason), AgentError> {
+        let policy = self.options.retry;
         if !self.options.stream_tokens {
-            let completion = self.provider.complete(request).await?;
-            usage.add(completion.usage);
-            return Ok((completion.text, completion.finish));
+            let mut retries = 0usize;
+            loop {
+                match self.provider.complete(request.clone()).await {
+                    Ok(completion) => {
+                        usage.add(completion.usage);
+                        return Ok((completion.text, completion.finish));
+                    }
+                    Err(err) => {
+                        if !self.can_retry(&err, retries, policy) {
+                            return Err(err.into());
+                        }
+                        retries += 1;
+                        self.backoff_and_emit(&err.to_string(), retries, policy)
+                            .await;
+                    }
+                }
+            }
         }
-        let mut stream = self.provider.complete_stream(request).await?;
+
+        let mut retries = 0usize;
+        loop {
+            match self.stream_once(request.clone(), usage).await {
+                Ok(done) => return Ok(done),
+                Err((err, visible_emitted)) => {
+                    // Once visible text has reached the UI, retrying would
+                    // duplicate it; only retry clean attempts.
+                    let retryable = match &err {
+                        AgentError::Provider(provider_err) => {
+                            self.can_retry(provider_err, retries, policy)
+                        }
+                        _ => false,
+                    };
+                    if visible_emitted > 0 || !retryable {
+                        return Err(err);
+                    }
+                    retries += 1;
+                    self.backoff_and_emit(&err.to_string(), retries, policy)
+                        .await;
+                }
+            }
+        }
+    }
+
+    fn can_retry(&self, err: &ProviderError, retries: usize, policy: RetryPolicy) -> bool {
+        retries < policy.max_retries && err.is_retryable()
+    }
+
+    async fn backoff_and_emit(&self, reason: &str, retry: usize, policy: RetryPolicy) {
+        let delay_ms = policy.delay_ms_for(retry);
+        self.emit(AgentEvent::Retrying {
+            retry,
+            max_retries: policy.max_retries,
+            delay_ms,
+            reason: reason.to_owned(),
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+
+    /// One streaming model-call attempt. Returns `(raw, finish)` on a clean
+    /// `Finished` event; a stream that ends without `Finished` is a failure.
+    /// The `usize` in `Err` is how many visible answer chunks were emitted.
+    async fn stream_once(
+        &self,
+        request: CompletionRequest,
+        usage: &mut Usage,
+    ) -> Result<(String, FinishReason), (AgentError, usize)> {
+        let mut stream = self
+            .provider
+            .complete_stream(request)
+            .await
+            .map_err(|err| (AgentError::Provider(err), 0))?;
         let mut raw = String::new();
         let mut finish = FinishReason::Stop;
+        let mut attempt_usage = Usage::default();
         let mut decoder = EnvelopeStreamDecoder::new();
         let plain = self.options.plain_chat;
+        let mut visible_emitted = 0usize;
+        let mut finished = false;
         while let Some(event) = stream.next().await {
-            match event? {
-                StreamEvent::Text(delta) => {
+            match event {
+                Ok(StreamEvent::Text(delta)) => {
                     let visible = if plain {
                         delta.clone()
                     } else {
@@ -1084,17 +1203,30 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                     };
                     raw.push_str(&delta);
                     if !visible.is_empty() {
+                        visible_emitted += 1;
                         self.emit(AgentEvent::TokenDelta { text: visible });
                     }
                 }
-                StreamEvent::Finished {
+                Ok(StreamEvent::Finished {
                     usage: u,
                     finish: f,
-                } => {
-                    usage.add(u);
+                }) => {
+                    attempt_usage.add(u);
                     finish = f;
+                    finished = true;
+                }
+                Err(err) => {
+                    return Err((AgentError::Provider(err), visible_emitted));
                 }
             }
+        }
+        if !finished {
+            return Err((
+                AgentError::Provider(ProviderError::Stream(
+                    "provider stream closed before completion".to_owned(),
+                )),
+                visible_emitted,
+            ));
         }
         let tail = if plain {
             String::new()
@@ -1104,6 +1236,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         if !tail.is_empty() {
             self.emit(AgentEvent::TokenDelta { text: tail });
         }
+        usage.add(attempt_usage);
         Ok((raw, finish))
     }
 
@@ -1112,11 +1245,22 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         messages: Vec<Message>,
         max_tokens: u32,
     ) -> Result<(String, Usage), AgentError> {
-        let completion = self
-            .provider
-            .complete(self.request(messages, max_tokens))
-            .await?;
-        Ok((completion.text, completion.usage))
+        let request = self.request(messages, max_tokens);
+        let policy = self.options.retry;
+        let mut retries = 0usize;
+        loop {
+            match self.provider.complete(request.clone()).await {
+                Ok(completion) => return Ok((completion.text, completion.usage)),
+                Err(err) => {
+                    if !self.can_retry(&err, retries, policy) {
+                        return Err(AgentError::Provider(err));
+                    }
+                    retries += 1;
+                    self.backoff_and_emit(&err.to_string(), retries, policy)
+                        .await;
+                }
+            }
+        }
     }
 
     fn request(&self, messages: Vec<Message>, max_tokens: u32) -> CompletionRequest {
@@ -1183,7 +1327,15 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         match name {
             "outline_file" => {
                 let path = required_str(name, arguments, "path")?;
-                let outline = self.workspace.outline(path)?;
+                let outline = match self.workspace.outline(path) {
+                    Ok(outline) => outline,
+                    Err(err) => {
+                        if let Some(listing) = self.dir_fallback_result(path) {
+                            return Ok(listing);
+                        }
+                        return Err(err.into());
+                    }
+                };
                 let mut out = format!(
                     "{} 结构大纲（共 {} 行，列出 {} 项{}）：\n",
                     outline.path,
@@ -1207,7 +1359,15 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                 let path = required_str(name, arguments, "path")?;
                 let query = required_str(name, arguments, "query")?;
                 let max_hits = optional_usize(name, arguments, "max_hits")?;
-                let hits = self.workspace.search(path, query, max_hits)?;
+                let hits = match self.workspace.search(path, query, max_hits) {
+                    Ok(hits) => hits,
+                    Err(err) => {
+                        if let Some(listing) = self.dir_fallback_result(path) {
+                            return Ok(listing);
+                        }
+                        return Err(err.into());
+                    }
+                };
                 if hits.is_empty() {
                     return Ok(format!("{path} 中未找到包含“{query}”的行。"));
                 }
@@ -1228,8 +1388,18 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                     .saturating_mul(5)
                     .clamp(800, 6000);
                 let window =
-                    self.workspace
-                        .read_window(path, start_line, max_lines, Some(max_chars))?;
+                    match self
+                        .workspace
+                        .read_window(path, start_line, max_lines, Some(max_chars))
+                    {
+                        Ok(window) => window,
+                        Err(err) => {
+                            if let Some(listing) = self.dir_fallback_result(path) {
+                                return Ok(listing);
+                            }
+                            return Err(err.into());
+                        }
+                    };
                 Ok(format_file_window(&window))
             }
             "edit_file" => {
@@ -1315,22 +1485,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
             }
             "list_dir" => {
                 let path = arguments.get("path").and_then(Value::as_str).unwrap_or("");
-                let entries = self.workspace.list_dir(path)?;
-                if entries.is_empty() {
-                    return Ok(format!(
-                        "目录 {} 为空。",
-                        if path.is_empty() { "." } else { path }
-                    ));
-                }
-                let mut out = String::from("目录内容：\n");
-                for entry in &entries {
-                    if entry.is_dir {
-                        out.push_str(&format!("{}/\n", entry.path));
-                    } else {
-                        out.push_str(&format!("{} ({}B)\n", entry.path, entry.size));
-                    }
-                }
-                Ok(out)
+                self.dir_listing_text(path)
             }
             "read_observation" => {
                 let id = required_str(name, arguments, "id")?;
@@ -1384,11 +1539,50 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         }
     }
 
+    fn dir_listing_text(&self, path: &str) -> Result<String, ToolError> {
+        let entries = self.workspace.list_dir(path)?;
+        Ok(format_dir_entries(path, &entries))
+    }
+
+    /// Small models sometimes pass a directory (e.g. `"."`) to a file tool.
+    /// Instead of failing outright, hand back the directory listing plus a
+    /// corrective hint so the next round can target the right file directly.
+    fn dir_fallback_result(&self, path: &str) -> Option<String> {
+        let entries = self.workspace.list_dir(path).ok()?;
+        let label = display_dir_label(path);
+        Some(format!(
+            "提示：路径 {label} 是目录而不是文件，以下是它的内容。请改用 list_dir 查看子目录，或对具体文件路径调用 read_file/search_file/outline_file。\n{}",
+            format_dir_entries(path, &entries)
+        ))
+    }
+
     fn emit(&self, event: AgentEvent) {
         if let Some(events) = &self.events {
             let _ = events.send(event);
         }
     }
+}
+
+fn display_dir_label(path: &str) -> &str {
+    let clean = path.trim().trim_end_matches('/');
+    if clean.is_empty() { "." } else { clean }
+}
+
+fn format_dir_entries(path: &str, entries: &[crate::workspace::DirEntry]) -> String {
+    let label = display_dir_label(path);
+    if entries.is_empty() {
+        return format!("目录 {label} 为空（0 项）。");
+    }
+    let mut out = format!("目录 {label} 的内容（共 {} 项）：\n", entries.len());
+    for entry in entries {
+        if entry.is_dir {
+            out.push_str(&format!("- [目录] {}/\n", entry.path));
+        } else {
+            out.push_str(&format!("- [文件] {}（{} B）\n", entry.path, entry.size));
+        }
+    }
+    out.push_str("（向用户列举时请用 Markdown 无序列表逐行列出文件名，不要拼成一行逗号分隔）");
+    out
 }
 
 fn required_str<'a>(tool: &str, arguments: &'a Value, field: &str) -> Result<&'a str, ToolError> {
@@ -1589,6 +1783,208 @@ mod tests {
         let requests = agent.provider.requests();
         assert!(requests[0].grammar_gbnf.is_some());
         assert!(requests[1].grammar_gbnf.is_some());
+    }
+
+    #[tokio::test]
+    async fn file_tool_on_directory_falls_back_to_clean_listing() {
+        let provider = MockProvider::with(vec![
+            reply(r#"{"action":"tool","name":"outline_file","arguments":{"path":"."}}"#),
+            reply(r#"{"action":"tool","name":"list_dir","arguments":{"path":"."}}"#),
+            reply(r#"{"action":"final","content":"已列出"}"#),
+        ]);
+        let mut agent = Agent::new(provider, workspace(), options());
+        agent.run("目录里有哪些文件").await.unwrap();
+        let requests = agent.provider.requests();
+        let texts: Vec<&str> = requests
+            .iter()
+            .flat_map(|r| r.messages.iter())
+            .map(|m| m.content.as_str())
+            .collect();
+        let fallback = texts
+            .iter()
+            .find(|t| t.contains("是目录而不是文件"))
+            .expect("directory fallback text");
+        assert!(fallback.contains("[文件] notes.txt"));
+        assert!(!fallback.contains("./notes.txt"));
+        let listing = texts
+            .iter()
+            .find(|t| t.contains("Markdown 无序列表"))
+            .expect("structured list_dir output");
+        assert!(listing.contains("- [文件] notes.txt（"));
+        assert!(!listing.contains("./notes.txt"));
+    }
+
+    enum FlakyStep {
+        ApiErr(u16),
+        RawChunks(&'static str),
+        Reply(&'static str),
+    }
+
+    struct FlakyProvider {
+        steps: std::sync::Mutex<std::collections::VecDeque<FlakyStep>>,
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ChatProvider for FlakyProvider {
+        fn model(&self) -> &str {
+            "flaky-model"
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<crate::provider::Completion, ProviderError> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.steps.lock().unwrap().pop_front() {
+                Some(FlakyStep::ApiErr(status)) => Err(ProviderError::Api {
+                    status,
+                    message: "simulated failure".to_owned(),
+                }),
+                Some(FlakyStep::Reply(text)) => Ok(crate::provider::Completion {
+                    text: text.to_owned(),
+                    usage: Usage::new(5, 3),
+                    finish: FinishReason::Stop,
+                }),
+                _ => Err(ProviderError::Stream("unexpected empty script".into())),
+            }
+        }
+
+        async fn complete_stream(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<crate::provider::CompletionStream, ProviderError> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let step = self.steps.lock().unwrap().pop_front();
+            let (tx, rx) = mpsc::channel(16);
+            match step {
+                Some(FlakyStep::ApiErr(status)) => {
+                    return Err(ProviderError::Api {
+                        status,
+                        message: "simulated dispatch failure".to_owned(),
+                    });
+                }
+                Some(FlakyStep::RawChunks(text)) => {
+                    let _ = tx.send(Ok(StreamEvent::Text(text.to_owned()))).await;
+                    // Drop `tx` without `Finished`: simulates mid-stream drop.
+                }
+                Some(FlakyStep::Reply(text)) => {
+                    let _ = tx.send(Ok(StreamEvent::Text(text.to_owned()))).await;
+                    let _ = tx
+                        .send(Ok(StreamEvent::Finished {
+                            usage: Usage::new(5, 3),
+                            finish: FinishReason::Stop,
+                        }))
+                        .await;
+                }
+                None => {}
+            }
+            Ok(crate::provider::CompletionStream::from_receiver(rx))
+        }
+    }
+
+    fn retry_test_options(plain_chat: bool) -> AgentOptions {
+        AgentOptions {
+            budget: ContextBudget::new(1024, 128),
+            plain_chat,
+            stream_tokens: true,
+            retry: RetryPolicy {
+                max_retries: 3,
+                base_delay_ms: 1,
+                max_delay_ms: 2,
+            },
+            ..AgentOptions::default()
+        }
+    }
+
+    fn flaky(
+        steps: Vec<FlakyStep>,
+    ) -> (
+        FlakyProvider,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            FlakyProvider {
+                steps: std::sync::Mutex::new(steps.into()),
+                attempts: attempts.clone(),
+            },
+            attempts,
+        )
+    }
+
+    #[tokio::test]
+    async fn retries_504_and_broken_stream_and_recovers_without_duplicates() {
+        let (provider, attempts) = flaky(vec![
+            FlakyStep::ApiErr(504),
+            FlakyStep::RawChunks(r#"{"action":"tool","name":"read_file","arguments":{"path":"a"#),
+            FlakyStep::Reply(r#"{"action":"final","content":"重试后成功"}"#),
+        ]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut agent =
+            Agent::new(provider, workspace(), retry_test_options(false)).with_events(tx);
+        let outcome = agent.run("你好").await.unwrap();
+        assert_eq!(outcome.text, "重试后成功");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let mut retries = Vec::new();
+        let mut visible = String::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::Retrying { retry, .. } => retries.push(retry),
+                AgentEvent::TokenDelta { text } => visible.push_str(&text),
+                _ => {}
+            }
+        }
+        assert_eq!(retries, vec![1, 2]);
+        assert_eq!(
+            visible, "重试后成功",
+            "failed attempt must not leak partial text"
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_at_most_three_times_then_fails() {
+        let (provider, attempts) = flaky(vec![
+            FlakyStep::ApiErr(503),
+            FlakyStep::ApiErr(503),
+            FlakyStep::ApiErr(503),
+            FlakyStep::ApiErr(503),
+            FlakyStep::Reply("不应到达"),
+        ]);
+        let mut agent = Agent::new(provider, workspace(), retry_test_options(true));
+        assert!(agent.run("你好").await.is_err());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn non_retryable_400_is_not_retried() {
+        let (provider, attempts) =
+            flaky(vec![FlakyStep::ApiErr(400), FlakyStep::Reply("不应到达")]);
+        let mut agent = Agent::new(provider, workspace(), retry_test_options(true));
+        assert!(agent.run("你好").await.is_err());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn broken_stream_after_visible_text_is_not_retried_or_duplicated() {
+        let (provider, attempts) = flaky(vec![
+            FlakyStep::RawChunks("已经展示给用户的前半段"),
+            FlakyStep::Reply("不应到达"),
+        ]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(provider, workspace(), retry_test_options(true)).with_events(tx);
+        assert!(agent.run("你好").await.is_err());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let mut visible = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::TokenDelta { text } = event {
+                visible.push_str(&text);
+            }
+        }
+        assert_eq!(visible, "已经展示给用户的前半段");
     }
 
     #[tokio::test]

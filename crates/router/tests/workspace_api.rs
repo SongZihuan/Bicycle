@@ -87,7 +87,10 @@ async fn build_test_app(dir: &Path, workspace_roots: Vec<PathBuf>) -> (Router, S
             max_size_gb: 1,
             local_dirs: Vec::new(),
         },
-        agent: AgentConfig { workspace_roots },
+        agent: AgentConfig {
+            workspace_roots,
+            ..Default::default()
+        },
         ..RouterConfig::default()
     };
     let pairing = Arc::new(PairingManager::load_or_create(dir, "Test-PC").unwrap());
