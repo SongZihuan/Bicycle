@@ -38,6 +38,18 @@ impl ModelSource {
     }
 }
 
+/// What a model is used for: chat/text generation or text embeddings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ModelType {
+    /// Chat / text generation model (default for legacy manifests).
+    #[default]
+    Chat,
+    /// Text embedding model for vector search and retrieval.
+    Embedding,
+}
+
 /// Manifest for a single GGUF model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -46,6 +58,9 @@ pub struct ModelManifest {
     #[cfg_attr(test, schemars(regex(pattern = r"^[a-z0-9][a-z0-9._-]{0,127}$")))]
     pub id: String,
     pub display_name: String,
+    /// Model category (`"chat"` or `"embedding"`). Defaults to `"chat"` when omitted.
+    #[serde(default)]
+    pub model_type: ModelType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
     /// Parameter count in billions, informational.
@@ -100,6 +115,16 @@ impl ModelManifest {
         let manifest: Self = serde_json::from_str(json)?;
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    /// Whether this is a chat / text-generation model.
+    pub fn is_chat(&self) -> bool {
+        self.model_type == ModelType::Chat
+    }
+
+    /// Whether this is a text embedding model.
+    pub fn is_embedding(&self) -> bool {
+        self.model_type == ModelType::Embedding
     }
 
     /// Whether the model's logo is a local image file name.
@@ -245,6 +270,7 @@ mod tests {
         ModelManifest {
             id: "qwen2.5-7b-instruct-q4_k_m".into(),
             display_name: "Qwen2.5 7B Instruct (Q4_K_M)".into(),
+            model_type: ModelType::Chat,
             family: Some("qwen2.5".into()),
             params_b: Some(7.6),
             quant: Some("Q4_K_M".into()),
@@ -281,6 +307,26 @@ mod tests {
         m.validate().unwrap();
         let json = serde_json::to_string(&m).unwrap();
         assert_eq!(ModelManifest::from_json(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn model_type_defaults_to_chat_and_roundtrips_embedding() {
+        let m = sample();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(value["model_type"], "chat");
+        assert!(m.is_chat() && !m.is_embedding());
+
+        // Legacy manifests without `model_type` parse as chat.
+        value.as_object_mut().unwrap().remove("model_type");
+        let legacy = ModelManifest::from_json(&value.to_string()).unwrap();
+        assert_eq!(legacy.model_type, ModelType::Chat);
+        assert!(legacy.is_chat());
+
+        value["model_type"] = serde_json::json!("embedding");
+        let embed = ModelManifest::from_json(&value.to_string()).unwrap();
+        assert_eq!(embed.model_type, ModelType::Embedding);
+        assert!(embed.is_embedding() && !embed.is_chat());
     }
 
     #[test]

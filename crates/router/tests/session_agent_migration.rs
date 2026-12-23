@@ -21,15 +21,16 @@ use bicycle_protocol::{
     v1::{ChatMessage, FinishReason},
 };
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::{ConnectionManager, WorkerLink},
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::{ConnectionManager, WorkerLink},
     conversations::{service::SessionRuntimes, store::SessionStore},
-    http::{AppState, build_router},
+    state::AppState,
 };
 use bicycle_worker_core::{
     engine::{EmbedStats, Engine, EngineError, EngineToken, GenStart, GenStats, GenerateInput},
@@ -209,7 +210,7 @@ async fn harness(name: &str) -> Harness {
         workers: connections.clone(),
         scheduler: scheduler.clone(),
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: sessions.clone(),
         kb: Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: runtimes.clone(),

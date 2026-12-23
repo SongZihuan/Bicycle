@@ -11,8 +11,8 @@ use std::{
 
 use crate::inference::InferenceContext;
 use crate::{
-    control::scheduler::{RouteError, RouteRequest},
-    control::worker_link::{Generation, LinkError, RequestKind},
+    control::nodes::scheduler::{RouteError, RouteRequest},
+    control::nodes::worker_link::{Generation, LinkError, RequestKind},
     conversations::store::{MessageMeta, MessageStatus, SessionStore},
 };
 use bicycle_protocol::{
@@ -895,7 +895,7 @@ mod tests {
     use super::wait_for_first_frame;
     use super::*;
     use crate::{
-        control::worker_link::Generation,
+        control::nodes::worker_link::Generation,
         conversations::store::{MessageStatus, SessionStore},
     };
     use bicycle_protocol::v1::GenEvent;

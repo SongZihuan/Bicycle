@@ -36,11 +36,11 @@ use tonic::{Request, Response, Status, Streaming};
 use super::model_pull::{ModelPull, handle_model_wanted, send_repo_models};
 use crate::{
     config::PairingApproval,
-    control::pairing::{
+    control::access::pairing::{
         PairingError, PairingManager, PairingRequest, TOKEN_BYTES, constant_time_eq, random_hex,
     },
-    control::registry::{DeviceEntry, DeviceRegistry},
-    control::scheduler::{Scheduler, WorkerInfo, WorkerLease},
+    control::nodes::registry::{DeviceEntry, DeviceRegistry},
+    control::nodes::scheduler::{Scheduler, WorkerInfo, WorkerLease},
 };
 
 /// Heartbeat interval handed to workers during the handshake (seconds).
@@ -1286,7 +1286,7 @@ fn random_nonce() -> Vec<u8> {
 mod tests {
     use super::*;
     use super::{ReportedDevice, WorkerHandle};
-    use crate::control::registry::DeviceEntry;
+    use crate::control::nodes::registry::DeviceEntry;
     use bicycle_protocol::v1::Capabilities;
     use bicycle_protocol::v1::FinishReason;
     use bicycle_protocol::v1::GenEvent;

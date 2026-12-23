@@ -12,7 +12,10 @@ use axum::{
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use crate::{control::api_keys::SCOPE_FILES, control::pairing::constant_time_eq, state::AppState};
+use crate::{
+    control::access::api_keys::SCOPE_FILES, control::access::pairing::constant_time_eq,
+    state::AppState,
+};
 
 /// Read buffer for streamed model files: large enough to keep a phone's
 /// download saturated without holding a whole model in memory.

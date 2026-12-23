@@ -91,6 +91,22 @@ class RepoCatalogTest {
     }
 
     @Test
+    fun explicitModelTypeOverridesHeuristic() {
+        val json = """
+            [
+              {"id": "my-custom-encoder", "family": "custom", "model_type": "embedding"},
+              {"id": "bge-named-chat", "family": "bge", "model_type": "chat"},
+              {"id": "legacy-bge-model", "family": "bge"}
+            ]
+        """.trimIndent()
+        val parsed = RepoCatalog.parseCatalogJson(json)
+        assertTrue(parsed[0].isEmbedding)
+        assertFalse(parsed[1].isEmbedding)
+        // No model_type: legacy heuristic still applies.
+        assertTrue(parsed[2].isEmbedding)
+    }
+
+    @Test
     fun routerLanSourceComesFirst() {
         val entry = RepoCatalogEntry(
             id = "m1",

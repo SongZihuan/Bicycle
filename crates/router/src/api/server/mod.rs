@@ -213,9 +213,32 @@ pub async fn default_model_id(state: &AppState, requested: Option<&str>) -> Opti
     }
     state
         .repo
-        .list()
+        .list_by_type(bicycle_protocol::manifest::ModelType::Chat)
         .first()
         .map(|manifest| manifest.id.clone())
+}
+
+/// Default embedding model for native `/embeddings` and `/rerank`: explicit
+/// `model` > an online worker's active embedding model > the PC repository's
+/// preferred embedding model. Never falls back to a chat model.
+pub async fn default_embedding_model_id(
+    state: &AppState,
+    requested: Option<&str>,
+) -> Option<String> {
+    if let Some(model) = requested.map(str::trim).filter(|m| !m.is_empty()) {
+        return Some(model.to_owned());
+    }
+    let repo = &state.repo;
+    for status in state.workers.list().await {
+        if !status.active_model.is_empty()
+            && repo
+                .get(&status.active_model)
+                .is_some_and(|manifest| manifest.is_embedding())
+        {
+            return Some(status.active_model);
+        }
+    }
+    repo.default_embedding_model().map(|manifest| manifest.id)
 }
 
 /// Rough input token estimate used by `*/input_tokens` endpoints (same heuristic

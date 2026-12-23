@@ -194,7 +194,9 @@ function isChatModel(m: {
   id: string;
   display_name: string;
   family: string | null;
+  model_type?: string;
 }): boolean {
+  if (m.model_type) return m.model_type === "chat";
   if (m.family === "minilm") return false;
   return !/embed|minilm|bge-/i.test(`${m.id} ${m.display_name}`);
 }

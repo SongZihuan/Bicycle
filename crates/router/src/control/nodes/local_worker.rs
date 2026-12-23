@@ -17,9 +17,9 @@ use bicycle_protocol::time::now_unix;
 
 use crate::{
     config::RouterConfig,
-    control::pairing::{TOKEN_BYTES, random_hex},
-    control::registry::{DeviceEntry, DeviceRegistry},
-    control::repo::{MODELS_DIR, ModelRepository},
+    control::access::pairing::{TOKEN_BYTES, random_hex},
+    control::models::repo::{MODELS_DIR, ModelRepository},
+    control::nodes::registry::{DeviceEntry, DeviceRegistry},
 };
 /// Spawn the local worker session. It reconnects until the process exits.
 pub fn spawn(

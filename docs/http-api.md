@@ -32,7 +32,7 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/v1/models` | **OpenAI `Model` 与 Anthropic `ModelInfo` 双兼容 JSON**（含 `type: "model"`、`display_name`、`created_at` 等字段，`async-openai` `client.models().list()` 与 `anthropic` `client.models().list()` 均可直接解析）：当前已加载的本地模型 + 配置的外部上游模型（上游模型始终列出）；`?all=true` 返回全仓库，`?downloaded=true` 只保留 PC 已有权重；支持 Anthropic 游标分页 `?limit=&after_id=&before_id=`（响应带 `has_more`、`first_id`、`last_id`；仅传分页参数时生效） |
+| GET | `/v1/models` | **OpenAI `Model` 与 Anthropic `ModelInfo` 双兼容 JSON**（含 `type: "model"`、`display_name`、`created_at` 等字段，`async-openai` `client.models().list()` 与 `anthropic` `client.models().list()` 均可直接解析）：当前已加载的本地模型 + 配置的外部上游模型（上游模型始终列出）；`?all=true` 返回全仓库，`?downloaded=true` 只保留 PC 已有权重，`?model_type=chat|embedding` 按模型类型过滤（返回字段含 `model_type`）；支持 Anthropic 游标分页 `?limit=&after_id=&before_id=`（响应带 `has_more`、`first_id`、`last_id`；仅传分页参数时生效） |
 | GET | `/v1/models/{model_id}` | 单个模型（同上双兼容形状，默认仅返回在线设备已加载的模型，`?all=true` 可查全仓库）；不存在或未加载返回 404，错误体同时含 OpenAI `code: "model_not_found"` 与 Anthropic `{"type":"error","error":{"type":"not_found_error",...}}` 字段 |
 | POST | `/v1/chat/completions` | 对话补全，支持 SSE 流式 |
 | POST | `/v1/responses` | [Responses API](https://platform.openai.com/docs/api-reference/responses) 本地文本与 function tools 子集 + OpenAI 上游原生透传，支持 SSE 流式（见 2.2） |

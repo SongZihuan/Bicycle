@@ -25,7 +25,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     api::server::{LlamaJson, invalid_request, native_error, not_found, unavailable},
-    control::{downloader::DownloadState, worker_link::RequestKind},
+    control::{models::downloader::DownloadState, nodes::worker_link::RequestKind},
     inference::chat::mark_worker_model,
     state::AppState,
 };

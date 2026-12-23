@@ -1408,6 +1408,7 @@ mod tests {
         ModelManifest {
             id: id.into(),
             display_name: "Demo".into(),
+            model_type: bicycle_protocol::manifest::ModelType::Chat,
             family: None,
             params_b: None,
             quant: Some("Q4_K_M".into()),
@@ -1666,9 +1667,15 @@ mod tests {
         // The catalog is the repository's source of truth for the model.
         let repo_dir = dir.join("repo");
         std::fs::create_dir_all(&repo_dir).unwrap();
+        let builtin: serde_json::Value =
+            serde_json::from_str(crate::control::models::catalog::DEFAULT_CATALOG).unwrap();
         std::fs::write(
-            repo_dir.join(crate::control::models::repo::CATALOG_FILE),
-            serde_json::to_string_pretty(&serde_json::json!({ "models": [manifest] })).unwrap(),
+            repo_dir.join(crate::control::models::catalog::CATALOG_FILE),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "catalog_version": builtin["catalog_version"],
+                "models": [manifest],
+            }))
+            .unwrap(),
         )
         .unwrap();
         let repo = Arc::new(ModelRepository::open(repo_dir.clone()).unwrap());
@@ -1697,7 +1704,7 @@ mod tests {
         assert!(repo.get("demo").is_some());
         assert!(manager.get("demo").is_none());
         let catalog =
-            std::fs::read_to_string(repo_dir.join(crate::control::models::repo::CATALOG_FILE))
+            std::fs::read_to_string(repo_dir.join(crate::control::models::catalog::CATALOG_FILE))
                 .unwrap();
         assert!(catalog.contains("\"demo\""));
 

@@ -1,9 +1,11 @@
 {
   "schema_version": 1,
+  "catalog_version": 2,
   "models": [
     {
       "id": "qwen2.5-1.5b-instruct-q4_k_m",
       "display_name": "Qwen2.5 1.5B Instruct (Q4_K_M)",
+      "model_type": "chat",
       "family": "qwen2.5",
       "logo": "qwen",
       "params_b": 1.54,
@@ -38,6 +40,7 @@
     {
       "id": "qwen2.5-3b-instruct-q4_k_m",
       "display_name": "Qwen2.5 3B Instruct (Q4_K_M)",
+      "model_type": "chat",
       "family": "qwen2.5",
       "logo": "qwen",
       "params_b": 3.09,
@@ -72,6 +75,7 @@
     {
       "id": "qwen2.5-7b-instruct-q4_k_m",
       "display_name": "Qwen2.5 7B Instruct (Q4_K_M)",
+      "model_type": "chat",
       "family": "qwen2.5",
       "logo": "qwen",
       "params_b": 7.62,
@@ -106,6 +110,7 @@
     {
       "id": "llama-3.2-3b-instruct-q4_k_m",
       "display_name": "Llama 3.2 3B Instruct (Q4_K_M)",
+      "model_type": "chat",
       "family": "llama3.2",
       "logo": "llama",
       "params_b": 3.21,
@@ -139,6 +144,7 @@
     {
       "id": "gemma-3-4b-it-q4_k_m",
       "display_name": "Gemma 3 4B Instruct (Q4_K_M)",
+      "model_type": "chat",
       "family": "gemma3",
       "logo": "gemma",
       "params_b": 4.3,
@@ -170,8 +176,43 @@
       ]
     },
     {
+      "id": "gemma-4-e4b-it-q4_k_m",
+      "display_name": "Gemma 4 E4B Instruct (Q4_K_M)",
+      "model_type": "chat",
+      "family": "gemma4",
+      "logo": "gemma",
+      "params_b": 8.0,
+      "quant": "Q4_K_M",
+      "file": "gemma-4-E4B-it-Q4_K_M.gguf",
+      "size_bytes": 4977171584,
+      "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
+      "n_ctx_max": 131072,
+      "n_ctx_default": 8192,
+      "min_ram_mb": 8192,
+      "min_free_disk_mb": 5200,
+      "license": "apache-2.0",
+      "sources": [
+        {
+          "kind": "hf",
+          "url": "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf",
+          "priority": 0
+        },
+        {
+          "kind": "hf",
+          "url": "https://hf-mirror.com/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf",
+          "priority": 1
+        },
+        {
+          "kind": "hf",
+          "url": "https://modelscope.cn/models/unsloth/gemma-4-E4B-it-GGUF/resolve/master/gemma-4-E4B-it-Q4_K_M.gguf",
+          "priority": 2
+        }
+      ]
+    },
+    {
       "id": "phi-4-mini-instruct-q4_k_m",
       "display_name": "Phi-4 Mini Instruct (Q4_K_M)",
+      "model_type": "chat",
       "family": "phi4",
       "logo": "phi",
       "params_b": 3.8,
@@ -205,6 +246,7 @@
     {
       "id": "deepseek-r1-distill-qwen-7b-q4_k_m",
       "display_name": "DeepSeek R1 Distill 7B (Q4_K_M)",
+      "model_type": "chat",
       "family": "deepseek-r1",
       "logo": "deepseek",
       "params_b": 7.62,
@@ -238,6 +280,7 @@
     {
       "id": "minicpm5-15b-a2.5b-q4_k_m",
       "display_name": "MiniCPM5 15B-A2.5B (Q4_K_M)",
+      "model_type": "chat",
       "family": "minicpm5",
       "logo": "minicpm",
       "params_b": 15.0,
@@ -271,6 +314,7 @@
     {
       "id": "all-minilm-l6-v2-q4_k_m",
       "display_name": "All-MiniLM-L6-v2 Embedding (Q4_K_M)",
+      "model_type": "embedding",
       "family": "minilm",
       "logo": "minilm",
       "params_b": 0.023,
@@ -304,6 +348,7 @@
     {
       "id": "bge-small-en-v1.5-q4_k_m",
       "display_name": "BGE Small EN v1.5 (Q4_K_M)",
+      "model_type": "embedding",
       "family": "bge",
       "logo": "bge",
       "params_b": 0.033,
@@ -332,6 +377,7 @@
     {
       "id": "nomic-embed-text-v1.5-q4_k_m",
       "display_name": "Nomic Embed Text v1.5 (Q4_K_M)",
+      "model_type": "embedding",
       "family": "nomic-embed",
       "logo": "nomic",
       "params_b": 0.137,
@@ -365,6 +411,7 @@
     {
       "id": "embeddinggemma-300m-q4_0",
       "display_name": "EmbeddingGemma 300M (Q4_0)",
+      "model_type": "embedding",
       "family": "embeddinggemma",
       "logo": "gemma",
       "params_b": 0.303,
@@ -398,6 +445,7 @@
     {
       "id": "bge-m3-q4_k_m",
       "display_name": "BGE-M3 (Q4_K_M)",
+      "model_type": "embedding",
       "family": "bge",
       "logo": "bge",
       "params_b": 0.567,
@@ -431,6 +479,7 @@
     {
       "id": "qwen3-embedding-0.6b-q8_0",
       "display_name": "Qwen3 Embedding 0.6B (Q8_0)",
+      "model_type": "embedding",
       "family": "qwen3",
       "logo": "qwen",
       "params_b": 0.596,

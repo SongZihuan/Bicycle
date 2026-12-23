@@ -3,7 +3,7 @@
 
 use bicycle_router::{
     config::{RouterConfig, default_config_path},
-    control::pairing::PairingManager,
+    control::access::pairing::PairingManager,
     logging, server,
 };
 use serde::Serialize;

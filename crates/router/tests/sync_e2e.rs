@@ -15,15 +15,16 @@ use axum::{
 };
 use bicycle_protocol::v1::{ModelWanted, RepoListRequest, WorkerMessage, worker_message};
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::{model_pull::ModelPull, worker_link::WorkerLink},
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::{nodes::model_pull::ModelPull, nodes::worker_link::WorkerLink},
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use bicycle_worker_core::{
     engine::MockEngine,
@@ -203,7 +204,7 @@ async fn sync_then_switch_over_the_control_api() {
         workers: connections.clone(),
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
@@ -407,7 +408,7 @@ async fn phone_lists_repo_and_pulls_a_model() {
         workers: connections.clone(),
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),

@@ -13,14 +13,16 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig},
     control::{
-        api_keys::ApiKeyStore, downloader::DownloadManager, pairing::PairingManager,
-        registry::DeviceRegistry, repo::ModelRepository, scheduler::Scheduler,
-        worker_link::ConnectionManager,
+        access::api_keys::ApiKeyStore, access::pairing::PairingManager,
+        models::downloader::DownloadManager, models::repo::ModelRepository,
+        nodes::registry::DeviceRegistry, nodes::scheduler::Scheduler,
+        nodes::worker_link::ConnectionManager,
     },
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt as _;

@@ -13,7 +13,7 @@ use tokio_stream::{StreamExt as _, wrappers::BroadcastStream};
 
 use crate::{
     api::{RouterError, auth::authorize},
-    control::downloader::{DownloadSnapshot, SourceProbe},
+    control::models::downloader::{DownloadSnapshot, SourceProbe},
     state::AppState,
 };
 

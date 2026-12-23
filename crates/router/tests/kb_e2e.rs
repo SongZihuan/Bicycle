@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{install_repo_model, wait_for};
+use common::{install_repo_model, install_repo_model_with_type, wait_for};
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -16,15 +16,16 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::{ConnectionManager, WorkerLink},
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::{ConnectionManager, WorkerLink},
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use bicycle_worker_core::{
     engine::MockEngine,
@@ -36,6 +37,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tower::ServiceExt;
 
 const MODEL: &str = "mock-model";
+const EMBED_MODEL: &str = "mock-embed-model";
 
 fn temp_dir(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -93,6 +95,11 @@ async fn fixture(name: &str) -> Fixture {
     let dir = temp_dir(name);
     let repo_root = dir.join("repo");
     install_repo_model(&repo_root, MODEL);
+    install_repo_model_with_type(
+        &repo_root,
+        EMBED_MODEL,
+        bicycle_protocol::manifest::ModelType::Embedding,
+    );
 
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
     let control_token = pairing.identity().token.clone();
@@ -116,7 +123,7 @@ async fn fixture(name: &str) -> Fixture {
 
     let mut session_config = SessionConfig::new(format!("http://{addr}"), "phone-1", "", "Pixel");
     session_config.pairing_secret = pairing_secret;
-    session_config.installed_models = vec![MODEL.into()];
+    session_config.installed_models = vec![MODEL.into(), EMBED_MODEL.into()];
     let session = Session::new(session_config, Box::new(MockEngine::default()));
     let _worker = tokio::spawn(session.run());
 
@@ -148,7 +155,7 @@ async fn fixture(name: &str) -> Fixture {
         workers: connections,
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
@@ -174,13 +181,24 @@ async fn ingest_search_and_answer_with_citations() {
     let (status, _) = call(&app, "GET", "/control/kb/collections", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
+    // Chat models are rejected as embedding models.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/control/kb/collections",
+        Some(token),
+        Some(json!({ "name": "错误模型", "embedding_model": MODEL })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     // Create a collection.
     let (status, collection) = call(
         &app,
         "POST",
         "/control/kb/collections",
         Some(token),
-        Some(json!({ "name": "员工手册", "embedding_model": MODEL })),
+        Some(json!({ "name": "员工手册", "embedding_model": EMBED_MODEL })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{collection}");

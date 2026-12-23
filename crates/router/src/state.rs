@@ -9,13 +9,13 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
     config::RouterConfig,
-    control::api_keys::ApiKeyStore,
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::ConnectionManager,
+    control::access::api_keys::ApiKeyStore,
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::ConnectionManager,
     conversations::{service::ConversationContext, service::SessionRuntimes, store::SessionStore},
     inference::InferenceContext,
 };
@@ -61,8 +61,8 @@ impl AppState {
     }
 
     /// Agent profile store over the shared sessions database.
-    pub fn agents(&self) -> crate::control::agents::AgentStore {
-        crate::control::agents::AgentStore::new(self.sessions.pool())
+    pub fn agents(&self) -> bicycle_llm::agent::store::AgentStore {
+        bicycle_llm::agent::store::AgentStore::new(self.sessions.pool())
     }
 
     /// All extra workspace roots allowed besides `<data_dir>/workspace`:

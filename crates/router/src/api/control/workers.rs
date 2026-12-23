@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     api::{RouterError, auth::authorize},
     control::{
-        discovery::advertise_host,
-        model_pull::file_server_base_url,
-        worker_link::{RequestKind, SamplingPatch},
+        nodes::discovery::advertise_host,
+        nodes::model_pull::file_server_base_url,
+        nodes::worker_link::{RequestKind, SamplingPatch},
     },
     inference::chat::mark_worker_model,
     state::AppState,

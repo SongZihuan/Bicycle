@@ -44,12 +44,17 @@ data class RepoCatalogEntry(
     val logoPath: String = "",
     val sources: List<ModelSourceInfo> = emptyList(),
     val rawJson: String = "",
+    /** Catalog `model_type` ("chat" / "embedding"); empty for legacy routers. */
+    val modelType: String = "",
 ) {
     /** Whether this entry is a text-embedding model rather than a chat LLM. */
     val isEmbedding: Boolean
-        get() {
+        get() = if (modelType.isNotBlank()) {
+            modelType.equals("embedding", ignoreCase = true)
+        } else {
+            // Fallback for older PCs whose manifest has no model_type.
             val text = "$id $family $displayName".lowercase()
-            return text.contains("embed") ||
+            text.contains("embed") ||
                 text.contains("bge") ||
                 text.contains("minilm")
         }
@@ -253,6 +258,7 @@ object RepoCatalog {
                         logoPath = obj.optString("logo_path").trim(),
                         sources = sources,
                         rawJson = runCatching { obj.toString(2) }.getOrElse { obj.toString() },
+                        modelType = obj.optString("model_type").trim(),
                     ),
                 )
             }
@@ -364,6 +370,7 @@ object RepoCatalog {
                     logoPath = spec?.logoPath.orEmpty(),
                     sources = info.sources.ifEmpty { spec?.sources.orEmpty() },
                     rawJson = spec?.rawJson ?: buildJsonFromRepoInfo(info),
+                    modelType = spec?.modelType.orEmpty(),
                 )
             }
             return RepoCatalogSnapshot(

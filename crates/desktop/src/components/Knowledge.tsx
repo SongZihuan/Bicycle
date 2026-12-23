@@ -43,13 +43,19 @@ function formatTime(ms: number): string {
   return ms ? new Date(ms).toLocaleString() : "—";
 }
 
-export function Knowledge({ models }: { models: string[] }) {
+export function Knowledge({
+  models,
+  embeddingModels,
+}: {
+  models: string[];
+  embeddingModels: string[];
+}) {
   const [collections, setCollections] = useState<KbCollection[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [documents, setDocuments] = useState<KbDocument[]>([]);
   const [filter, setFilter] = useState("");
   const [name, setName] = useState("");
-  const [embeddingModel, setEmbeddingModel] = useState(models[0] ?? "");
+  const [embeddingModel, setEmbeddingModel] = useState(embeddingModels[0] ?? "");
   const [docName, setDocName] = useState("");
   const [docContent, setDocContent] = useState("");
   /** Documents queued for ingestion, uploaded one by one. */
@@ -124,8 +130,10 @@ export function Knowledge({ models }: { models: string[] }) {
   }, [selectedId, loadDocuments]);
 
   useEffect(() => {
-    if (!embeddingModel && models.length > 0) setEmbeddingModel(models[0]);
-  }, [models, embeddingModel]);
+    if (!embeddingModels.includes(embeddingModel)) {
+      setEmbeddingModel(embeddingModels[0] ?? "");
+    }
+  }, [embeddingModels, embeddingModel]);
 
   useEffect(() => {
     if (!askModel && models.length > 0) setAskModel(models[0]);
@@ -449,8 +457,10 @@ export function Knowledge({ models }: { models: string[] }) {
                 value={embeddingModel}
                 onChange={(event) => setEmbeddingModel(event.target.value)}
               >
-                {models.length === 0 && <option value="">没有可用模型</option>}
-                {models.map((model) => (
+                {embeddingModels.length === 0 && (
+                  <option value="">没有可用嵌入模型</option>
+                )}
+                {embeddingModels.map((model) => (
                   <option key={model} value={model}>
                     {model}
                   </option>

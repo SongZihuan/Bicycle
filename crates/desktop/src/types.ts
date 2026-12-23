@@ -59,6 +59,8 @@ export interface WorkerView {
 export interface ModelView {
   id: string;
   display_name: string;
+  /** Catalog model kind: chat/generation vs text embedding. */
+  model_type: "chat" | "embedding";
   family: string | null;
   quant: string | null;
   params_b: number | null;

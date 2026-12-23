@@ -13,6 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use axum_extra::extract::Query;
+use bicycle_protocol::manifest::ModelType;
 use serde_json::{Value, json};
 
 use crate::state::AppState;
@@ -23,6 +24,8 @@ pub struct ModelListQuery {
     all: Option<bool>,
     /// Keep only models whose weights are present in the PC repository.
     downloaded: Option<bool>,
+    /// Filter repository models by `model_type` (`chat` or `embedding`).
+    model_type: Option<ModelType>,
     /// Anthropic cursor pagination page size (1..=1000).
     limit: Option<i64>,
     after_id: Option<String>,
@@ -49,6 +52,7 @@ fn model_value(
     owned_by: &str,
     display_name: &str,
     max_input_tokens: Option<u32>,
+    model_type: ModelType,
 ) -> Value {
     json!({
         "id": id,
@@ -56,6 +60,7 @@ fn model_value(
         "created": 0,
         "owned_by": owned_by,
         "type": "model",
+        "model_type": model_type,
         "display_name": display_name,
         // Epoch release timestamp: allowed by Anthropic when unknown.
         "created_at": "1970-01-01T00:00:00Z",
@@ -96,8 +101,18 @@ pub async fn list_models(
         .list()
         .into_iter()
         .filter(|m| query.downloaded != Some(true) || state.repo.is_downloaded(m))
+        .filter(|m| query.model_type.is_none_or(|t| m.model_type == t))
         .filter(|m| available.as_ref().is_none_or(|ids| ids.contains(&m.id)))
-        .map(|m| model_value(&m.id, "bicycle", &m.display_name, Some(m.n_ctx_max)))
+        .map(|m| {
+            let model_type = m.model_type;
+            model_value(
+                &m.id,
+                "bicycle",
+                &m.display_name,
+                Some(m.n_ctx_max),
+                model_type,
+            )
+        })
         .collect();
     let mut listed: BTreeSet<String> = models
         .iter()
@@ -114,17 +129,18 @@ pub async fn list_models(
             "bicycle",
             "Auto (intent routing)",
             None,
+            ModelType::Chat,
         ));
     }
     for provider in &state.config.upstreams {
         for id in provider.models.iter().filter(|id| id.as_str() != "*") {
             if listed.insert(id.clone()) {
-                models.push(model_value(id, &provider.name, id, None));
+                models.push(model_value(id, &provider.name, id, None, ModelType::Chat));
             }
         }
         for id in provider.model_map.keys() {
             if listed.insert(id.clone()) {
-                models.push(model_value(id, &provider.name, id, None));
+                models.push(model_value(id, &provider.name, id, None, ModelType::Chat));
             }
         }
     }
@@ -185,12 +201,18 @@ pub async fn get_model(
     } else {
         format!("The model `{model_id}` is not loaded on any connected worker.")
     };
-    match state.repo.get(&model_id).filter(|_| visible) {
+    match state
+        .repo
+        .get(&model_id)
+        .filter(|_| visible)
+        .filter(|entry| query.model_type.is_none_or(|t| entry.model_type == t))
+    {
         Some(entry) => Json(model_value(
             &entry.id,
             "bicycle",
             &entry.display_name,
             Some(entry.n_ctx_max),
+            entry.model_type,
         ))
         .into_response(),
         None => {
@@ -200,8 +222,14 @@ pub async fn get_model(
                 .iter()
                 .find(|provider| provider.serves_exact(&model_id))
             {
-                return Json(model_value(&model_id, &provider.name, &model_id, None))
-                    .into_response();
+                return Json(model_value(
+                    &model_id,
+                    &provider.name,
+                    &model_id,
+                    None,
+                    ModelType::Chat,
+                ))
+                .into_response();
             }
             (
                 StatusCode::NOT_FOUND,

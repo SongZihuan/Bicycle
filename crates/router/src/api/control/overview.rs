@@ -11,7 +11,7 @@ use bicycle_protocol::{
 
 use crate::{
     api::{RouterError, auth::authorize},
-    control::worker_link::SamplingPatch,
+    control::nodes::worker_link::SamplingPatch,
     state::AppState,
 };
 
@@ -145,6 +145,8 @@ fn effective_n_ctx(status: &v1::DeviceStatus) -> u32 {
 pub struct ModelView {
     pub id: String,
     pub display_name: String,
+    /// `"chat"` or `"embedding"` (see `ModelManifest::model_type`).
+    pub model_type: bicycle_protocol::manifest::ModelType,
     pub family: Option<String>,
     pub quant: Option<String>,
     pub params_b: Option<f32>,
@@ -256,6 +258,7 @@ pub async fn overview(
         .map(|m| ModelView {
             id: m.id.clone(),
             display_name: m.display_name.clone(),
+            model_type: m.model_type,
             family: m.family.clone(),
             quant: m.quant.clone(),
             params_b: m.params_b,

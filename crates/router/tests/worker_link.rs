@@ -12,8 +12,9 @@ use bicycle_protocol::v1::{
     router_message, worker_message,
 };
 use bicycle_router::{
-    config::PairingApproval, control::pairing::PairingManager, control::registry::DeviceRegistry,
-    control::scheduler::Scheduler, control::worker_link::WorkerLink,
+    config::PairingApproval, control::access::pairing::PairingManager,
+    control::nodes::registry::DeviceRegistry, control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::WorkerLink,
 };
 use tokio::sync::Mutex;
 use tokio_stream::wrappers::TcpListenerStream;

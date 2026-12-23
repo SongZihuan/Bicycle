@@ -11,7 +11,7 @@ use axum::{
 
 use crate::{
     api::{RouterError, auth::authorize},
-    control::api_keys::{ApiKeyView, CreateKeyRequest, CreatedKey, UpdateKeyRequest},
+    control::access::api_keys::{ApiKeyView, CreateKeyRequest, CreatedKey, UpdateKeyRequest},
     state::AppState,
 };
 

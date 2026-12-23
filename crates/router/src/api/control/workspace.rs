@@ -148,7 +148,10 @@ fn browse_dirs(raw_path: Option<&str>) -> BrowseResponse {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let parent = expanded.parent().map(PathBuf::from).unwrap_or_else(home_dir);
+        let parent = expanded
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(home_dir);
         (parent, prefix)
     };
 

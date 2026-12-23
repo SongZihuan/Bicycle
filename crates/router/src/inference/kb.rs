@@ -11,7 +11,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::{
     api::errors::chat_error_parts,
-    control::worker_link::Generation,
+    control::nodes::worker_link::Generation,
     conversations::service::SessionRuntimes,
     inference::{
         InferenceContext,
@@ -52,6 +52,13 @@ impl KbHost for RouterKbHost {
 
     fn has_model(&self, model: &str) -> bool {
         self.inference.repo.get(model).is_some()
+    }
+
+    fn has_embedding_model(&self, model: &str) -> bool {
+        self.inference
+            .repo
+            .get(model)
+            .is_some_and(|manifest| manifest.is_embedding())
     }
 
     async fn resolve_auto(&self, query: &str) -> Result<Option<KbRouteDecision>, KbRouteError> {

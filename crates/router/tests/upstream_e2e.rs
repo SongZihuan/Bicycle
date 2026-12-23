@@ -17,16 +17,17 @@ use axum::{
     routing::{get as axum_get, post as axum_post},
 };
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig, UpstreamKind, UpstreamProvider},
-    control::api_keys::ApiKeyStore,
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::ConnectionManager,
+    control::access::api_keys::ApiKeyStore,
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::ConnectionManager,
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;

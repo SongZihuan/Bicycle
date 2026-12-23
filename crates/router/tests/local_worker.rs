@@ -11,12 +11,12 @@ use std::{
 
 use bicycle_router::{
     config::{LocalWorkerConfig, RepoConfig, RouterConfig},
-    control::local_worker,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::WorkerLink,
+    control::access::pairing::PairingManager,
+    control::models::repo::ModelRepository,
+    control::nodes::local_worker,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::WorkerLink,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_stream::wrappers::TcpListenerStream;

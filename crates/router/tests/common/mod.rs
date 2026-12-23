@@ -49,12 +49,26 @@ pub async fn wait_for(mut check: impl AsyncFnMut() -> bool) {
 
 /// Write a minimal local mock GGUF file plus a valid manifest into `repo_root`.
 pub fn install_repo_model(repo_root: &Path, model: &str) {
+    install_repo_model_with_type(
+        repo_root,
+        model,
+        bicycle_protocol::manifest::ModelType::Chat,
+    );
+}
+
+/// Same as [`install_repo_model`], with an explicit `model_type` (`chat` or `embedding`).
+pub fn install_repo_model_with_type(
+    repo_root: &Path,
+    model: &str,
+    model_type: bicycle_protocol::manifest::ModelType,
+) {
     let dir = repo_root.join("models").join(model);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("mock.gguf"), b"GGUF").unwrap();
     let manifest = ModelManifest {
         id: model.into(),
         display_name: model.into(),
+        model_type,
         family: None,
         params_b: None,
         quant: None,

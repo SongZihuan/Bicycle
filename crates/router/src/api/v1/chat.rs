@@ -32,7 +32,7 @@ use crate::{
         sse::{StopBuffer, sse_json},
     },
     config::ApiConfig,
-    control::worker_link::Generation,
+    control::nodes::worker_link::Generation,
     conversations::store::{MessageStatus, StoredMessage},
     inference::chat::{self, TurnRecorder},
     inference::{grammar, routing, tools, upstream},

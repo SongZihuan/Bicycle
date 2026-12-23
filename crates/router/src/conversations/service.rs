@@ -15,7 +15,9 @@ use std::{
     time::Instant,
 };
 
-use bicycle_llm::{Agent, AgentEvent, AgentOptions, ContextBudget, NoTools};
+use bicycle_llm::{
+    Agent, AgentEvent, AgentOptions, ContextBudget, NoTools, agent::store::AgentStore,
+};
 use bicycle_protocol::{openai, v1::ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::RouterConfig,
-    control::{agents::AgentStore, models::repo::ModelRepository},
+    control::models::repo::ModelRepository,
     conversations::{
         agent_provider::{MainCallStats, WorkerChatProvider},
         store::{MessageStatus, SessionError, SessionStore},
@@ -256,7 +258,7 @@ pub async fn send_message_stream(
     } else {
         requested_model
     };
-    if ctx.repo.get(&model_id).is_none() {
+    if ctx.repo.get(&model_id).is_none_or(|m| !m.is_chat()) {
         return Err(SendMessageError::ModelNotFound(model_id));
     }
 
@@ -720,16 +722,6 @@ pub async fn send_message_stream(
 /// (smallest across candidates, since the scheduler may pick any of them),
 /// because worker auto-tuning may shrink it well below the catalog default.
 /// Falls back to the catalog-resolved context (min 1024) when none is loaded.
-/// Whether a catalog manifest is a text-generation model (never an embedding
-/// encoder such as MiniLM).
-fn is_chat_manifest(m: &bicycle_protocol::manifest::ModelManifest) -> bool {
-    if m.family.as_deref() == Some("minilm") {
-        return false;
-    }
-    let label = format!("{} {}", m.id, m.display_name).to_lowercase();
-    !(label.contains("embed") || label.contains("minilm") || label.contains("bge-"))
-}
-
 /// Pure fallback order for `"auto"` when no `[routing]` policy matched:
 /// 1. a chat model already loaded on an online worker (no model switch);
 /// 2. a chat model installed on an online worker (router loads on demand);
@@ -783,7 +775,7 @@ async fn resolve_auto_session_model(
             crate::inference::routing::AUTO_MODEL,
         )
         .await
-        && ctx.repo.get(&decision.model).is_some()
+        && ctx.repo.get(&decision.model).is_some_and(|m| m.is_chat())
     {
         return Ok(decision.model);
     }
@@ -810,10 +802,12 @@ async fn resolve_auto_session_model(
         .collect();
     let repo_chat: Vec<(String, bool)> = ctx
         .repo
-        .list()
-        .iter()
-        .filter(|m| is_chat_manifest(m))
-        .map(|m| (m.id.clone(), ctx.repo.is_downloaded(m)))
+        .list_by_type(bicycle_protocol::manifest::ModelType::Chat)
+        .into_iter()
+        .map(|m| {
+            let downloaded = ctx.repo.is_downloaded(&m);
+            (m.id, downloaded)
+        })
         .collect();
 
     choose_auto_fallback_model(&online, profile_model, &repo_chat)

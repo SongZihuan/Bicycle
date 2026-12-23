@@ -17,7 +17,10 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
     config::RouterConfig,
-    control::{repo::ModelRepository, scheduler::Scheduler, worker_link::ConnectionManager},
+    control::{
+        models::repo::ModelRepository, nodes::scheduler::Scheduler,
+        nodes::worker_link::ConnectionManager,
+    },
 };
 
 /// Dependencies needed to place and run model generations and embeddings.

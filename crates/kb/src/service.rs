@@ -80,6 +80,13 @@ pub trait KbHost: Send + Sync {
     /// Whether `model` is present in the model catalog.
     fn has_model(&self, model: &str) -> bool;
 
+    /// Whether `model` is present in the catalog and is an embedding model.
+    ///
+    /// Defaults to [`has_model`](Self::has_model) for hosts without typed catalogs.
+    fn has_embedding_model(&self, model: &str) -> bool {
+        self.has_model(model)
+    }
+
     /// Route `auto_model` to a concrete model.
     fn resolve_auto(
         &self,
@@ -288,7 +295,7 @@ pub async fn create_collection<H: KbHost>(
     if name.trim().is_empty() || embedding_model.trim().is_empty() {
         return Err(bad_input("`name` and `embedding_model` must not be empty"));
     }
-    if !ctx.host.has_model(embedding_model) {
+    if !ctx.host.has_embedding_model(embedding_model) {
         return Err(KbServiceError::ModelNotFound {
             model: embedding_model.to_owned(),
             openai: false,
@@ -603,6 +610,10 @@ mod tests {
             model != "missing-model"
         }
 
+        fn has_embedding_model(&self, model: &str) -> bool {
+            model == "embed-model"
+        }
+
         async fn resolve_auto(
             &self,
             _query: &str,
@@ -711,6 +722,20 @@ mod tests {
         .await
         .expect_err("missing model rejected");
         assert!(matches!(err, super::KbServiceError::ModelNotFound { .. }));
+    }
+
+    #[tokio::test]
+    async fn create_collection_rejects_chat_or_missing_embedding_models() {
+        let ctx = mock_ctx().await;
+        for model in ["chat-model", "missing-model"] {
+            let err = super::create_collection(&ctx, "手册", model)
+                .await
+                .expect_err("non-embedding model must be rejected");
+            assert!(matches!(err, super::KbServiceError::ModelNotFound { .. }));
+        }
+        super::create_collection(&ctx, "手册", "embed-model")
+            .await
+            .expect("embedding model accepted");
     }
 
     #[test]

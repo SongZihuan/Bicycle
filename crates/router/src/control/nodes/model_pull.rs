@@ -18,9 +18,9 @@ use bicycle_protocol::{
 
 use super::worker_link::{ConnectionManager, RequestKind};
 use crate::control::{
-    downloader::{DownloadError, DownloadManager, DownloadState},
-    registry::DeviceRegistry,
-    repo::ModelRepository,
+    models::downloader::{DownloadError, DownloadManager, DownloadState},
+    models::repo::ModelRepository,
+    nodes::registry::DeviceRegistry,
 };
 
 const PC_DOWNLOAD_WAIT: Duration = Duration::from_secs(3600);

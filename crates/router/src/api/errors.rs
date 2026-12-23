@@ -17,10 +17,10 @@ use bicycle_protocol::{openai::ErrorResponse, v1::ErrorCode};
 use serde::Serialize;
 
 use crate::{
-    control::agents::AgentError,
     control::{
-        api_keys::ApiKeyError, downloader::DownloadError, pairing::PairingError,
-        registry::RegistryError, scheduler::RouteError, worker_link::LinkError,
+        access::api_keys::ApiKeyError, access::pairing::PairingError,
+        models::downloader::DownloadError, nodes::registry::RegistryError,
+        nodes::scheduler::RouteError, nodes::worker_link::LinkError,
     },
     conversations::{service::SendMessageError, store::SessionError},
     inference::{
@@ -29,6 +29,7 @@ use crate::{
     },
     workspace::WorkspaceError,
 };
+use bicycle_llm::agent::store::AgentError;
 
 /// Console wire envelope: `{"error": "..."}`.
 #[derive(Debug, Clone, Serialize)]
@@ -665,7 +666,7 @@ impl IntoResponse for RouterError {
 mod tests {
     use super::*;
     use crate::{
-        control::worker_link::LinkError, conversations::store::SessionError,
+        control::nodes::worker_link::LinkError, conversations::store::SessionError,
         inference::chat::ChatError, workspace::WorkspaceError,
     };
     use axum::{

@@ -13,15 +13,16 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use bicycle_router::{
+    api::build_router,
     config::{AgentConfig, RepoConfig, RouterConfig},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::WorkerLink,
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::WorkerLink,
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
@@ -109,7 +110,7 @@ async fn build_test_app(dir: &Path, workspace_roots: Vec<PathBuf>) -> (Router, S
         workers: link.connections,
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open(dir.join("sessions.db")).await.unwrap()),
         runtimes: Default::default(),
         downloads,

@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use bicycle_protocol::v1::ErrorCode;
 
 use crate::{
-    control::{scheduler::RouteError, worker_link::LinkError},
+    control::{nodes::scheduler::RouteError, nodes::worker_link::LinkError},
     inference::{
         InferenceContext,
         chat::{self, ChatError, PumpEvent},

@@ -8,8 +8,8 @@ use std::{
 
 use bicycle_protocol::tls::TlsIdentity;
 use bicycle_router::{
-    control::pairing::PairingManager, control::registry::DeviceRegistry,
-    control::scheduler::Scheduler, control::worker_link::WorkerLink,
+    control::access::pairing::PairingManager, control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler, control::nodes::worker_link::WorkerLink,
 };
 use bicycle_worker_core::{
     engine::MockEngine,

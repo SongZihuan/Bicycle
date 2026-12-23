@@ -8,8 +8,8 @@ use tokio::time;
 
 use crate::inference::InferenceContext;
 use crate::{
-    control::scheduler::{RouteError, RouteRequest},
-    control::worker_link::{LinkError, RequestKind},
+    control::nodes::scheduler::{RouteError, RouteRequest},
+    control::nodes::worker_link::{LinkError, RequestKind},
     inference::chat::{ChatError, MAX_PLACEMENT_RETRIES, ensure_model_ready},
 };
 

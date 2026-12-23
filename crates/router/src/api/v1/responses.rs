@@ -44,7 +44,7 @@ use crate::{
     },
     config::ApiConfig,
     config::UpstreamKind,
-    control::worker_link::Generation,
+    control::nodes::worker_link::Generation,
     conversations::store::{MessageStatus, SessionStore, StoredResponse},
     inference::chat::{self, PumpEvent, TurnRecorder},
     inference::tool_stream::{EnvelopeStreamEvent, ToolEnvelopeStream},

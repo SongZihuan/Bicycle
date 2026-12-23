@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use crate::{
     api::server::{
-        LlamaJson, default_model_id, embed_error_native, invalid_request, native_error, not_found,
-        not_supported,
+        LlamaJson, default_embedding_model_id, embed_error_native, invalid_request, native_error,
+        not_found, not_supported,
     },
     inference::{embeddings::dispatch_embed, upstream},
     state::AppState,
@@ -89,7 +89,8 @@ pub async fn embedding(
         .unwrap_or(2)
         > 0;
 
-    let Some(model) = default_model_id(&state, body.get("model").and_then(Value::as_str)).await
+    let Some(model) =
+        default_embedding_model_id(&state, body.get("model").and_then(Value::as_str)).await
     else {
         return crate::api::server::unavailable(
             "No embedding model is loaded and none was specified in `model`",
@@ -334,7 +335,7 @@ pub async fn rerank(State(state): State<AppState>, LlamaJson(body): LlamaJson<Va
         .get("return_text")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let model = default_model_id(&state, body.get("model").and_then(Value::as_str)).await;
+    let model = default_embedding_model_id(&state, body.get("model").and_then(Value::as_str)).await;
 
     if let Some(model_name) = &model
         && let upstream::ModelTarget::Upstream(provider) =

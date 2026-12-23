@@ -1,6 +1,6 @@
 //! `GET/POST /control/agents` and `GET/PATCH/DELETE /control/agents/{id}`.
 //!
-//! Transport adapter over [`crate::control::agents::AgentStore`]:
+//! Transport adapter over [`bicycle_llm::agent::store::AgentStore`]:
 //! request/response shapes only, with validation and persistence in the
 //! profile store.
 
@@ -9,11 +9,11 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
+use bicycle_llm::agent::profile::{AgentInput, AgentProfile};
 use serde_json::{Value, json};
 
 use crate::{
     api::{RouterError, auth::authorize},
-    control::agents::{AgentInput, AgentProfile},
     state::AppState,
 };
 

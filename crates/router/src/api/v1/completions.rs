@@ -31,7 +31,7 @@ use crate::{
         errors::{aggregate_error_response, chat_error_response, openai_error},
         sse::{StopBuffer, sse_json},
     },
-    control::worker_link::Generation,
+    control::nodes::worker_link::Generation,
     conversations::store::MessageStatus,
     inference::chat::{self, PumpEvent, TurnRecorder},
     inference::upstream,

@@ -35,7 +35,7 @@ use bicycle_protocol::{
 
 use crate::{
     config::{UpstreamKind, UpstreamProvider},
-    control::{repo::ModelRepository, scheduler::RouteError},
+    control::{models::repo::ModelRepository, nodes::scheduler::RouteError},
     conversations::store::{SessionStore, StoredResponse},
     inference::{
         chat::ChatError,
@@ -109,7 +109,7 @@ pub fn can_fallback_to_upstream(err: &ChatError) -> bool {
             RouteError::NoWorkerForModel(_)
                 | RouteError::AllWorkersUnhealthy(_)
                 | RouteError::AllWorkersBusy(_)
-        ) | ChatError::Link(crate::control::worker_link::LinkError::Offline(_))
+        ) | ChatError::Link(crate::control::nodes::worker_link::LinkError::Offline(_))
     )
 }
 
@@ -121,7 +121,7 @@ pub fn can_fallback_embed(err: &EmbedError) -> bool {
             RouteError::NoWorkerForModel(_)
                 | RouteError::AllWorkersUnhealthy(_)
                 | RouteError::AllWorkersBusy(_)
-        ) | EmbedError::Link(crate::control::worker_link::LinkError::Offline(_))
+        ) | EmbedError::Link(crate::control::nodes::worker_link::LinkError::Offline(_))
     )
 }
 

@@ -48,7 +48,13 @@ pub async fn get_props(State(state): State<AppState>, Query(query): Query<ModelQ
                 .map(|s| s.active_model.clone())
                 .filter(|m| !m.is_empty())
         })
-        .or_else(|| state.repo.list().first().map(|m| m.id.clone()));
+        .or_else(|| {
+            state
+                .repo
+                .list_by_type(bicycle_protocol::manifest::ModelType::Chat)
+                .first()
+                .map(|m| m.id.clone())
+        });
 
     let manifest = model_id.as_deref().and_then(|id| state.repo.get(id));
     let default_sampling = match &running_status {

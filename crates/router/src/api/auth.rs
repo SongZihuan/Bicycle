@@ -15,8 +15,8 @@ use axum_extra::{
 use crate::{
     api::{RouterError, errors::openai_error},
     control::{
-        api_keys::{ApiPrincipal, SCOPE_CONVERSATIONS, SCOPE_INFERENCE},
-        pairing::constant_time_eq,
+        access::api_keys::{ApiPrincipal, SCOPE_CONVERSATIONS, SCOPE_INFERENCE},
+        access::pairing::constant_time_eq,
     },
     state::AppState,
 };
