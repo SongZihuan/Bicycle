@@ -203,9 +203,37 @@ export interface SessionSummary {
   model_id: string;
   /** Workspace subdirectory for `@` files and tools ("" = root). */
   workspace: string;
+  /** Agent profile of this session; `null` means the default profile. */
+  agent_id: string | null;
   created_at: number;
   updated_at: number;
   message_count: number;
+}
+
+/** A reusable agent profile: prompt, model preference, tool policy, budget. */
+export interface AgentProfile {
+  id: string;
+  name: string;
+  description: string;
+  system_prompt: string;
+  model_id: string | null;
+  allowed_tools: string[];
+  denied_tools: string[];
+  max_tool_rounds: number;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Partial profile body for create/update requests. */
+export interface AgentInput {
+  id?: string;
+  name?: string;
+  description?: string;
+  system_prompt?: string;
+  model_id?: string;
+  allowed_tools?: string[];
+  denied_tools?: string[];
+  max_tool_rounds?: number;
 }
 
 export interface SessionPage {
@@ -304,6 +332,17 @@ export type SessionStreamEvent =
       kv_reused: boolean;
     }
   | { type: "token"; text: string }
+  | {
+      type: "tool_call";
+      name: string;
+      arguments: unknown;
+    }
+  | {
+      type: "tool_result";
+      name: string;
+      ok: boolean;
+      output: string;
+    }
   | {
       type: "finished";
       prompt_tokens: number;

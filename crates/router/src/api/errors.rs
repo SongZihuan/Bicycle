@@ -13,7 +13,7 @@ use bicycle_protocol::{openai::ErrorResponse, v1::ErrorCode};
 use serde::Serialize;
 
 use crate::{
-    agent::{audit::AuditError, workspace::WorkspaceError},
+    control::agents::AgentError,
     control::{
         api_keys::ApiKeyError, downloader::DownloadError, pairing::PairingError,
         registry::RegistryError, scheduler::RouteError, worker_link::LinkError,
@@ -24,6 +24,7 @@ use crate::{
         embeddings::EmbedError,
     },
     kb::{KbError, service::KbServiceError},
+    workspace::WorkspaceError,
 };
 
 /// Console wire envelope: `{"error": "..."}`.
@@ -331,20 +332,6 @@ impl IntoResponse for DownloadError {
     }
 }
 
-/// Path escapes, selectors outside the allowed roots, missing files and type
-/// mismatches are all caller-addressable `400 Bad Request`s; root-level I/O
-/// failures are logged and returned as `500 Internal Server Error`.
-impl IntoResponse for WorkspaceError {
-    fn into_response(self) -> Response {
-        match self {
-            err @ (WorkspaceError::CreateRoot { .. } | WorkspaceError::OpenRoot { .. }) => {
-                internal(err)
-            }
-            other => bad_request(&other.to_string()),
-        }
-    }
-}
-
 impl IntoResponse for KbError {
     fn into_response(self) -> Response {
         match self {
@@ -571,7 +558,7 @@ pub enum RouterError {
     #[error(transparent)]
     Session(#[from] SessionError),
     #[error(transparent)]
-    Audit(#[from] AuditError),
+    Agent(#[from] AgentError),
     #[error(transparent)]
     Registry(#[from] RegistryError),
     #[error(transparent)]
@@ -625,7 +612,12 @@ impl IntoResponse for RouterError {
                 Some("api_key_not_found"),
             )
             .into_response(),
-            Self::Workspace(err) => err.into_response(),
+            Self::Workspace(err) => match err {
+                err @ (WorkspaceError::CreateRoot { .. } | WorkspaceError::OpenRoot { .. }) => {
+                    internal(err)
+                }
+                other => bad_request(&other.to_string()),
+            },
             Self::Download(err) => err.into_response(),
             Self::Link(err) => err.into_response(),
             Self::Kb(err) => err.into_response(),
@@ -633,7 +625,17 @@ impl IntoResponse for RouterError {
             Self::ApiKey(err) => err.into_response(),
             Self::SendMessage(err) => err.into_response(),
             Self::Session(err) => internal(err),
-            Self::Audit(err) => internal(err),
+            Self::Agent(err) => match err {
+                AgentError::Sqlite(err) => internal(err),
+                AgentError::Invalid(message) => bad_request(&message),
+                AgentError::NotFound(id) => {
+                    control_error(StatusCode::NOT_FOUND, format!("agent {id:?} not found"))
+                }
+                AgentError::Protected => control_error(
+                    StatusCode::CONFLICT,
+                    "the default agent profile cannot be deleted",
+                ),
+            },
             Self::Registry(err) => internal(err),
             Self::Pairing(err) => internal(err),
             Self::Io(err) => internal(err),
@@ -645,8 +647,8 @@ impl IntoResponse for RouterError {
 mod tests {
     use super::*;
     use crate::{
-        agent::workspace::WorkspaceError, control::worker_link::LinkError,
-        conversations::store::SessionError, inference::chat::ChatError,
+        control::worker_link::LinkError, conversations::store::SessionError,
+        inference::chat::ChatError, workspace::WorkspaceError,
     };
     use axum::{
         http::StatusCode,
@@ -663,15 +665,15 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_error_separates_client_faults_from_internal_failures() {
-        let bad_request = WorkspaceError::PathEscape {
+        let bad_request = RouterError::Workspace(WorkspaceError::PathEscape {
             path: "../x".to_owned(),
-        }
+        })
         .into_response();
         assert_eq!(bad_request.status(), StatusCode::BAD_REQUEST);
 
-        let internal_failure = WorkspaceError::CreateRoot {
+        let internal_failure = RouterError::Workspace(WorkspaceError::CreateRoot {
             source: io::Error::other("/private/internal/path"),
-        }
+        })
         .into_response();
         assert_eq!(internal_failure.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let text = body_text(internal_failure).await;

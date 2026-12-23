@@ -124,10 +124,9 @@ pub async fn send_message_stream(
         .get(id)
         .await?
         .ok_or_else(|| SendMessageError::SessionNotFound(id.to_owned()))?;
-    let model_id = body
-        .model_id
-        .clone()
-        .unwrap_or_else(|| session.model_id.clone());
+    // The request wins over the session's model. Agent profiles are a
+    // separate control-plane concern and no longer influence router turns.
+    let model_id = body.model_id.clone().unwrap_or_else(|| session.model_id.clone());
     if model_id.is_empty() {
         return Err(SendMessageError::ModelRequired);
     }
@@ -162,6 +161,16 @@ pub async fn send_message_stream(
         .collect();
 
     let api = &ctx.config.api;
+    // Small models must not receive an unbounded transcript. The standalone
+    // agent owns deeper compaction; the router still enforces a hard cap on
+    // what it replays from the durable session.
+    let messages = chat::fit_messages(
+        messages,
+        chat::history_budget(
+            ctx.config.worker.default_ctx,
+            body.max_tokens.unwrap_or(api.default_max_tokens),
+        ),
+    );
     let request = GenerateRequest {
         session_id: id.to_owned(),
         model_id: model_id.clone(),
@@ -186,6 +195,7 @@ pub async fn send_message_stream(
         repeat_penalty: body.repeat_penalty,
         seed: body.seed,
     };
+
     let dispatched =
         chat::dispatch_chat_with_sampling(&ctx.inference, id, &request, &overrides).await;
     let dispatched = match dispatched {

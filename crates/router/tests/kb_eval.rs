@@ -148,12 +148,6 @@ async fn mock_fixture(name: &str) -> Fixture {
         pairing,
         api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
         runtimes: Default::default(),
         downloads,
         kb: Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
@@ -1256,6 +1250,23 @@ async fn run(args: Args) -> Result<(), String> {
         if !case.execute {
             continue;
         }
+        // Tool execution moved out of the router with the standalone
+        // `bicycle-llm` agent; keep the case visible as skipped instead of
+        // asking the removed `/control/audit` endpoint.
+        cases.push(CaseResult {
+            id: case.id.clone(),
+            kind: "tool",
+            checks: BTreeMap::new(),
+            detail: vec!["router no longer executes tools; run bicycle-llm".into()],
+            latency_ms: 0.0,
+            model: None,
+            skipped: Some("agent execution moved to bicycle-llm".into()),
+            ttft_ms: None,
+            tokens_per_sec: None,
+        });
+        continue;
+
+        #[allow(unreachable_code)]
         let mut checks = BTreeMap::new();
         let mut detail = Vec::new();
         let tools = case

@@ -201,12 +201,6 @@ async fn fixture(name: &str, engine: Box<dyn Engine>, routing: RoutingConfig) ->
         pairing,
         api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
         runtimes: Default::default(),
         downloads,
         kb: Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
@@ -412,53 +406,7 @@ async fn kb_query_also_routes() {
 }
 
 #[tokio::test]
-async fn slm_selects_the_first_tool_then_the_executor_answers() {
-    let (engine, prompts) = ScriptedEngine::new(&[
-        // 1. intent classifier
-        "tool_use",
-        // 2. tool selector
-        r#"{"action":"tool","name":"read_file","arguments":{"path":"notes.txt"}}"#,
-        // 3. executor, now with the tool result in context
-        "notes.txt 里写着年假 10 天。",
-    ]);
-    let Fixture { app, dir, .. } = fixture("cascade", Box::new(engine), routing_config(SLM)).await;
-    std::fs::create_dir_all(dir.join("workspace")).unwrap();
-    std::fs::write(dir.join("workspace").join("notes.txt"), "年假 10 天").unwrap();
-
-    let (status, response) = call(
-        &app,
-        "POST",
-        "/v1/chat/completions",
-        Some("test-key"),
-        Some(json!({
-            "model": "auto",
-            "messages": [{ "role": "user", "content": "帮我读 notes.txt 然后总结" }],
-            "tools": read_file_tool(),
-            "auto_execute_tools": true,
-            "max_tokens": 64
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(
-        response["choices"][0]["message"]["content"],
-        "notes.txt 里写着年假 10 天。"
-    );
-
-    let prompts = prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3, "{prompts:?}");
-    // The executor's prompt already contains the SLM's tool result.
-    assert!(
-        prompts[2].contains("【工具结果：read_file】"),
-        "{}",
-        prompts[2]
-    );
-    assert!(prompts[2].contains("年假 10 天"), "{}", prompts[2]);
-    std::fs::remove_dir_all(dir).ok();
-}
-
-#[tokio::test]
-async fn no_tool_selector_means_the_executor_decides() {
+async fn auto_execute_flag_does_not_add_a_model_call() {
     let (engine, prompts) = ScriptedEngine::new(&["plain answer"]);
     let Fixture { app, dir, .. } = fixture(
         "no-cascade",

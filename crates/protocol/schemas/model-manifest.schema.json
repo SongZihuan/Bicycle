@@ -1,10 +1,174 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "ModelSource": {
+      "description": "One download source for a model file.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/SourceKind"
+        },
+        "priority": {
+          "default": 0,
+          "description": "Lower is tried first.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "url"
+      ],
+      "type": "object"
+    },
+    "SourceKind": {
+      "description": "Where a model file can be fetched from.",
+      "oneOf": [
+        {
+          "const": "lan",
+          "description": "PC file server on the LAN.",
+          "type": "string"
+        },
+        {
+          "const": "hf",
+          "description": "Hugging Face or a compatible mirror.",
+          "type": "string"
+        },
+        {
+          "const": "local",
+          "description": "Local path on the PC.",
+          "type": "string"
+        }
+      ]
+    }
+  },
   "$id": "https://bicycle.local/schemas/model-manifest.schema.json",
-  "title": "Bicycle Model Manifest",
-  "description": "Metadata for one GGUF model in the PC repository. Mirrors crates/protocol/src/manifest.rs.",
-  "type": "object",
-  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Metadata for one GGUF model in the PC repository. Generated from crates/protocol/src/manifest.rs by schemars; do not edit by hand.",
+  "properties": {
+    "chat_template": {
+      "description": "Chat template name or inline template; overrides GGUF metadata.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "display_name": {
+      "type": "string"
+    },
+    "family": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "file": {
+      "description": "File name inside the model directory; must end with `.gguf`.",
+      "pattern": "\\.gguf$",
+      "type": "string"
+    },
+    "id": {
+      "description": "Stable identifier, e.g. `qwen2.5-7b-instruct-q4_k_m`.",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$",
+      "type": "string"
+    },
+    "license": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "llama_cpp_min_build": {
+      "description": "Minimum llama.cpp build that can load this GGUF.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "logo": {
+      "description": "Model logo: an `http(s)` image URL, or a short builtin badge key\n(`qwen`, `llama`, ...) the UI renders itself. Optional.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "min_free_disk_mb": {
+      "description": "Minimum free disk to sync this model.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "min_ram_mb": {
+      "description": "Minimum free RAM on the phone to run this model.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "mmproj": {
+      "description": "Multimodal projector file, if any (V3).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "n_ctx_default": {
+      "description": "Context length used when the client does not specify one.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "n_ctx_max": {
+      "description": "Maximum supported context length.",
+      "format": "uint32",
+      "minimum": 512,
+      "type": "integer"
+    },
+    "params_b": {
+      "description": "Parameter count in billions, informational.",
+      "format": "float",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "quant": {
+      "description": "Quantization label, e.g. `Q4_K_M`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sha256": {
+      "description": "Lowercase hex SHA-256 of the model file.",
+      "pattern": "^[a-f0-9]{64}$",
+      "type": "string"
+    },
+    "size_bytes": {
+      "format": "uint64",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "sources": {
+      "description": "At least one source is required.",
+      "items": {
+        "$ref": "#/$defs/ModelSource"
+      },
+      "minItems": 1,
+      "type": "array"
+    }
+  },
   "required": [
     "id",
     "display_name",
@@ -14,93 +178,6 @@
     "n_ctx_max",
     "sources"
   ],
-  "properties": {
-    "id": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$",
-      "description": "Stable identifier, e.g. qwen2.5-7b-instruct-q4_k_m"
-    },
-    "display_name": {
-      "type": "string",
-      "minLength": 1
-    },
-    "family": {
-      "type": "string"
-    },
-    "params_b": {
-      "type": "number",
-      "exclusiveMinimum": 0
-    },
-    "quant": {
-      "type": "string",
-      "examples": ["Q4_K_M", "Q5_K_M", "Q8_0"]
-    },
-    "file": {
-      "type": "string",
-      "pattern": "\\.gguf$",
-      "description": "File name inside the model directory"
-    },
-    "size_bytes": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "sha256": {
-      "type": "string",
-      "pattern": "^[a-f0-9]{64}$"
-    },
-    "n_ctx_max": {
-      "type": "integer",
-      "minimum": 512
-    },
-    "n_ctx_default": {
-      "type": "integer",
-      "minimum": 512
-    },
-    "chat_template": {
-      "type": ["string", "null"],
-      "description": "Overrides the template embedded in GGUF metadata"
-    },
-    "mmproj": {
-      "type": ["string", "null"],
-      "description": "Multimodal projector file (reserved, V3)"
-    },
-    "min_ram_mb": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "min_free_disk_mb": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "llama_cpp_min_build": {
-      "type": "string"
-    },
-    "license": {
-      "type": "string"
-    },
-    "sources": {
-      "type": "array",
-      "minItems": 1,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["kind", "url"],
-        "properties": {
-          "kind": {
-            "enum": ["lan", "hf", "local"]
-          },
-          "url": {
-            "type": "string",
-            "minLength": 1
-          },
-          "priority": {
-            "type": "integer",
-            "minimum": 0,
-            "default": 0,
-            "description": "Lower is tried first"
-          }
-        }
-      }
-    }
-  }
+  "title": "Bicycle Model Manifest",
+  "type": "object"
 }

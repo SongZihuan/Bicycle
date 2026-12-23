@@ -206,9 +206,6 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
             .await
             .context("open knowledge base")?,
     );
-    let mcp = Arc::new(crate::agent::mcp::McpManager::connect(&config.mcp).await);
-    // Audit log lives in sessions.db and shares its pool and migrations.
-    let audit = Arc::new(crate::agent::audit::AuditLog::from_pool(sessions.pool()));
     let state = AppState {
         config: Arc::new(config),
         repo,
@@ -219,8 +216,6 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
         api_keys,
         sessions,
         kb,
-        mcp,
-        audit,
         runtimes: SessionRuntimes::default(),
         downloads,
     };

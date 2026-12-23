@@ -87,10 +87,7 @@ async fn build_test_app(dir: &Path, workspace_roots: Vec<PathBuf>) -> (Router, S
             max_size_gb: 1,
             local_dirs: Vec::new(),
         },
-        agent: AgentConfig {
-            workspace_roots,
-            ..AgentConfig::default()
-        },
+        agent: AgentConfig { workspace_roots },
         ..RouterConfig::default()
     };
     let pairing = Arc::new(PairingManager::load_or_create(dir, "Test-PC").unwrap());
@@ -111,12 +108,6 @@ async fn build_test_app(dir: &Path, workspace_roots: Vec<PathBuf>) -> (Router, S
         pairing,
         api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open(dir.join("sessions.db")).await.unwrap()),
-        mcp: Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
         runtimes: Default::default(),
         downloads,
         kb: Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),

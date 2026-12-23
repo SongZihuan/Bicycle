@@ -128,21 +128,23 @@
 | POST | `/control/models/{model_id}/sources/probe` | 并行检测该模型各下载源在当前网络是否可达（1 字节 Range 请求） |
 | DELETE | `/control/models/{model_id}` | 删除本机缓存的模型文件（保留 `catalog.json` 与 `manifest.json`，可重新下载） |
 | GET/POST | `/control/sessions` | 会话列表 / 创建 |
-| GET/PATCH/DELETE | `/control/sessions/{id}` | 会话详情 / 改名、换模型、换工作区 / 删除 |
+| GET/PATCH/DELETE | `/control/sessions/{id}` | 会话详情 / 改名、换模型、换工作区、换 Agent 档案 / 删除 |
 | POST | `/control/sessions/{id}/messages` | 发送消息（SSE，原生事件；未填写的采样字段用目标设备上报的 `default_sampling` 补齐） |
+| GET/POST | `/control/agents` | Agent 档案列表 / 创建 |
+| GET/PATCH/DELETE | `/control/agents/{id}` | 档案详情 / 修改 / 删除（引用它的会话回落到默认档案） |
 | GET/POST | `/control/api-keys` | 列出 / 创建 API key |
 | GET/PATCH/DELETE | `/control/api-keys/{id}` | 查看 / 修改 / 删除 key |
 | POST | `/control/api-keys/{id}/rotate` | 轮换 key secret |
-| GET | `/control/audit` | 工具执行审计（`limit` / `offset`，最新优先） |
-| GET | `/control/mcp` | 已连接 MCP 服务器及其工具（命名空间名、原始名、描述） |
 | GET | `/control/workspace` | 工作区文件列表（`root` 子目录、`q` 过滤、`limit` 截断；相对路径 + 大小） |
 | GET | `/control/workspace/file?path=…` | 读取工作区内的文本文件（`root` 子目录；最多 256 KiB，超出截断） |
 | GET/POST | `/control/workspace/dirs` | 列出可选的子目录 / 新建子目录（`{ "path": "project-a" }`） |
 | POST | `/control/workspace/roots` | 授权并持久化一个外部工作目录（`{ "path": "/abs/dir" }`），返回 `{ "root", "directories" }` |
 
-`/control/workspace` 与路由端工具共用 `<data_dir>/workspace` 沙箱：绝对路径、`..` 和指向沙箱外的符号链接都会被拒绝。桌面端聊天输入框的 `@` 文件选择就调用这些接口：选中的文件以标签形式锁定在输入框（按会话保存草稿，可点 × 移除），发送时才读取内容并以 `【文件：路径】` 代码块加入消息。
+`/control/workspace` 使用 `<data_dir>/workspace` 沙箱：绝对路径、`..` 和指向沙箱外的符号链接都会被拒绝。桌面端聊天输入框的 `@` 文件选择就调用这些接口：选中的文件以标签形式锁定在输入框（按会话保存草稿，可点 × 移除），发送时才读取内容并以 `【文件：路径】` 代码块加入消息。
 
-会话可以选定一个工作区目录（`PATCH /control/sessions/{id}` 的 `workspace` 字段，存于会话 metadata）：可以是 `<data_dir>/workspace` 内的相对子目录，也可以是外部已授权目录（或其子目录）。外部目录来源有两个：`config.toml` 的 `[agent] workspace_roots`，以及会话页输入框 `+` →「选择工作目录…」（或 `POST /control/workspace/roots`）动态添加的目录；后者存在 `sessions.db` 的 `workspace_roots` 表中，重启后仍然有效，无需重启即可使用。`@` 文件选择、文件读取和 `read_file` 工具都以它为根，未设置时为工作区根目录；未授权的外部路径一律拒绝。
+会话可以选定一个工作区目录（`PATCH /control/sessions/{id}` 的 `workspace` 字段，存于会话 metadata）：可以是 `<data_dir>/workspace` 内的相对子目录，也可以是外部已授权目录（或其子目录）。外部目录来源有两个：`config.toml` 的 `[agent] workspace_roots`，以及会话页输入框 `+` →「选择工作目录…」（或 `POST /control/workspace/roots`）动态添加的目录；后者存在 `sessions.db` 的 `workspace_roots` 表中，重启后仍然有效，无需重启即可使用。`@` 文件选择和文件读取都以它为根，未设置时为工作区根目录；未授权的外部路径一律拒绝。
+
+会话还可以绑定一个 Agent 档案（`agent_id`，创建或 `PATCH` 时传入；空值 = 默认档案）。档案保存「系统提示词 + 模型偏好 + 工具 allow/deny + 工具轮数上限」，但 **router 不再读取档案来执行生成**：`/control/sessions/{id}/messages` 只做普通生成，档案与会话绑定作为控制面元数据留给独立的 `bicycle-llm` 服务。模型优先级：请求体的 `model_id` > 会话 `model_id`。
 
 `/control/sessions` 是桌面端的富界面；`/v1/conversations` 是同一份 SQLite 历史的 OpenAI 兼容视图，两者读写同一份数据。
 
@@ -165,10 +167,9 @@
 - worker 协议没有原生工具通道，路由端用紧凑 JSON 信封约束输出：`{"action":"tool","name":...,"arguments":{...}}` 或 `{"action":"final","content":"..."}`，由 GBNF 语法保证格式；
 - 带 `tools` 的请求是缓冲式流式（先生成完整信封，再回放 SSE）；不带 tools 时保持逐 token 流式；
 - `response_format` 单独使用时支持 `{"type":"json_object"}` 与 `{"type":"json_schema","json_schema":{"schema":{...}}}`（JSON Schema 子集：object/array/string/number/integer/boolean/null、properties/required、items、enum、const、anyOf/oneOf），同样通过 GBNF 约束；与 `tools` 互斥；
-- Bicycle 扩展 `auto_execute_tools: true`：路由端自己执行工具并继续生成，直到模型给出最终回答（每个请求最多 4 轮）；轮数用尽时把最后一次工具调用**不再执行、直接以 `tool_calls` 交还客户端**。支持 `stream: true`（缓冲式流式：先跑完整个工具循环，再把最终回答或交还的 `tool_calls` 作为标准 SSE chunk 回放并发送 `[DONE]`，`stream_options.include_usage` 同样支持；循环中途失败在 SSE 开始前直接返回对应非 200 错误 JSON）；
-- 每次执行都写入审计：`bicycle::audit` 日志 + `sessions.db` 中的 `tool_audit` 表持久化记录，可通过 `GET /control/audit` 查询（工具名、参数、结果摘要、耗时、会话）；
-- 工具权限由 `[agent]` 配置：`allowed_tools`（空 = 全部）、`denied_tools`（优先于 allow，支持 `"*"`）、`max_tool_rounds`；未授权的工具会以工具错误回填给模型，而不是执行；工具循环最后一轮的工具调用不再执行、直接交还客户端；`tool_choice` 为 `required` / 指定函数时第一轮强制调用工具，已有工具执行后放宽为允许最终回答；
-- MCP：配置 `[mcp.servers.<name>]`（stdio，`command` / `args` / `env` / `cwd`）后，`auto_execute_tools` 请求会自动把外部工具 `mcp__<server>__<tool>` 并入工具表，由路由端转发 `tools/call`；连接失败的服务器会被跳过，不影响路由端启动；
+- 兼容字段 `auto_execute_tools` 仍会被接受，但 **router 不再执行工具**，也不会把 MCP 工具并入请求；工具调用以 `tool_calls` 交还客户端，由独立 `bicycle-llm` agent（`crates/llm`）或其他客户端执行；
+- Agent 档案控制面（`/control/agents`）仍然存在，供桌面端配置系统提示词与模型偏好；它已不在 router 的推理路径上；
+- `tool_choice` 为 `required` / 指定函数时，GBNF 仍会在本轮强制工具信封；路由器不会在服务端续跑工具结果；
 - `/v1/messages` 同样支持 tools：请求中的 `tool_use` / `tool_result` 内容块会回放给模型，回复映射为 `tool_use` 内容块与 `stop_reason: "tool_use"`；带 tools 的流式请求同样是缓冲式（`content_block_start` → `input_json_delta` → `content_block_stop`）。
 
 ### 2.8 小模型路由（`"model": "auto"`）
@@ -178,7 +179,6 @@
 - 路由端先用 `[routing] classifier_model` 做一次短分类（GBNF 约束到 `small_talk` / `kb_question` / `tool_use` / `long_context` / `code` / `other` 之一，默认最多 8 token）；分类模型不可达或输出不合法时退回关键词启发式；
 - 意图按 `[[routing.rules]]`（`intent` → `model`，可选 `device`）选择执行模型与优先节点；未命中规则时用 `default_model`；`device` 只是偏好，该节点不能服务或不健康时回退到正常调度；
 - 响应里的 `model` 是真正执行的模型；配置示例见 `examples/config.toml` 的 `[routing]`；
-- 工具级联：配置 `tool_selector_model`（留空则复用 `classifier_model`）后，带 `auto_execute_tools` 的请求先由 SLM 选第一个工具并执行，再把工具结果交给执行模型；SLM 失败或不选工具时回退到原有 agent loop；
 - `enabled = false` 时 `"auto"` 返回 400 `routing_failed`；具体模型 id 不受影响，原样透传。
 
 ## 3. API key 设计

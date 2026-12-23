@@ -137,6 +137,14 @@ pub async fn responses(
         }
     }
 
+    let max_tokens = req
+        .max_output_tokens
+        .unwrap_or(state.config.api.default_max_tokens);
+    let history_budget =
+        chat::history_budget(state.config.worker.default_ctx, max_tokens);
+    worker_request.messages =
+        chat::fit_messages(std::mem::take(&mut worker_request.messages), history_budget);
+
     let mut recorder = TurnRecorder::new(
         state.sessions.clone(),
         session_id.clone(),

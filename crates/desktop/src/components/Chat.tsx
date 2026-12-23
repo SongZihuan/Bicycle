@@ -6,6 +6,7 @@ import {
   createSession,
   createWorkspaceDir,
   deleteSession,
+  fetchAgents,
   fetchSession,
   fetchSessions,
   fetchWorkspaceDirs,
@@ -15,6 +16,7 @@ import {
   updateSession,
 } from "../api";
 import type {
+  AgentProfile,
   GenerationSettings,
   ModelView,
   SessionSummary,
@@ -234,6 +236,13 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   const [draftWorkspace, setDraftWorkspace] = useState("");
   const [workspaceMenu, setWorkspaceMenu] = useState(false);
   const [pickingWorkspace, setPickingWorkspace] = useState(false);
+  /** Agent profiles and the draft session's choice ("" = default profile). */
+  const [agents, setAgents] = useState<AgentProfile[]>([]);
+  const [draftAgent, setDraftAgent] = useState("");
+  /** Tool activity of the running turn, newest last. */
+  const [toolFeed, setToolFeed] = useState<
+    { name: string; ok?: boolean; output?: string }[]
+  >([]);
   const [railOpen, setRailOpen] = useState(true);
   const [openFileView, setOpenFileView] = useState<string | null>(null);
   const [copiedAll, setCopiedAll] = useState(false);
@@ -285,6 +294,9 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   /** Workspace directory of the open session (or of the draft). */
   const workspace =
     sessions.find((session) => session.id === selected)?.workspace ?? draftWorkspace;
+  /** Agent profile of the open session (or of the draft); "" = default. */
+  const agentId =
+    sessions.find((session) => session.id === selected)?.agent_id ?? draftAgent;
   const workspaceGroups = useMemo(() => {
     const groups = new Map<string, WorkspaceDir[]>();
     for (const dir of workspaceDirs) {
@@ -505,6 +517,12 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       .catch((err) => setError(errorText(err)));
   }, []);
 
+  useEffect(() => {
+    fetchAgents()
+      .then(setAgents)
+      .catch((err) => setError(errorText(err)));
+  }, []);
+
   // Changing the workspace invalidates the cached @ file list.
   useEffect(() => {
     setWorkspaceFiles(null);
@@ -546,6 +564,22 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     }
     try {
       const updated = await updateSession(selected, { workspace: next });
+      setSessions((prev) =>
+        prev.map((session) => (session.id === updated.id ? updated : session)),
+      );
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  /** Bind the open session (or the next one) to an agent profile. */
+  async function changeAgent(next: string) {
+    if (!selected) {
+      setDraftAgent(next);
+      return;
+    }
+    try {
+      const updated = await updateSession(selected, { agent_id: next });
       setSessions((prev) =>
         prev.map((session) => (session.id === updated.id ? updated : session)),
       );
@@ -685,7 +719,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       attachmentDrafts.current.set(selected, attachments);
     }
     try {
-      const session = await createSession(model, undefined, workspace);
+      const session = await createSession(model, undefined, workspace, agentId);
       setSessions((prev) => [session, ...prev]);
       setSelected(session.id);
       setMessages([]);
@@ -780,6 +814,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
           model,
           titleHint?.slice(0, 40) || outgoing.slice(0, 40),
           workspace,
+          agentId,
         );
         setSessions((prev) => [session, ...prev]);
         setSelected(session.id);
@@ -800,6 +835,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     setPendingUser(outgoing);
     setDraft("");
     setPlacement(null);
+    setToolFeed([]);
     setError(null);
     setStreaming(true);
     stick.current = true;
@@ -825,6 +861,21 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
             case "token":
               setDraft((prev) => prev + event.text);
               break;
+            case "tool_call":
+              setToolFeed((prev) => [...prev, { name: event.name }]);
+              break;
+            case "tool_result":
+              setToolFeed((prev) => {
+                const next = [...prev];
+                const index = next.findIndex(
+                  (tool) => tool.name === event.name && tool.ok === undefined,
+                );
+                const entry = { name: event.name, ok: event.ok, output: event.output };
+                if (index >= 0) next[index] = entry;
+                else next.push(entry);
+                return next;
+              });
+              break;
             case "error":
               setError(event.message);
               break;
@@ -844,6 +895,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       setPendingUser(null);
       setDraft("");
       setPlacement(null);
+      setToolFeed([]);
       if (controller.signal.aborted) {
         await new Promise<void>((resolve) => setTimeout(() => resolve(), 300));
       }
@@ -1313,6 +1365,31 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                       </span>
                     </div>
                     <div className="msg-card">
+                      {toolFeed.length > 0 && (
+                        <div className="tool-feed">
+                          {toolFeed.map((tool, index) => (
+                            <div
+                              key={`${tool.name}-${index}`}
+                              className={`tool-feed-item ${
+                                tool.ok === undefined ? "running" : tool.ok ? "ok" : "failed"
+                              }`}
+                            >
+                              <Icon
+                                name={
+                                  tool.ok === undefined ? "clock" : tool.ok ? "check" : "alert"
+                                }
+                                size={12}
+                              />
+                              <span className="tool-feed-name mono">{tool.name}</span>
+                              {tool.output && (
+                                <span className="tool-feed-output muted tiny">
+                                  {tool.output.slice(0, 160)}
+                                </span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                       {draft ? (
                         <div className="stream-md">
                           <Markdown text={draft} />
@@ -1590,6 +1667,28 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                     </div>
                   )}
                 </div>
+              </div>
+
+              <div
+                className="workspace-pill agent-pill"
+                title="Agent 档案：系统提示词、模型偏好与可用工具"
+              >
+                <Icon name="sparkles" size={12} />
+                <select
+                  value={agentId}
+                  onChange={(event) => void changeAgent(event.target.value)}
+                  disabled={streaming}
+                >
+                  <option value="">默认助手</option>
+                  {agents.map((profile) => (
+                    <option key={profile.id} value={profile.id}>
+                      {profile.name}
+                    </option>
+                  ))}
+                  {agentId && !agents.some((profile) => profile.id === agentId) && (
+                    <option value={agentId}>{agentId}（已删除）</option>
+                  )}
+                </select>
               </div>
 
               <button

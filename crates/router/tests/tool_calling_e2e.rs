@@ -68,29 +68,8 @@ async fn post(app: &Router, uri: &str, body: Value) -> (StatusCode, String) {
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-async fn get_control(app: &Router, uri: &str, token: &str) -> (StatusCode, Value) {
-    let request = Request::builder()
-        .method("GET")
-        .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"));
-    let response = app
-        .clone()
-        .oneshot(request.body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
-}
-
 struct Fixture {
     app: Router,
-    control_token: String,
     dir: PathBuf,
 }
 
@@ -105,7 +84,6 @@ async fn fixture_with_engine(name: &str, engine: impl Engine + 'static) -> Fixtu
     install_repo_model(&repo_root, MODEL);
 
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
-    let control_token = pairing.identity().token.clone();
     let pairing_secret = pairing.pairing_secret().0;
     let registry = Arc::new(std::sync::Mutex::new(
         DeviceRegistry::load(dir.join("devices.json")).unwrap(),
@@ -160,21 +138,11 @@ async fn fixture_with_engine(name: &str, engine: impl Engine + 'static) -> Fixtu
         pairing,
         api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
         runtimes: Default::default(),
         downloads,
         kb: Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
     });
-    Fixture {
-        app,
-        control_token,
-        dir,
-    }
+    Fixture { app, dir }
 }
 
 fn read_file_tool() -> Value {
@@ -309,17 +277,12 @@ async fn auto_execute_returns_the_final_answer() {
 }
 
 #[tokio::test]
-async fn auto_execute_hands_back_the_last_tool_call() {
-    let Fixture {
-        app,
-        dir,
-        control_token,
-    } = fixture(
+async fn auto_execute_no_longer_runs_tools_in_the_router() {
+    let Fixture { app, dir, .. } = fixture(
         "auto-tool",
         &[r#"{"action":"tool","name":"read_file","arguments":{"path":"notes.txt"}}"#],
     )
     .await;
-    // `read_file` executes against `<data_dir>/workspace`.
     std::fs::create_dir_all(dir.join("workspace")).unwrap();
     std::fs::write(dir.join("workspace").join("notes.txt"), "年假 10 天").unwrap();
 
@@ -328,7 +291,7 @@ async fn auto_execute_hands_back_the_last_tool_call() {
         "/v1/chat/completions",
         json!({
             "model": MODEL,
-            "messages": [{ "role": "user", "content": "反复读文件" }],
+            "messages": [{ "role": "user", "content": "读文件" }],
             "tools": read_file_tool(),
             "auto_execute_tools": true
         }),
@@ -337,45 +300,13 @@ async fn auto_execute_hands_back_the_last_tool_call() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let response: Value = serde_json::from_str(&body).unwrap();
     let choice = &response["choices"][0];
-    // The mock never stops calling tools, so the last call is handed back.
+    // The router is a provider: the tool call goes back to the caller, which
+    // is now the standalone agent's job.
     assert_eq!(choice["finish_reason"], "tool_calls");
     assert_eq!(
         choice["message"]["tool_calls"][0]["function"]["name"],
         "read_file"
     );
-
-    // Rounds 0..3 executed and are audited; the 4th call is handed back
-    // unexecuted so the client never repeats a tool the router already ran.
-    let (status, entries) = get_control(&app, "/control/audit", &control_token).await;
-    assert_eq!(status, StatusCode::OK, "{entries}");
-    let entries = entries.as_array().unwrap();
-    assert_eq!(entries.len(), 3, "{entries:?}");
-    assert!(
-        entries
-            .iter()
-            .all(|entry| entry["tool"] == "read_file" && entry["ok"] == true)
-    );
-    assert!(entries[0]["outcome"].as_str().unwrap().contains("年假"));
-
-    // Streaming replays the handed-back last call as buffered SSE too.
-    let (status, body) = post(
-        &app,
-        "/v1/chat/completions",
-        json!({
-            "model": MODEL,
-            "messages": [{ "role": "user", "content": "x" }],
-            "tools": read_file_tool(),
-            "auto_execute_tools": true,
-            "stream": true
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains(r#""tool_calls""#), "{body}");
-    assert!(body.contains(r#""finish_reason":"tool_calls""#), "{body}");
-    assert!(body.trim_end().ends_with("[DONE]"), "{body}");
-    let chunks = parse_sse_chunks(&body);
-    assert_eq!(chunks.len(), 3, "role + tool_calls + finish: {body}");
 
     std::fs::remove_dir_all(dir).ok();
 }
@@ -401,30 +332,20 @@ fn parse_sse_chunks(body: &str) -> Vec<bicycle_protocol::openai::ChatCompletionC
 }
 
 #[tokio::test]
-async fn auto_execute_stream_replays_final_answer_with_usage() {
-    let Fixture {
-        app,
-        dir,
-        control_token,
-    } = fixture_with_engine(
-        "auto-stream-final",
-        ScriptedEngine::new(&[
-            r#"{"action":"tool","name":"read_file","arguments":{"path":"notes.txt"}}"#,
-            r#"{"action":"final","content":"读完了，年假 10 天。"}"#,
-        ]),
+async fn stream_replays_final_answer_with_usage() {
+    let Fixture { app, dir, .. } = fixture_with_engine(
+        "stream-final",
+        ScriptedEngine::new(&[r#"{"action":"final","content":"读完了，年假 10 天。"}"#]),
     )
     .await;
-    std::fs::create_dir_all(dir.join("workspace")).unwrap();
-    std::fs::write(dir.join("workspace").join("notes.txt"), "年假 10 天").unwrap();
 
     let (status, body) = post(
         &app,
         "/v1/chat/completions",
         json!({
             "model": MODEL,
-            "messages": [{ "role": "user", "content": "读一下 notes.txt" }],
+            "messages": [{ "role": "user", "content": "总结一下" }],
             "tools": read_file_tool(),
-            "auto_execute_tools": true,
             "stream": true,
             "stream_options": { "include_usage": true }
         }),
@@ -453,18 +374,14 @@ async fn auto_execute_stream_replays_final_answer_with_usage() {
         usage.prompt_tokens + usage.completion_tokens
     );
 
-    // The envelope JSON never leaks, and only the tool round is audited.
+    // The envelope JSON never leaks.
     assert!(!body.contains(r#""action""#), "{body}");
-    let (status, entries) = get_control(&app, "/control/audit", &control_token).await;
-    assert_eq!(status, StatusCode::OK);
-    let entries = entries.as_array().unwrap();
-    assert_eq!(entries.len(), 1, "{entries:?}");
 
     std::fs::remove_dir_all(dir).ok();
 }
 
 #[tokio::test]
-async fn auto_execute_stream_returns_http_error_when_loop_fails() {
+async fn stream_returns_http_error_when_generation_fails() {
     let engine = MockEngine::new(["unused"]).failing("worker exploded");
     let Fixture { app, dir, .. } = fixture_with_engine("auto-stream-fail", engine).await;
 
@@ -475,7 +392,6 @@ async fn auto_execute_stream_returns_http_error_when_loop_fails() {
             "model": MODEL,
             "messages": [{ "role": "user", "content": "hi" }],
             "tools": read_file_tool(),
-            "auto_execute_tools": true,
             "stream": true
         }),
     )

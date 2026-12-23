@@ -8,8 +8,6 @@ use std::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
-    agent::audit::AuditLog,
-    agent::mcp::McpManager,
     config::RouterConfig,
     control::api_keys::ApiKeyStore,
     control::downloader::DownloadManager,
@@ -41,10 +39,6 @@ pub struct AppState {
     pub sessions: Arc<SessionStore>,
     /// Document collections, chunks and embeddings for the RAG assistant.
     pub kb: Arc<KbStore>,
-    /// External MCP tool servers.
-    pub mcp: Arc<McpManager>,
-    /// Durable audit trail of router-side tool executions.
-    pub audit: Arc<AuditLog>,
     /// One single-flight lock per session (a phone has a single KV slot).
     pub runtimes: SessionRuntimes,
     /// Model transfer queue and progress feed.
@@ -67,34 +61,16 @@ impl AppState {
         ConversationContext::from(self)
     }
 
+    /// Agent profile store over the shared sessions database.
+    pub fn agents(&self) -> crate::control::agents::AgentStore {
+        crate::control::agents::AgentStore::new(self.sessions.pool())
+    }
+
     /// All extra workspace roots allowed besides `<data_dir>/workspace`:
     /// `[agent] workspace_roots` from config plus directories added from the
     /// console, canonicalized and deduplicated.
     pub async fn workspace_roots(&self) -> Vec<PathBuf> {
-        let stored = self
-            .sessions
-            .list_workspace_roots()
-            .await
-            .unwrap_or_else(|err| {
-                tracing::warn!(%err, "cannot load stored workspace roots");
-                Vec::new()
-            });
-        let mut roots: Vec<PathBuf> = Vec::new();
-        for root in self
-            .config
-            .agent
-            .workspace_roots
-            .iter()
-            .cloned()
-            .chain(stored)
-        {
-            if let Ok(canonical) = root.canonicalize()
-                && !roots.contains(&canonical)
-            {
-                roots.push(canonical);
-            }
-        }
-        roots
+        crate::workspace::workspace_roots(&self.config, &self.sessions).await
     }
 }
 

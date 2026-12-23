@@ -2522,6 +2522,54 @@ tbody tr:last-child td {
   animation-delay: 0.16s;
 }
 
+/* Agent tool activity inside the streaming card */
+.tool-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.tool-feed-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.tool-feed-item > svg {
+  flex: none;
+  align-self: center;
+}
+
+.tool-feed-item.running .tool-feed-name {
+  color: var(--accent);
+}
+
+.tool-feed-item.ok .tool-feed-name {
+  color: var(--ok);
+}
+
+.tool-feed-item.failed .tool-feed-name {
+  color: var(--danger);
+}
+
+.tool-feed-name {
+  flex: none;
+  font-weight: 600;
+}
+
+.tool-feed-output {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .typing-dots i:nth-child(3) {
   animation-delay: 0.32s;
 }

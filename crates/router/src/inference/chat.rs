@@ -32,6 +32,70 @@ pub const MAX_PLACEMENT_RETRIES: usize = 1;
 /// How many times a prompt may be trimmed when it overflows the context.
 pub const MAX_CONTEXT_TRIMS: usize = 2;
 
+/// Prompt budget left after the model's answer and safety framing.
+///
+/// Every HTTP surface uses this so a long replayed session cannot overflow a
+/// phone's context before the worker gets a chance to trim it.
+pub fn history_budget(default_ctx: u32, max_tokens: u32) -> usize {
+    (default_ctx as usize)
+        .saturating_sub(max_tokens as usize)
+        .saturating_sub(256)
+        .max(256)
+}
+
+/// Fit replayed history into a prompt budget.
+///
+/// Leading system messages are kept (truncated only when they alone exceed a
+/// third of the budget). The newest turns are then kept until the budget is
+/// full; the very latest turn is always represented, truncated if necessary.
+/// This is the router-side use of the `bicycle-llm` context layer: small
+/// models should never receive an unbounded transcript.
+pub fn fit_messages(mut messages: Vec<ChatMessage>, budget_tokens: usize) -> Vec<ChatMessage> {
+    use bicycle_llm::context::{estimate_tokens, truncate_to_tokens};
+
+    if budget_tokens == 0 || messages.is_empty() {
+        return messages;
+    }
+    let split = messages
+        .iter()
+        .position(|message| message.role != "system")
+        .unwrap_or(messages.len());
+    let tail = messages.split_off(split);
+    let mut system = messages;
+    let system_budget = (budget_tokens / 3).max(32);
+    let mut used = 0usize;
+    for message in &mut system {
+        let tokens = estimate_tokens(&message.content) + 4;
+        if used + tokens > system_budget {
+            message.content =
+                truncate_to_tokens(&message.content, system_budget.saturating_sub(used + 4));
+        }
+        used = used.saturating_add(estimate_tokens(&message.content) + 4);
+    }
+
+    let mut kept = Vec::new();
+    for mut message in tail.into_iter().rev() {
+        let tokens = estimate_tokens(&message.content) + 4;
+        if kept.is_empty() {
+            let room = budget_tokens.saturating_sub(used);
+            if tokens > room {
+                message.content = truncate_to_tokens(&message.content, room.saturating_sub(4));
+            }
+            used = used.saturating_add(estimate_tokens(&message.content) + 4);
+            kept.push(message);
+            continue;
+        }
+        if used.saturating_add(tokens) > budget_tokens {
+            break;
+        }
+        used = used.saturating_add(tokens);
+        kept.push(message);
+    }
+    kept.reverse();
+    system.extend(kept);
+    system
+}
+
 /// A generation that has produced at least one frame, and its worker.
 pub struct Dispatched {
     pub generation: Generation,
@@ -912,6 +976,40 @@ mod tests {
         while trim_oldest(&mut messages) {}
         assert_eq!(messages.len(), 2, "system + newest");
         assert_eq!(messages[1].content, "u3");
+    }
+
+    #[test]
+    fn history_budget_keeps_output_and_a_floor() {
+        let budget = history_budget(8192, 1024);
+        assert!(budget < 8192 - 1024);
+        assert!(budget > 6000);
+        assert_eq!(history_budget(100, 4096), 256);
+    }
+
+    #[test]
+    fn fitting_messages_keeps_system_and_the_newest_turns() {
+        let messages: Vec<ChatMessage> = [
+            ("system", "规则".repeat(100)),
+            ("user", "旧问题".repeat(500)),
+            ("assistant", "旧回答".repeat(500)),
+            ("user", "新问题".to_owned()),
+        ]
+        .into_iter()
+        .map(|(role, content)| ChatMessage {
+            role: role.into(),
+            content,
+        })
+        .collect();
+
+        let fitted = fit_messages(messages, 120);
+        assert_eq!(fitted[0].role, "system");
+        assert!(fitted[0].content.chars().count() < 300);
+        assert_eq!(fitted.last().unwrap().content, "新问题");
+        let used: usize = fitted
+            .iter()
+            .map(|message| bicycle_llm::context::estimate_tokens(&message.content) + 4)
+            .sum();
+        assert!(used <= 140, "fitted prompt used {used} tokens");
     }
 
     #[tokio::test]

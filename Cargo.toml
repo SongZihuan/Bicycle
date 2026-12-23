@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/protocol",
+    "crates/llm",
     "crates/router",
     "crates/worker-core",
     "crates/worker-llama",
@@ -15,11 +16,12 @@ default-members=["crates/desktop/src-tauri"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.94.1"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
+anthropic = "0.5.0"
 async-openai = { version = "0.43.0", default-features = false }
 axum = "0.8"
 axum-extra = { version = "0.12", default-features = false, features = ["query", "typed-header"] }
@@ -27,6 +29,7 @@ base64 = "0.22"
 hex = "0.4.3"
 jiff = "1"
 bicycle-protocol = { path = "crates/protocol" }
+bicycle-llm = { path = "crates/llm" }
 bicycle-router = { path = "crates/router" }
 mdns-sd = "0.23"
 rand = "0.9"
@@ -56,3 +59,4 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 rcgen = "0.14"
 sha2 = "0.10"
+schemars = "1.2.3"

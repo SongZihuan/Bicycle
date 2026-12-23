@@ -129,12 +129,6 @@ async fn download_lifecycle_over_the_control_api() {
         api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
         runtimes: Default::default(),
         downloads,
     });

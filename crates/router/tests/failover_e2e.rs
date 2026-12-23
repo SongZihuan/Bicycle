@@ -144,12 +144,6 @@ async fn retries_on_another_worker_when_the_first_fails_before_tokens() {
         pairing,
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
         runtimes: Default::default(),
         api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         downloads,

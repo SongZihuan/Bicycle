@@ -27,7 +27,6 @@ use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
-    agent::tools::{self, Envelope, ToolChoice, ToolSpec},
     api::sse::StopBuffer,
     config::ApiConfig,
     control::scheduler::RouteError,
@@ -35,6 +34,7 @@ use crate::{
     conversations::store::MessageStatus,
     inference::chat::{self, AggregateError, ChatError, PumpEvent, TurnRecorder},
     inference::grammar,
+    inference::tools::{self, Envelope, ToolChoice, ToolSpec},
     state::AppState,
 };
 /// `POST /v1/messages`: Anthropic-compatible chat, non-streaming or SSE.
@@ -119,8 +119,20 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
             Err(err) => tracing::warn!(%err, "cannot load session history"),
         }
     }
+    let max_tokens = worker_request
+        .sampling
+        .as_ref()
+        .map(|sampling| sampling.max_tokens)
+        .unwrap_or(state.config.api.default_max_tokens);
+    let mut history_budget =
+        chat::history_budget(state.config.worker.default_ctx, max_tokens);
     if tools_enabled {
-        crate::agent::tools::prepend_protocol(&mut worker_request.messages, &tool_specs);
+        history_budget = history_budget.saturating_sub(1024).max(256);
+    }
+    worker_request.messages =
+        chat::fit_messages(std::mem::take(&mut worker_request.messages), history_budget);
+    if tools_enabled {
+        crate::inference::tools::prepend_protocol(&mut worker_request.messages, &tool_specs);
     }
 
     let mut recorder = TurnRecorder::new(

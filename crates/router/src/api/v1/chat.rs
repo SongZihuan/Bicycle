@@ -1,6 +1,7 @@
 //! `POST /v1/chat/completions` (OpenAI-compatible, SSE and tool envelopes).
 
 use crate::inference::chat::PumpEvent;
+use crate::inference::tools::{Envelope, ToolChoice};
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
@@ -24,10 +25,6 @@ use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
-    agent::{
-        self,
-        tools::{self, Envelope, ToolChoice},
-    },
     api::{
         OpenAiJson,
         errors::{
@@ -40,7 +37,7 @@ use crate::{
     control::worker_link::Generation,
     conversations::store::{MessageStatus, StoredMessage},
     inference::chat::{self, TurnRecorder},
-    inference::{grammar, routing},
+    inference::{grammar, routing, tools},
     state::AppState,
 };
 
@@ -113,7 +110,7 @@ pub async fn chat_completions(
             Some("unsupported_parameter"),
         );
     }
-    let mut tool_specs = match tools::parse_tools(req.tools.as_ref()) {
+    let tool_specs = match tools::parse_tools(req.tools.as_ref()) {
         Ok(specs) => specs,
         Err(err) => {
             return openai_error(
@@ -125,14 +122,11 @@ pub async fn chat_completions(
             );
         }
     };
-    // Router-side execution also offers the tools of connected MCP servers
-    // (client-declared tools win on a name collision).
     if req.auto_execute_tools.unwrap_or(false) {
-        for spec in state.mcp.tool_specs() {
-            if !tool_specs.iter().any(|existing| existing.name == spec.name) {
-                tool_specs.push(spec);
-            }
-        }
+        tracing::warn!(
+            "auto_execute_tools is handled by the standalone bicycle-llm agent; \
+             the router returns tool calls to the caller"
+        );
     }
     let tool_choice = match tools::parse_tool_choice(req.tool_choice.as_ref(), &tool_specs) {
         Ok(choice) => choice,
@@ -256,6 +250,20 @@ pub async fn chat_completions(
             Err(err) => tracing::warn!(%err, "cannot load session history"),
         }
     }
+    let max_tokens = worker_request
+        .sampling
+        .as_ref()
+        .map(|sampling| sampling.max_tokens)
+        .unwrap_or(state.config.api.default_max_tokens);
+    let mut history_budget =
+        chat::history_budget(state.config.worker.default_ctx, max_tokens);
+    if tools_enabled {
+        // The tool protocol is prepended after fitting; reserve room so it is
+        // never the part that gets truncated.
+        history_budget = history_budget.saturating_sub(1024).max(256);
+    }
+    worker_request.messages =
+        chat::fit_messages(std::mem::take(&mut worker_request.messages), history_budget);
     if tools_enabled {
         tools::prepend_protocol(&mut worker_request.messages, &tool_specs);
     }
@@ -271,84 +279,6 @@ pub async fn chat_completions(
             .find(|m| m.role == Role::User)
             .map(|m| m.text()),
     );
-
-    // Bicycle extension: run the tools here and keep generating until the
-    // model answers. With `stream: true` the loop finishes first, then its
-    // result is replayed as buffered SSE (like other tool-enabled streams).
-    if tools_enabled && req.auto_execute_tools.unwrap_or(false) {
-        let options = agent::AgentOptions {
-            max_rounds: state.config.agent.max_tool_rounds,
-            workspace: agent::session_workspace(&state, &session_id).await,
-            tool_choice: tool_choice.clone(),
-            stop: stop.clone(),
-            policy: agent::ToolPolicy::from(&state.config.agent),
-        };
-        let host = agent::RouterAgentHost::new(&state);
-        let outcome = match agent::run_agent_loop(
-            &host,
-            &mut worker_request,
-            &tool_specs,
-            &options,
-            preferred_device.as_deref(),
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                recorder
-                    .finish(
-                        "",
-                        MessageStatus::Error,
-                        "error",
-                        None,
-                        Some(&err.to_string()),
-                    )
-                    .await;
-                return chat_error_response(err);
-            }
-        };
-        recorder
-            .finish(
-                &outcome.text,
-                MessageStatus::Complete,
-                outcome.finish.as_str(),
-                outcome.usage,
-                None,
-            )
-            .await;
-        let id = format!("chatcmpl-{}", bicycle_protocol::session::new_request_id());
-        let created = bicycle_protocol::time::now_unix();
-        if streaming {
-            // Buffered SSE: the loop already finished (and errors returned
-            // above as non-200 responses), so only final chunks are replayed.
-            let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(8);
-            let reply = StreamReply {
-                text: outcome.text,
-                tool_calls: outcome.tool_calls,
-                finish: outcome.finish,
-                usage: outcome.usage,
-            };
-            for event in reply_events(&id, &model, created, reply, include_usage) {
-                let _ = tx.send(Ok(event)).await;
-            }
-            return Sse::new(ReceiverStream::new(rx))
-                .keep_alive(KeepAlive::default())
-                .into_response();
-        }
-        let mut response = ChatCompletionResponse::new(id, model, created);
-        response.choices.push(ChatChoice {
-            index: 0,
-            message: AssistantMessage {
-                role: Role::Assistant,
-                content: outcome.tool_calls.is_none().then_some(outcome.text),
-                tool_calls: outcome.tool_calls,
-                refusal: None,
-            },
-            finish_reason: Some(outcome.finish),
-        });
-        response.usage = outcome.usage;
-        return Json(response).into_response();
-    }
 
     let dispatched = match chat::dispatch_chat_with(
         &state.inference(),

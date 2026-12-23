@@ -1,12 +1,14 @@
 //! Model manifest: metadata for one GGUF model in the PC repository.
 //!
-//! Mirrors `schemas/model-manifest.schema.json`. Always validate with
+//! The JSON Schema in `schemas/model-manifest.schema.json` is generated from
+//! these types by `schemars` (see the tests below). Always validate with
 //! [`ModelManifest::validate`] before accepting a manifest into the repo.
 
 use serde::{Deserialize, Serialize};
 
 /// Where a model file can be fetched from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum SourceKind {
     /// PC file server on the LAN.
@@ -19,8 +21,10 @@ pub enum SourceKind {
 
 /// One download source for a model file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ModelSource {
     pub kind: SourceKind,
+    #[cfg_attr(test, schemars(length(min = 1)))]
     pub url: String,
     /// Lower is tried first.
     #[serde(default)]
@@ -36,8 +40,10 @@ impl ModelSource {
 
 /// Manifest for a single GGUF model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ModelManifest {
     /// Stable identifier, e.g. `qwen2.5-7b-instruct-q4_k_m`.
+    #[cfg_attr(test, schemars(regex(pattern = r"^[a-z0-9][a-z0-9._-]{0,127}$")))]
     pub id: String,
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,11 +55,15 @@ pub struct ModelManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quant: Option<String>,
     /// File name inside the model directory; must end with `.gguf`.
+    #[cfg_attr(test, schemars(regex(pattern = r"\.gguf$")))]
     pub file: String,
+    #[cfg_attr(test, schemars(range(min = 1)))]
     pub size_bytes: u64,
     /// Lowercase hex SHA-256 of the model file.
+    #[cfg_attr(test, schemars(regex(pattern = r"^[a-f0-9]{64}$")))]
     pub sha256: String,
     /// Maximum supported context length.
+    #[cfg_attr(test, schemars(range(min = 512)))]
     pub n_ctx_max: u32,
     /// Context length used when the client does not specify one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,6 +90,7 @@ pub struct ModelManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
     /// At least one source is required.
+    #[cfg_attr(test, schemars(length(min = 1)))]
     pub sources: Vec<ModelSource>,
 }
 
@@ -365,5 +376,45 @@ mod tests {
         assert!(!is_valid_id("-leading"));
         assert!(!is_valid_id("Upper"));
         assert!(!is_valid_id(&"a".repeat(129)));
+    }
+
+    /// The checked-in JSON Schema, generated from the types above.
+    fn manifest_schema() -> serde_json::Value {
+        let mut schema = serde_json::to_value(schemars::schema_for!(ModelManifest)).unwrap();
+        let object = schema.as_object_mut().expect("root schema is an object");
+        object.insert(
+            "$id".into(),
+            serde_json::json!("https://bicycle.local/schemas/model-manifest.schema.json"),
+        );
+        object.insert("title".into(), serde_json::json!("Bicycle Model Manifest"));
+        object.insert(
+            "description".into(),
+            serde_json::json!(
+                "Metadata for one GGUF model in the PC repository. Generated from \
+                 crates/protocol/src/manifest.rs by schemars; do not edit by hand."
+            ),
+        );
+        schema
+    }
+
+    #[test]
+    fn checked_in_schema_matches_the_types() {
+        let checked_in: serde_json::Value =
+            serde_json::from_str(include_str!("../schemas/model-manifest.schema.json")).unwrap();
+        assert_eq!(
+            checked_in,
+            manifest_schema(),
+            "schemas/model-manifest.schema.json is stale; regenerate with \
+             `cargo test -p bicycle-protocol regenerate_manifest_schema -- --ignored`"
+        );
+    }
+
+    #[test]
+    #[ignore = "regenerates crates/protocol/schemas/model-manifest.schema.json"]
+    fn regenerate_manifest_schema() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("schemas/model-manifest.schema.json");
+        let json = serde_json::to_string_pretty(&manifest_schema()).unwrap();
+        std::fs::write(path, json + "\n").unwrap();
     }
 }

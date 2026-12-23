@@ -2,7 +2,7 @@
 /// router-side tools and the desktop console share.
 ///
 /// Paths are confined to `<data_dir>/workspace` (or an authorized external
-/// root) by [`crate::agent::workspace`], so the console can preview files
+/// root) by [`crate::workspace`], so the console can preview files
 /// without gaining access to the rest of the disk.
 use std::path::PathBuf;
 
@@ -15,9 +15,9 @@ use axum_extra::extract::Query;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::workspace::{self, MAX_LISTED_FILES, WorkspaceFile, WorkspaceFileContent},
     api::{RouterError, auth::authorize},
     state::AppState,
+    workspace::{self, MAX_LISTED_FILES, WorkspaceFile, WorkspaceFileContent},
 };
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {

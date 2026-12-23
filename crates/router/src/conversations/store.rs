@@ -23,7 +23,8 @@ pub const DEFAULT_TITLE: &str = "新对话";
 /// Column list for `SessionSummary` reads, in one place so adding a field
 /// cannot drift between the SQL and the row mapper.
 const SESSION_SUMMARY_COLS: &str = "s.id, s.title, s.model_id, s.created_at, s.updated_at, \
-     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count, s.metadata";
+     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count, \
+     s.agent_id, s.metadata";
 /// Column list for `StoredMessage` reads (mapped by name).
 const MESSAGE_COLS: &str = "id, role, content, status, model_id, device_id, \
      prompt_tokens, completion_tokens, finish_reason, error, created_at";
@@ -36,6 +37,8 @@ pub struct SessionSummary {
     pub model_id: String,
     /// Workspace subdirectory tools and `@` selection use ("" = root).
     pub workspace: String,
+    /// Agent profile of this session; `None` means the default profile.
+    pub agent_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub message_count: i64,
@@ -450,6 +453,19 @@ impl SessionStore {
         Ok(changed > 0)
     }
 
+    /// Bind a session to an agent profile (`None` = the default profile).
+    pub async fn set_agent(&self, id: &str, agent_id: Option<&str>) -> Result<bool, SessionError> {
+        let changed =
+            sqlx::query("UPDATE sessions SET agent_id = ?2, updated_at = ?3 WHERE id = ?1")
+                .bind(id)
+                .bind(agent_id)
+                .bind(self.next_ms())
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+        Ok(changed > 0)
+    }
+
     /// Keyset page of sessions, newest first.
     ///
     /// `cursor` is the id of the last session of the previous page; `query`
@@ -635,6 +651,7 @@ struct SessionSummaryRow {
     created_at: i64,
     updated_at: i64,
     message_count: i64,
+    agent_id: Option<String>,
     metadata: String,
 }
 
@@ -649,6 +666,7 @@ impl From<SessionSummaryRow> for SessionSummary {
             title: row.title,
             model_id: row.model_id,
             workspace,
+            agent_id: row.agent_id,
             created_at: row.created_at,
             updated_at: row.updated_at,
             message_count: row.message_count,
@@ -770,6 +788,27 @@ mod tests {
         assert!(store.set_workspace(&session.id, "").await.unwrap());
         assert_eq!(store.get(&session.id).await.unwrap().unwrap().workspace, "");
         assert!(!store.set_workspace("missing", "x").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn agent_binding_is_stored_and_cleared() {
+        let store = SessionStore::open_in_memory().await.unwrap();
+        let session = store.create("m", "对话").await.unwrap();
+        assert_eq!(session.agent_id, None, "no profile means the default one");
+
+        assert!(store.set_agent(&session.id, Some("tools")).await.unwrap());
+        assert_eq!(
+            store.get(&session.id).await.unwrap().unwrap().agent_id,
+            Some("tools".into())
+        );
+        assert_eq!(
+            store.list().await.unwrap()[0].agent_id,
+            Some("tools".into())
+        );
+
+        assert!(store.set_agent(&session.id, None).await.unwrap());
+        assert_eq!(store.get(&session.id).await.unwrap().unwrap().agent_id, None);
+        assert!(!store.set_agent("missing", Some("tools")).await.unwrap());
     }
 
     #[tokio::test]

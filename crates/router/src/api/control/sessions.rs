@@ -56,6 +56,9 @@ pub struct CreateBody {
     /// Workspace subdirectory for tools and `@` selection ("" = root).
     #[serde(default)]
     pub workspace: Option<String>,
+    /// Agent profile id; omitted keeps the default profile.
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -66,6 +69,9 @@ pub struct UpdateBody {
     pub model_id: Option<String>,
     #[serde(default)]
     pub workspace: Option<String>,
+    /// Agent profile id; an empty string clears it back to the default.
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 /// One conversation with a page of its messages.
@@ -106,12 +112,27 @@ pub async fn create_session(
     if let Some(workspace) = body.workspace.as_deref().map(str::trim)
         && !workspace.is_empty()
     {
-        crate::agent::workspace::resolve_workspace(
+        crate::workspace::resolve_workspace(
             &state.config.data_dir.join("workspace"),
             &state.workspace_roots().await,
             workspace,
         )?;
         state.sessions.set_workspace(&session.id, workspace).await?;
+        session = state
+            .sessions
+            .get(&session.id)
+            .await?
+            .ok_or_else(|| RouterError::session_not_found(&session.id))?;
+    }
+    if let Some(agent_id) = body.agent_id.as_deref().map(str::trim)
+        && !agent_id.is_empty()
+    {
+        if state.agents().get(agent_id).await?.is_none() {
+            return Err(RouterError::bad_request(format!(
+                "agent {agent_id:?} not found"
+            )));
+        }
+        state.sessions.set_agent(&session.id, Some(agent_id)).await?;
         session = state
             .sessions
             .get(&session.id)
@@ -151,10 +172,10 @@ pub async fn update_session(
 ) -> Result<Json<SessionSummary>, RouterError> {
     authorize(&state, &headers)?;
 
-    if let Some(title) = body.title {
-        if !state.sessions.rename(&id, &title).await? {
-            return Err(RouterError::session_not_found(&id));
-        }
+    if let Some(title) = body.title
+        && !state.sessions.rename(&id, &title).await?
+    {
+        return Err(RouterError::session_not_found(&id));
     }
     if let Some(model_id) = body.model_id {
         if model_id.trim().is_empty() {
@@ -168,12 +189,26 @@ pub async fn update_session(
     }
     if let Some(workspace) = body.workspace {
         let workspace = workspace.trim();
-        crate::agent::workspace::resolve_workspace(
+        crate::workspace::resolve_workspace(
             &state.config.data_dir.join("workspace"),
             &state.workspace_roots().await,
             workspace,
         )?;
         if !state.sessions.set_workspace(&id, workspace).await? {
+            return Err(RouterError::session_not_found(&id));
+        }
+    }
+    if let Some(agent_id) = body.agent_id {
+        let agent_id = agent_id.trim();
+        let agent_id = (!agent_id.is_empty()).then_some(agent_id);
+        if let Some(agent_id) = agent_id
+            && state.agents().get(agent_id).await?.is_none()
+        {
+            return Err(RouterError::bad_request(format!(
+                "agent {agent_id:?} not found"
+            )));
+        }
+        if !state.sessions.set_agent(&id, agent_id).await? {
             return Err(RouterError::session_not_found(&id));
         }
     }

@@ -35,7 +35,9 @@ chat.rs：模型调用编排
 `~/.bicycle/sessions.db`（WAL）：
 
 ```sql
-sessions(id TEXT PK, model_id, title, created_at, updated_at)
+sessions(id TEXT PK, model_id, title, metadata,
+         agent_id,          -- NULL = 默认 Agent 档案
+         created_at, updated_at)
 messages(id INTEGER PK AUTOINCREMENT,
          session_id REFERENCES sessions(id) ON DELETE CASCADE,
          role, content, created_at,
@@ -43,11 +45,14 @@ messages(id INTEGER PK AUTOINCREMENT,
          model_id, device_id,
          prompt_tokens, completion_tokens,
          finish_reason, error)
+agents(id TEXT PK, name, description, system_prompt, model_id,
+       allowed_tools, denied_tools,   -- JSON 数组
+       max_tool_rounds, created_at, updated_at)
 ```
 
 规则：
 
-- `sessions.db` 同时存放工具审计表 `tool_audit`（共享连接池）；迁移使用嵌入二进制的 `sqlx::migrate!`（`migrations/app/`），通过 `_sqlx_migrations` 表记录版本。
+- `sessions.db` 同时存放历史工具审计表 `tool_audit`（已无写入）、外部工作区表 `workspace_roots` 与 Agent 档案表 `agents`（共享连接池）；迁移使用嵌入二进制的 `sqlx::migrate!`（`migrations/app/`），通过 `_sqlx_migrations` 表记录版本。
 - 首条用户消息自动成为会话标题（标题仍为 `新对话` 时）。
 - 只有 `status = complete` 的消息会回放进下一轮 prompt；失败或部分的回复只用于展示。
 - 每次请求最多回放最近 20 条完整消息（`chat::MAX_HISTORY_MESSAGES`）。
@@ -61,11 +66,13 @@ messages(id INTEGER PK AUTOINCREMENT,
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/control/sessions?limit=&cursor=&q=` | 会话列表，键集分页，`q` 过滤标题 |
-| POST | `/control/sessions` | `{ model_id, title? }` 创建 |
+| POST | `/control/sessions` | `{ model_id, title?, workspace?, agent_id? }` 创建 |
 | GET | `/control/sessions/{id}?before=&limit=` | 会话摘要 + 消息分页（旧 → 新） |
-| PATCH | `/control/sessions/{id}` | `{ title?, model_id? }` |
+| PATCH | `/control/sessions/{id}` | `{ title?, model_id?, workspace?, agent_id? }` |
 | DELETE | `/control/sessions/{id}` | 删除会话与消息，释放调度亲和 |
 | POST | `/control/sessions/{id}/messages` | 发送消息并流式生成 |
+| GET/POST | `/control/agents` | Agent 档案列表 / 创建 |
+| GET/PATCH/DELETE | `/control/agents/{id}` | 档案详情 / 修改 / 删除 |
 
 生成请求体：
 
@@ -93,7 +100,6 @@ messages(id INTEGER PK AUTOINCREMENT,
 ```
 data: {"type":"started","request_id":"...","device_id":"phone-1","model_id":"...","prompt_tokens":123,"kv_reused":true}
 data: {"type":"token","text":"你"}
-data: {"type":"token","text":"好"}
 data: {"type":"finished","prompt_tokens":123,"completion_tokens":2,"finish_reason":"stop"}
 data: {"type":"saved","user_message_id":1,"assistant_message_id":2}
 data: [DONE]

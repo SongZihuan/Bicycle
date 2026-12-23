@@ -144,7 +144,9 @@ impl ResumableSha256 {
         self.blocks.clear();
         self.blocks.extend(
             blocks
-                .chunks_exact(BLOCK)
+                .as_chunks::<BLOCK>()
+                .0
+                .iter()
                 .map(|chunk| *GenericArray::from_slice(chunk)),
         );
         compress256(&mut self.state, &self.blocks);

@@ -29,6 +29,8 @@ tonic-prost-build = { version = "0.14", default-features = false }
 protoc-bin-vendored = "3"
 
 [dev-dependencies]
+# Generates the checked-in `schemas/model-manifest.schema.json` from the Rust types.
+schemars = { workspace = true }
 # Real OpenAI client types, used only to prove wire compatibility (plan D).
 async-openai = { workspace = true, features = ["chat-completion-types", "completion-types", "embedding-types", "model-types"] }
 # Real Anthropic client types, used only to prove wire compatibility.

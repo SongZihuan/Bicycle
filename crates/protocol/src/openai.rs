@@ -244,9 +244,9 @@ pub struct ChatCompletionRequest {
     pub tool_choice: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<serde_json::Value>,
-    /// Bicycle extension: execute the offered tools on the router and keep
-    /// generating until the model answers, instead of returning `tool_calls`
-    /// to the client. Non-streaming only.
+    /// Deprecated Bicycle extension kept for wire compatibility. The router
+    /// no longer executes tools; the standalone `bicycle-llm` agent owns the
+    /// tool loop and the router always returns `tool_calls` to the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_execute_tools: Option<bool>,
 }

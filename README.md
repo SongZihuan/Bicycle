@@ -108,7 +108,7 @@ Bicycle 是一个局域网内自托管的推理系统：
 
 | 组件 | 要求 |
 |---|---|
-| PC | Windows / Linux / macOS，Rust 1.85+ |
+| PC | Windows / Linux / macOS，Rust 1.94.1+ |
 | 前端 | Node.js 20+（推荐 nvm 管理） |
 | Android | JDK 17+、Android SDK 36、NDK（交叉编译 Rust 时需要） |
 
@@ -329,15 +329,15 @@ curl http://127.0.0.1:8443/v1/conversations/<conversation_id>/items \
 bicycle/
 ├── crates/
 │   ├── protocol/          # protobuf、OpenAI/Anthropic wire 类型、TLS 与配对协议
+│   ├── llm/               # 独立 LLM/agent core（lib）+ bicycle-llm（bin）
 │   ├── router/            # PC 端（bicycle-router）：领域服务 + HTTP 适配层
 │   │   └── src/
 │   │       ├── state.rs   # 共享 AppState（HTTP 组合根注入，提供各领域 Context）
 │   │       ├── server.rs  # 组合根：装配各服务并启动监听
-│   │       ├── control/   # 控制面领域：access/（配对、API Key）、models/（仓库、下载）、nodes/（发现、注册、worker_link、调度）
+│   │       ├── control/   # 控制面领域：access/（配对、API Key）、agents/（Agent 档案）、models/（仓库、下载）、nodes/（发现、注册、worker_link、调度）
 │   │       ├── inference/ # 推理领域：InferenceContext、放置与流式 pump（chat.rs）、embeddings.rs、SLM 路由、GBNF、tools.rs
 │   │       ├── conversations/ # 会话领域：store.rs（SQLite）+ service.rs（ConversationContext、轮次编排）
 │   │       ├── kb/        # 知识库领域：store.rs（向量/分块）+ service.rs（KbContext、检索与 RAG 编排）
-│   │       ├── agent/     # Agent 领域：runner.rs 工具循环、tools.rs 提示词、workspace.rs 沙箱、MCP 与审计
 │   │       └── api/       # 薄传输适配层：v1/、control/、public.rs + auth.rs / errors.rs / sse.rs
 │   ├── worker-core/       # 手机端 Rust：同步、存储、状态机、队列、KV
 │   ├── worker-llama/      # LlamaEngine：llama.cpp 的 Engine 实现
@@ -361,6 +361,7 @@ bicycle/
 | [docs/worker-protocol.md](docs/worker-protocol.md) | Worker ↔ Router gRPC 协议 |
 | [docs/chat-sessions.md](docs/chat-sessions.md) | 会话与消息存储 |
 | [docs/kb-assistant.md](docs/kb-assistant.md) | 私有知识库助手：入库、检索、带引用回答与工具路线 |
+| [docs/llm-agent.md](docs/llm-agent.md) | 独立 LLM/agent core：crate 边界、小模型上下文工程、router 接入 |
 | [docs/llama-cpp.md](docs/llama-cpp.md) | llama.cpp 集成与绑定范围 |
 
 ## 常见问题

@@ -10,7 +10,7 @@ Bicycle 由三个可以独立开发的子项目组成：
 
 | 子项目 | 代码位置 | 技术栈 | 主要工具 |
 |---|---|---|---|
-| PC 路由端 | `crates/router` | Rust 2024 · axum · tonic · llama.cpp | Rust ≥ 1.85、CMake、C/C++ 编译器、libclang |
+| PC 路由端 | `crates/router` | Rust 2024 · axum · tonic · llama.cpp | Rust ≥ 1.94.1、CMake、C/C++ 编译器、libclang |
 | PC 控制台 | `crates/desktop` | Tauri 2 · React 19 · Vite 7 · TypeScript 5.9 | Node 22、pnpm、Tauri CLI |
 | Android Worker | `android/` + `crates/worker-android` | Kotlin/Compose · Rust JNI · llama.cpp | Android Studio、JDK 17+、Android SDK 36、NDK 28.2.13676358 |
 
@@ -21,7 +21,7 @@ Bicycle 由三个可以独立开发的子项目组成：
 
 | 组件 | 版本 / 约束 | 来源 |
 |---|---|---|
-| Rust | ≥ 1.85，edition 2024 | `Cargo.toml` |
+| Rust | ≥ 1.94.1，edition 2024 | `Cargo.toml` |
 | Node.js | 22 LTS（Vite 7 要求 ≥ 22.12） | 本项目约定 |
 | pnpm | 建议 10.x（锁文件 `lockfileVersion: 9.0`） | `crates/desktop/pnpm-lock.yaml` |
 | Tauri | 2.x | `crates/desktop/src-tauri/tauri.conf.json` |
@@ -145,7 +145,7 @@ winget install Rustlang.Rustup
 rustup default stable-msvc
 ```
 
-工作区使用 `edition = "2024"`，最低支持 Rust 1.85。若 `cargo` 报 manifest 解析错误，
+工作区使用 `edition = "2024"`，最低支持 Rust 1.94.1。若 `cargo` 报 manifest 解析错误，
 先 `rustup update stable`。
 
 ### 4.2 平台 C/C++ 构建依赖
@@ -384,7 +384,7 @@ pnpm dev
 |---|---|---|
 | Node | `node -v` | `v22.x`（≥ 22.12） |
 | pnpm | `pnpm -v` | 10.x |
-| Rust | `rustc -V` | ≥ 1.85 |
+| Rust | `rustc -V` | ≥ 1.94.1 |
 | Rust Android targets | `rustup target list --installed` | 包含 `aarch64-linux-android`、`x86_64-linux-android`、`armv7-linux-androideabi` |
 | C/C++ 构建 | `cmake --version` | 正常输出版本 |
 | libclang | `clang --version`（或设置 `LIBCLANG_PATH`） | 正常输出版本 |
@@ -426,7 +426,7 @@ cargo clippy --workspace --all-targets
    Vite 7 需要 Node ≥ 20.19 / ≥ 22.12。升级到 Node 22 LTS 最新版。
 
 3. **`failed to parse manifest` / 提示 edition 2024 不支持**
-   Rust 过旧：`rustup update stable`，确认 `rustc -V` ≥ 1.85。
+   Rust 过旧：`rustup update stable`，确认 `rustc -V` ≥ 1.94.1。
 
 4. **`Unable to find libclang` / `couldn't find libclang`**
    安装 LLVM / libclang；Windows 设置 `LIBCLANG_PATH`，Linux 安装 `libclang-dev`。

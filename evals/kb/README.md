@@ -73,6 +73,7 @@ cargo test -p bicycle-router --test kb_eval -- \
 2. 在 `dataset.json` 里加用例，`gold_snippet` 必须是原文的精确子串；
 3. 用 `--min-recall` 之类的门槛把当前基线固定下来。
 
-`execute: true` 的用例会真正经过级联/agent loop 与审计（`crates/router/src/agent.rs`）；
-Mock 模式固定回复不会调用工具，因此这些指标在 Mock 报告里必然很低，只用于检查管线。
+`execute: true` 的用例原本经过 router 的 agent loop 与审计；该执行循环已迁到
+`crates/llm`，在独立 agent 接回评测之前，这些用例只用于检查管线。
+Mock 模式固定回复不会调用工具，因此这些指标在 Mock 报告里必然很低。
 真实模式跑执行用例时，`--workspace` 要指向路由端 `<data_dir>/workspace`，否则用例会被标记为 skipped。

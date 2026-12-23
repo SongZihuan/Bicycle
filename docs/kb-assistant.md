@@ -124,9 +124,11 @@
 - `/v1` 与 `/control` 按设计是明文 HTTP，生产部署需反向代理加 TLS；
 - 桌面端已有知识库页面（集合管理、文档入库 / 删除、检索预览、文件选择），带引用的问答在聊天页；命令行示例仍是 `examples/kb_assistant.py`。
 
-## 7. 下一步：工具调用与 Agent 循环
+## 7. 工具调用与 Agent 循环
 
-工具是"助手"变成"agent"的分界线。worker 协议已支持 GBNF（`GenerateRequest.grammar_gbnf`），因此可以完全在路由端实现约束式工具调用：
+> 现状：router 已不再在服务端执行工具，只把模型输出转换成 OpenAI / Anthropic 的 tool 调用；执行循环在独立的 [`bicycle-llm`](../crates/llm) crate，见 [llm-agent.md](llm-agent.md)。
+
+工具是"助手"变成"agent"的分界线。worker 协议支持 GBNF（`GenerateRequest.grammar_gbnf`），因此可以用约束式信封表达工具调用：
 
 1. 把工具 schema 转成 GBNF，约束模型输出
    `{"tool": "query_tickets", "arguments": {"status": "open"}}`；
@@ -148,9 +150,8 @@
 
 - 支持面：`/v1/chat/completions` 与 `/v1/kb/query`；具体模型 id 原样透传，不受影响；
 - 配置：`[routing] enabled / classifier_model / default_model / rules`，规则可带 `device` 指定优先节点（不可用时自动回退到正常调度），见 `examples/config.toml`；
-- 工具级联：配置 `tool_selector_model`（留空复用 `classifier_model`）后，`auto_execute_tools` 请求先由 SLM 选第一个工具并执行，执行模型带着工具结果写答案；选择失败时回退到原来的 agent loop；
 - 对比：`kb_eval --route` 用同一评测集跑路由版本，报告记录每个用例实际使用的模型与 token 数，可直接和不带 `--route` 的直出结果比较质量 / 延迟 / 成本；
-- 尚未做：多轮级联（目前只预选第一个工具）、按数据并行度动态重排节点。
+- 尚未做：按数据并行度动态重排节点。
 
 ## 8. 评测集（`evals/kb`）
 

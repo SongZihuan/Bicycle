@@ -71,12 +71,6 @@ async fn state_with_large_model_list(dir: &Path) -> AppState {
         api_keys: Arc::new(ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
         kb: Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
         runtimes: Default::default(),
         downloads,
     }

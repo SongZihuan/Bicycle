@@ -248,15 +248,15 @@ async fn run_model_wanted(
     registry: &Arc<StdMutex<DeviceRegistry>>,
 ) {
     if !pull.repo.is_downloaded(&manifest) {
-        if !pull.downloads.is_active(&manifest.id) {
-            if let Err(err) = pull.downloads.start(manifest.clone()) {
-                match err {
-                    DownloadError::AlreadyActive(_) => {}
-                    DownloadError::AlreadyPresent(_) if pull.repo.is_downloaded(&manifest) => {}
-                    _ => {
-                        send_repo_models(connections, device_id, pull, &err.to_string()).await;
-                        return;
-                    }
+        if !pull.downloads.is_active(&manifest.id)
+            && let Err(err) = pull.downloads.start(manifest.clone())
+        {
+            match err {
+                DownloadError::AlreadyActive(_) => {}
+                DownloadError::AlreadyPresent(_) if pull.repo.is_downloaded(&manifest) => {}
+                _ => {
+                    send_repo_models(connections, device_id, pull, &err.to_string()).await;
+                    return;
                 }
             }
         }

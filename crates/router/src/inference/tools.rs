@@ -8,34 +8,9 @@
 use bicycle_protocol::openai::{FunctionCall, ToolCall};
 use serde_json::Value;
 
-/// One tool offered by the client.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ToolSpec {
-    pub name: String,
-    pub description: String,
-    /// JSON Schema of the arguments.
-    pub parameters: Value,
-}
-
-/// What the client allows this turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolChoice {
-    /// The model decides between tools and a final answer.
-    Auto,
-    /// Tools are ignored entirely.
-    None,
-    /// At least one tool call is required.
-    Required,
-    /// Only this tool may be called.
-    Function(String),
-}
-
-/// A parsed model reply.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Envelope {
-    Final(String),
-    ToolCall { name: String, arguments: Value },
-}
+pub use bicycle_llm::agent::tools::{
+    Envelope, ToolChoice, ToolSpec, parse_envelope, protocol_prompt,
+};
 
 /// Why a `tools` array failed validation.
 #[derive(Debug, thiserror::Error)]
@@ -168,22 +143,6 @@ pub fn parse_tool_choice(
     }
 }
 
-/// Parse a model reply; `None` means it did not follow the envelope.
-pub fn parse_envelope(text: &str) -> Option<Envelope> {
-    let value: Value = serde_json::from_str(text.trim()).ok()?;
-    match value.get("action")?.as_str()? {
-        "final" => Some(Envelope::Final(value.get("content")?.as_str()?.to_owned())),
-        "tool" => Some(Envelope::ToolCall {
-            name: value.get("name")?.as_str()?.to_owned(),
-            arguments: value
-                .get("arguments")
-                .cloned()
-                .unwrap_or(Value::Object(Default::default())),
-        }),
-        _ => None,
-    }
-}
-
 /// Convert an envelope tool call to the OpenAI wire shape.
 pub fn tool_call(name: &str, arguments: &Value) -> ToolCall {
     ToolCall {
@@ -196,10 +155,66 @@ pub fn tool_call(name: &str, arguments: &Value) -> ToolCall {
     }
 }
 
+/// Put the tool protocol at the very front of the prompt, merging into an
+/// existing leading system message when there is one.
+pub fn prepend_protocol(messages: &mut Vec<bicycle_protocol::v1::ChatMessage>, specs: &[ToolSpec]) {
+    let protocol = protocol_prompt(specs);
+    match messages.first_mut() {
+        Some(first) if first.role == "system" => {
+            first.content = format!("{protocol}\n\n{}", first.content);
+        }
+        _ => messages.insert(
+            0,
+            bicycle_protocol::v1::ChatMessage {
+                role: "system".to_owned(),
+                content: protocol,
+            },
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bicycle_protocol::v1::ChatMessage;
     use serde_json::json;
+
+    fn spec(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.to_owned(),
+            description: "desc".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    #[test]
+    fn prepend_protocol_merges_leading_system_or_inserts_one() {
+        let specs = vec![spec("read_file")];
+        let mut with_system = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "原有规则".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            },
+        ];
+        prepend_protocol(&mut with_system, &specs);
+        assert_eq!(with_system.len(), 2);
+        assert!(with_system[0].content.starts_with("【工具调用协议】"));
+        assert!(with_system[0].content.contains("read_file"));
+        assert!(with_system[0].content.ends_with("原有规则"));
+
+        let mut without_system = vec![ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+        prepend_protocol(&mut without_system, &specs);
+        assert_eq!(without_system.len(), 2);
+        assert_eq!(without_system[0].role, "system");
+        assert_eq!(without_system[1].content, "hi");
+    }
 
     #[test]
     fn tools_are_validated() {

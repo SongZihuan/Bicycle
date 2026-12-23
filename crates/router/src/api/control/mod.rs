@@ -1,11 +1,10 @@
 //! `/control/*` pairing-token-protected console endpoints.
 
+pub mod agents;
 pub mod api_keys;
-pub mod audit;
 pub mod downloads;
 pub mod kb;
 pub mod logs;
-pub mod mcp;
 pub mod overview;
 pub mod pairing;
 pub mod sessions;
@@ -90,6 +89,16 @@ pub fn routes(_state: &AppState) -> Router<AppState> {
             post(sessions::send_message),
         )
         .route(
+            "/control/agents",
+            get(agents::list_agents).post(agents::create_agent),
+        )
+        .route(
+            "/control/agents/{id}",
+            get(agents::get_agent)
+                .patch(agents::update_agent)
+                .delete(agents::delete_agent),
+        )
+        .route(
             "/control/api-keys",
             get(api_keys::list_keys).post(api_keys::create_key),
         )
@@ -123,6 +132,4 @@ pub fn routes(_state: &AppState) -> Router<AppState> {
             get(workspace::dirs).post(workspace::create_dir),
         )
         .route("/control/workspace/roots", post(workspace::add_root))
-        .route("/control/audit", get(audit::list_audit))
-        .route("/control/mcp", get(mcp::status))
 }
