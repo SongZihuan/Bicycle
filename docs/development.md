@@ -11,8 +11,8 @@ Bicycle 由三个可以独立开发的子项目组成：
 | 子项目 | 代码位置 | 技术栈 | 主要工具 |
 |---|---|---|---|
 | PC 路由端 | `crates/router` | Rust 2024 · axum · tonic · llama.cpp | Rust ≥ 1.94.1、CMake、C/C++ 编译器、libclang |
-| PC 控制台 | `crates/desktop` | Tauri 2 · React 19 · Vite 7 · TypeScript 5.9 | Node 22、pnpm、Tauri CLI |
-| Android Worker | `android/` + `crates/worker-android` | Kotlin/Compose · Rust JNI · llama.cpp | Android Studio、JDK 17+、Android SDK 36、NDK 28.2.13676358 |
+| PC 控制台 | `apps/desktop` | Tauri 2 · React 19 · Vite 7 · TypeScript 5.9 | Node 22、pnpm、Tauri CLI |
+| Android Worker | `apps/android/` + `crates/worker-android` | Kotlin/Compose · Rust JNI · llama.cpp | Android Studio、JDK 17+、Android SDK 36、NDK 28.2.13676358 |
 
 > `bicycle-router` 依赖 `worker-llama` → `llama-sys`，因此**第一次 Rust 构建**会编译
 > llama.cpp：需要 CMake、C++ 工具链和 libclang（bindgen 使用），耗时较长，属于正常现象。
@@ -23,13 +23,13 @@ Bicycle 由三个可以独立开发的子项目组成：
 |---|---|---|
 | Rust | ≥ 1.94.1，edition 2024 | `Cargo.toml` |
 | Node.js | 22 LTS（Vite 7 要求 ≥ 22.12） | 本项目约定 |
-| pnpm | 建议 10.x（锁文件 `lockfileVersion: 9.0`） | `crates/desktop/pnpm-lock.yaml` |
-| Tauri | 2.x | `crates/desktop/src-tauri/tauri.conf.json` |
-| Gradle | 9.9.3 | `android/gradle/wrapper/gradle-wrapper.properties` |
-| Android Gradle Plugin | 9.5.3 | `android/gradle/libs.versions.toml` |
-| Kotlin | 2.2.21 | `android/gradle/libs.versions.toml` |
-| compileSdk / targetSdk / minSdk | 36 / 36 / 26 | `android/app/build.gradle.kts` |
-| NDK | 28.2.13676358 | `android/app/build.gradle.kts` |
+| pnpm | 建议 10.x（锁文件 `lockfileVersion: 9.0`） | `apps/desktop/pnpm-lock.yaml` |
+| Tauri | 2.x | `apps/desktop/src-tauri/tauri.conf.json` |
+| Gradle | 9.9.3 | `apps/android/gradle/wrapper/gradle-wrapper.properties` |
+| Android Gradle Plugin | 9.5.3 | `apps/android/gradle/libs.versions.toml` |
+| Kotlin | 2.2.21 | `apps/android/gradle/libs.versions.toml` |
+| compileSdk / targetSdk / minSdk | 36 / 36 / 26 | `apps/android/app/build.gradle.kts` |
+| NDK | 28.2.13676358 | `apps/android/app/build.gradle.kts` |
 
 ### 1.2 平台说明
 
@@ -102,13 +102,13 @@ pnpm config set registry https://registry.npmmirror.com
 ### 3.3 安装前端依赖
 
 ```bash
-cd crates/desktop
+cd apps/desktop
 pnpm install
 ```
 
 说明：
 
-- 依赖以 `crates/desktop/pnpm-lock.yaml` 为准；目录里虽然还留着 `package-lock.json`，
+- 依赖以 `apps/desktop/pnpm-lock.yaml` 为准；目录里虽然还留着 `package-lock.json`，
   但 Tauri 配置（`tauri.conf.json` 的 `beforeDevCommand`）使用的是 pnpm，**不要混用 npm / pnpm**。
 - `pnpm-workspace.yaml` 与 `package.json` 已声明构建脚本许可。若 pnpm 提示有被忽略的构建脚本
   （如 esbuild），执行 `pnpm approve-builds` 后重新 `pnpm install`。
@@ -185,7 +185,7 @@ rustup target list --installed
 ```
 
 Gradle 构建时会把 NDK 的 clang / llvm-ar 通过 `CC_*`、`AR_*`、`CARGO_TARGET_*_LINKER`
-传给 cargo，**不需要**安装 `cargo-ndk`（见 `android/app/build.gradle.kts`）。
+传给 cargo，**不需要**安装 `cargo-ndk`（见 `apps/android/app/build.gradle.kts`）。
 
 ### 4.4 llama.cpp 源码
 
@@ -207,7 +207,7 @@ git clone --depth 1 --branch v1.2.0 https://github.com/ggml-org/llama.cpp third_
 
 ### 5.1 推荐：使用项目内的 CLI
 
-`@tauri-apps/cli` 已经是 `crates/desktop` 的 devDependency，直接在 `crates/desktop` 下用：
+`@tauri-apps/cli` 已经是 `apps/desktop` 的 devDependency，直接在 `apps/desktop` 下用：
 
 ```bash
 pnpm tauri --version
@@ -226,7 +226,7 @@ cargo install tauri-cli --version "^2" --locked
 cargo tauri --version
 ```
 
-在 `crates/desktop` 下可运行 `cargo tauri dev`；项目内的 `tauri.conf.json` 仍会通过 pnpm 启动前端，
+在 `apps/desktop` 下可运行 `cargo tauri dev`；项目内的 `tauri.conf.json` 仍会通过 pnpm 启动前端，
 所以 pnpm 依然要装好。
 
 ### 5.3 Tauri 的平台系统依赖
@@ -262,7 +262,7 @@ Arch / Fedora 等发行版的包名见 [Tauri 官方前置条件](https://v2.tau
 | SDK Tools | CMake（构建原生代码时提示缺失则安装） |
 | 可选 | Android Emulator + 系统镜像 |
 
-> NDK 版本必须与 `android/app/build.gradle.kts` 中的 `ndkVersionUsed = "28.2.13676358"` 一致，
+> NDK 版本必须与 `apps/android/app/build.gradle.kts` 中的 `ndkVersionUsed = "28.2.13676358"` 一致，
 > 否则 Gradle 会直接报找不到 NDK。
 
 ### 6.2 JDK
@@ -270,7 +270,7 @@ Arch / Fedora 等发行版的包名见 [Tauri 官方前置条件](https://v2.tau
 - Android 代码的编译目标是 **Java 17**（`compileOptions` / `jvmTarget`），README 要求 JDK 17+。
 - 推荐直接使用 Android Studio 自带的 JBR：
   **Settings → Build, Execution, Deployment → Build Tools → Gradle → Gradle JDK**。
-- 注意：`android/gradle/gradle-daemon-jvm.properties` 指定 Gradle 守护进程使用 **JDK 25**
+- 注意：`apps/android/gradle/gradle-daemon-jvm.properties` 指定 Gradle 守护进程使用 **JDK 25**
   （`toolchainVersion=25`），Gradle 会按需自动下载。离线环境请预装 JDK 25，
   或把该文件改成已安装的版本。
 
@@ -296,7 +296,7 @@ $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 $env:Path = "$env:ANDROID_HOME\platform-tools;$env:Path"
 ```
 
-Android Studio 会在 `android/local.properties`（已 gitignore）中写入 `sdk.dir`；
+Android Studio 会在 `apps/android/local.properties`（已 gitignore）中写入 `sdk.dir`；
 Gradle 优先读取 `ANDROID_HOME` / `ANDROID_SDK_ROOT`，两者保持一致即可。
 
 验证：
@@ -309,7 +309,7 @@ ls "$ANDROID_HOME/ndk"     # 应看到 28.2.13676358
 ### 6.4 构建 Android App
 
 ```bash
-cd android
+cd apps/android
 
 # 1) 只编译 Kotlin/Compose（不构建 Rust .so，UI 迭代最快）
 ./gradlew :app:assembleDebug -PskipRust=true
@@ -331,13 +331,13 @@ Windows 用 `gradlew.bat` 代替 `./gradlew`。
 - `-PskipRust=true`：只编 Kotlin，适合没有 Rust/NDK 目标的环境。
 
 APK 文件名自描述（含版本、git commit、ABI、构建类型），位于
-`android/app/build/outputs/apk/debug/`（下面的安装命令在 `android/` 目录内执行）。安装：
+`apps/android/app/build/outputs/apk/debug/`（下面的安装命令在 `apps/android/` 目录内执行）。安装：
 
 ```bash
 adb install -r app/build/outputs/apk/debug/Bicycle-Worker-*-debug.apk
 ```
 
-发布签名通过 `android/keystore.properties`（已 gitignore）配置；没有签名材料时 release 会回退到 debug 签名。
+发布签名通过 `apps/android/keystore.properties`（已 gitignore）配置；没有签名材料时 release 会回退到 debug 签名。
 
 ## 7. 首次启动与自检
 
@@ -355,7 +355,7 @@ cargo run -p bicycle-router
 ### 7.2 PC 控制台
 
 ```bash
-cd crates/desktop
+cd apps/desktop
 pnpm install
 pnpm tauri dev
 ```
@@ -391,7 +391,7 @@ pnpm dev
 | JDK | `java -version` | 17+ |
 | Android SDK | `adb version` | 正常输出 |
 | NDK | `ls "$ANDROID_HOME/ndk"` | 含 `28.2.13676358` |
-| Tauri CLI | `cd crates/desktop && pnpm tauri --version` | 2.x |
+| Tauri CLI | `cd apps/desktop && pnpm tauri --version` | 2.x |
 
 ## 8. 环境变量速查
 
@@ -408,7 +408,7 @@ pnpm dev
 ## 9. IDE 建议
 
 - **VS Code**：`rust-analyzer`、Tauri、Even Better TOML；前端直接用项目自带的 TypeScript 配置。
-- **Android Studio**：以 Gradle 项目方式打开 `android/`，用于 Kotlin/Compose 开发、模拟器与
+- **Android Studio**：以 Gradle 项目方式打开 `apps/android/`，用于 Kotlin/Compose 开发、模拟器与
   SDK/NDK 管理。
 - 提交前建议执行：
 
@@ -443,7 +443,7 @@ cargo clippy --workspace --all-targets
 
 8. **Gradle 报 JDK 不兼容 / 守护进程 JVM 下载失败**
    在 Android Studio 中设置 Gradle JDK；离线时预装 JDK 25 或修改
-   `android/gradle/gradle-daemon-jvm.properties`。
+   `apps/android/gradle/gradle-daemon-jvm.properties`。
 
 9. **`adb: device unauthorized`**
    在手机上确认 USB 调试授权弹窗；必要时 `adb kill-server && adb start-server` 后重试。

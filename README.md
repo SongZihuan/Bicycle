@@ -151,7 +151,7 @@ curl http://127.0.0.1:8443/control/pairing \
 ### 2. 运行 PC 控制台
 
 ```powershell
-cd crates/desktop
+cd apps/desktop
 npm install
 npm run tauri dev        # Tauri 窗口 + Vite HMR
 ```
@@ -165,10 +165,10 @@ npm run tauri dev        # Tauri 窗口 + Vite HMR
 
 ```powershell
 # 只编译 Kotlin/Compose（不构建 Rust .so，UI 迭代最快）
-gradlew.bat -p android :app:assembleDebug -PskipRust=true
+gradlew.bat -p apps/android :app:assembleDebug -PskipRust=true
 
 # 完整 APK（默认 arm64-v8a）
-gradlew.bat -p android :app:assembleDebug
+gradlew.bat -p apps/android :app:assembleDebug
 ```
 
 ### 4. 配对手机
@@ -327,6 +327,9 @@ curl http://127.0.0.1:8443/v1/conversations/<conversation_id>/items \
 
 ```
 bicycle/
+├── apps/
+│   ├── desktop/           # Tauri 桌面端（src-tauri + React 前端 src/）
+│   └── android/           # Gradle 工程：Compose UI、前台服务、通知、权限、NSD
 ├── crates/
 │   ├── protocol/          # protobuf、OpenAI/Anthropic wire 类型、TLS 与配对协议
 │   ├── llm/               # 独立 LLM/agent core（lib）+ bicycle-llm（bin）
@@ -343,9 +346,7 @@ bicycle/
 │   ├── worker-core/       # 手机端 Rust：同步、存储、状态机、队列、KV
 │   ├── worker-llama/      # LlamaEngine：llama.cpp 的 Engine 实现
 │   ├── worker-android/    # Android JNI 桥
-│   ├── llama-sys/         # llama.cpp / GGUF 原始 FFI 绑定
-│   └── desktop/           # Tauri 桌面端（src-tauri + React 前端 src/）
-├── android/               # Gradle 工程：Compose UI、前台服务、通知、权限、NSD
+│   └── llama-sys/         # llama.cpp / GGUF 原始 FFI 绑定
 ├── docs/                  # 架构、协议、API、Android App 等文档
 ├── examples/              # 配置与调用示例
 └── third_party/llama.cpp   # 固定的 llama.cpp（未提交，见 docs/llama-cpp.md）

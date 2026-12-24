@@ -610,13 +610,14 @@ crates/router/src/
 
 ```
 Bicycle/
+├── apps/
+│   ├── desktop/           # 前端（后续）
+│   └── android/           # 前台服务、AIDL、:llm 进程（后续）
 ├── crates/
 │   ├── protocol/          # proto + 共享类型 + 状态机（已有）
 │   ├── router/            # PC 控制面（已有，新增 worker_link、session）
 │   ├── worker-core/       # 平台无关 worker 逻辑（已有，新增 session/runner/engine/sync）
-│   ├── llama-sys/         # llama.cpp FFI（后续）
-│   └── tauri-ui/          # 前端（后续）
-├── android/               # 前台服务、AIDL、:llm 进程（后续）
+│   └── llama-sys/         # llama.cpp FFI（后续）
 ├── docs/
 │   ├── architecture.md    # 总体架构（已有）
 │   └── worker-protocol.md # 本文档
