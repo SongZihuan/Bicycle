@@ -111,8 +111,8 @@ if (keystorePropertiesFile.exists()) {
 }
 
 // Version info shown in the packaged APK name:
-// Bicycle-Worker-v0.1.0-<git hash>-arm64-v8a-release.apk
-val appVersionName = "0.1.0"
+// Bicycle-Worker-v0.2.0-<git hash>-arm64-v8a-release.apk
+val appVersionName = "0.2.0"
 // providers.exec keeps the git lookup off the configuration-time process API
 // (deprecated in Gradle 9, an error in Gradle 11).
 val gitHash: String = runCatching {
@@ -132,7 +132,7 @@ android {
         applicationId = "dev.bicycle.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
+        versionCode = 2
         versionName = appVersionName
         // Shown on the settings page so a tester can tell builds apart.
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
@@ -177,7 +177,7 @@ android {
 }
 
 // Self-describing APK names: app, version, commit and ABI, e.g.
-// Bicycle-Worker-v0.1.0-39619f8-arm64-v8a-release.apk
+// Bicycle-Worker-v0.2.0-39619f8-arm64-v8a-release.apk
 androidComponents {
     onVariants(selector().all()) { variant ->
         variant.outputs.forEach { output ->
