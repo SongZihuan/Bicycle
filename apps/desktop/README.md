@@ -6,7 +6,7 @@ PC 端桌面客户端：Tauri 2 外壳 + React/TypeScript 前端。应用进程�
 ## 目录结构
 
 ```
-crates/desktop/
+apps/desktop/
 ├── index.html            # Vite 入口
 ├── package.json
 ├── vite.config.ts
@@ -23,7 +23,7 @@ crates/desktop/
 需要 Node（建议 nvm）与 Rust 工具链。
 
 ```powershell
-cd crates/desktop
+cd apps/desktop
 npm install
 npm run tauri dev       # Vite HMR + Tauri 窗口
 ```

@@ -16,7 +16,7 @@ plugins {
 // -PskipRust=true to build a Kotlin-only APK.
 // ---------------------------------------------------------------------------
 
-val repoRoot: File = rootProject.projectDir.parentFile
+val repoRoot: File = rootProject.projectDir.parentFile.parentFile
 
 val rustAbis: List<String> = (project.findProperty("rustAbis") as String?)
     ?.split(',')
@@ -103,7 +103,7 @@ tasks.named("preBuild") {
 
 // ---------------------------------------------------------------------------
 
-// Release signing: android/keystore.properties (gitignored) points at the JKS.
+// Release signing: apps/android/keystore.properties (gitignored) points at the JKS.
 val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("keystore.properties")
 if (keystorePropertiesFile.exists()) {

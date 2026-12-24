@@ -10,12 +10,12 @@ Thumbs.db
 # Vendored llama.cpp checkout (pinned v1.2.0, cloned on demand).
 third_party/llama.cpp/
 # Android build outputs.
-android/.gradle/
-android/build/
-android/app/build/
-android/local.properties
+apps/android/.gradle/
+apps/android/build/
+apps/android/app/build/
+apps/android/local.properties
 # Release signing material: never commit the keystore or its passwords.
-android/keystore/
-android/keystore.properties
+apps/android/keystore/
+apps/android/keystore.properties
 docs/agent-crate-extraction.md
 AGENTS.md

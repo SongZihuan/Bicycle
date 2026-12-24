@@ -6,7 +6,7 @@ worker session (`crates/worker-android`) and keeps it alive in the background.
 ## Layout
 
 ```
-android/
+apps/android/
 ├── app/src/main/java/dev/bicycle/app/
 │   ├── MainActivity.kt    # pairing + start/stop UI
 │   ├── WorkerService.kt   # foreground service (specialUse | dataSync)
@@ -103,11 +103,11 @@ Gradle (wrapper not committed; use Android Studio's Gradle or a local one):
 
 ```powershell
 # phone (default)
-gradle -p android :app:assembleDebug
+gradle -p apps/android :app:assembleDebug
 # emulator (x86_64)
-gradle -p android :app:assembleDebug -PrustAbis=x86_64
+gradle -p apps/android :app:assembleDebug -PrustAbis=x86_64
 # Kotlin only, no Rust (fast UI iteration)
-gradle -p android :app:assembleDebug -PskipRust=true
+gradle -p apps/android :app:assembleDebug -PskipRust=true
 ```
 
 `app/build.gradle.kts` passes the NDK linkers (`CC_*`, `AR_*`,
@@ -116,5 +116,5 @@ gradle -p android :app:assembleDebug -PskipRust=true
 ## Install
 
 ```powershell
-adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
 ```

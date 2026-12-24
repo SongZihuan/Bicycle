@@ -1,7 +1,7 @@
 //! Platform-independent phone worker logic.
 //!
 //! Everything here runs and is tested on the desktop; Android-specific
-//! pieces (foreground service, JNI, `:llm` process) live in `android/` and
+//! pieces (foreground service, JNI, `:llm` process) live in `apps/android/` and
 //! a thin platform crate.
 
 pub mod engine;

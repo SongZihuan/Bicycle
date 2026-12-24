@@ -1,7 +1,7 @@
 # Android App 设计（页面与交互）
 
 > 日期：2026-12-21
-> 范围：`android/` Gradle 工程里的 UI 层（Kotlin + Compose）
+> 范围：`apps/android/` Gradle 工程里的 UI 层（Kotlin + Compose）
 
 ## 1. 结构决策：单 Activity + Compose
 
@@ -102,7 +102,7 @@ Compose 页面 ── collectAsStateWithLifecycle() ── 自动重组
 
 ## 4. 依赖
 
-版本集中在 `android/gradle/libs.versions.toml`：
+版本集中在 `apps/android/gradle/libs.versions.toml`：
 
 | 依赖 | 用途 |
 |---|---|
@@ -119,7 +119,7 @@ Compose 页面 ── collectAsStateWithLifecycle() ── 自动重组
 ## 5. 目录
 
 ```
-android/app/src/main/java/dev/bicycle/app/
+apps/android/app/src/main/java/dev/bicycle/app/
 ├── MainActivity.kt          # 唯一的 UI Activity：setContent { BicycleApp() }
 ├── NativeWorker.kt          # JNI 入口（包名是 Rust 符号名的一部分，不能移动）
 ├── NativeEngine.kt          # JNI 入口（:llm 进程的 llama.cpp）
@@ -172,16 +172,16 @@ android/app/src/main/java/dev/bicycle/app/
 依赖具体实现，只共享 `state/` 里的可观察状态。
 
 AIDL 契约（`ILlmService` / `ILlmCallback`）位于
-`android/app/src/main/aidl/dev/bicycle/app/worker/`，与 `worker/` 包一一对应。
+`apps/android/app/src/main/aidl/dev/bicycle/app/worker/`，与 `worker/` 包一一对应。
 
 ## 6. 构建
 
 ```powershell
 # 只编译 Kotlin/Compose（不构建 Rust .so，UI 迭代最快）
-gradlew.bat -p android :app:assembleDebug -PskipRust=true
+gradlew.bat -p apps/android :app:assembleDebug -PskipRust=true
 
 # 完整 APK（默认 arm64-v8a）
-gradlew.bat -p android :app:assembleDebug
+gradlew.bat -p apps/android :app:assembleDebug
 ```
 
 需要 JDK 17+（Android Studio 自带 JBR 即可）和 Android SDK 36。

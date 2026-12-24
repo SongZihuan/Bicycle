@@ -44,4 +44,4 @@
 npx tauri icon branding/bicycle-icon.svg
 ```
 
-生成结果会覆盖 `crates/desktop/src-tauri/icons/` 下的 PNG / ICO / ICNS。
+生成结果会覆盖 `apps/desktop/src-tauri/icons/` 下的 PNG / ICO / ICNS。

@@ -10,9 +10,9 @@ members = [
     "crates/worker-android",
     "crates/llama-sys",
     # "crates/llama-server-sys",
-    "crates/desktop/src-tauri",
+    "apps/desktop/src-tauri",
 ]
-default-members=["crates/desktop/src-tauri"]
+default-members=["apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
