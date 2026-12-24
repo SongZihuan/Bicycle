@@ -1,7 +1,7 @@
 # 私有知识库助手（KB Assistant）
 
 > 状态：MVP 已在路由端落地（入库 / 检索 / 带引用的回答）；工具调用、桌面 UI 与评测为下一步。
-> 相关代码：`crates/router/src/kb.rs`、`crates/router/src/kb_api.rs`、`crates/router/tests/kb_e2e.rs`、`examples/kb_assistant.py`。
+> 相关代码：独立 crate `crates/kb`（`bicycle-kb`：chunk / store / service），路由 HTTP 适配层 `crates/router/src/api/control/kb.rs`、`crates/router/src/api/v1/kb.rs`，模型宿主桥 `crates/router/src/inference/kb.rs`，测试 `crates/router/tests/kb_e2e.rs`。
 
 ## 1. 定位
 
@@ -20,10 +20,12 @@
 ```
 文档入库 → 检索 → 带引用的回答 → 调用工具（读写文件、查询工单）
    |          |          |                    |
- 手机嵌入   手机嵌入   手机生成           路由端执行/沙箱
+ PC 本地嵌入 PC 本地嵌入  手机/云端生成     路由端执行/沙箱
 ```
 
-- **入库**：文档在路由端切块，交给运行嵌入模型的 worker（手机或 PC）计算向量，落库。
+- **自动选模型**：创建集合时 `embedding_model` 省略、留空或填 `"auto"`，自动绑定路由端固定默认嵌入模型（默认 `bge-m3-q4_k_m`）。绑定结果写入 `kb_collections.embedding_model` 后不再改变；PC 原生 `/embeddings`、`/rerank` 未指定 `model` 时也使用同一默认模型，不会随某个 worker 当前加载的模型漂移。
+- **本地嵌入模型启动**：`kb.local_embedding = true`（默认）时，路由器在 PC 回环地址启动一个专用嵌入 worker（复用同一套 gRPC 会话协议与 `LlamaEngine`），只上报仓库中已下载的嵌入模型，不上报聊天模型——因此聊天请求不会调度到它、也不会把它加载的嵌入模型挤掉。模型未下载且 `kb.auto_download_embedding_model = true` 时自动后台下载，完成后 2 秒内自动上线；下载完成或路由器启动后会预热加载默认模型。
+- **入库**：文档在路由端按段落与中文句读（`。！？；` 等）切分成长度不超过 800 字、重叠 120 字的块，优先交给本地嵌入节点计算向量，向量条数与维度一致校验通过后才原子写入向量库。
 - **问答**：问题同样嵌入，按余弦相似度取 top-k，拼进带编号的参考资料，由 worker 生成回答。
 - **引用**：回答中的 `[n]` 对应 `citations[n-1]`，前端可展开原文。
 - **工具**（路线图）：回答之后或过程中调用 `read_file` / `write_file` / `query_tickets`，由路由端执行并审计。
@@ -48,7 +50,7 @@
 
 要点：
 
-- 复用 `POST /v1/embeddings` 同一条 worker 调度路径（`dispatch_embed`），不新增运行时；
+- 复用 `POST /v1/embeddings` 同一条 worker 调度路径（`dispatch_embed_on` 支持优先本地嵌入节点，本地忙/离线时回退其它 worker），不新增协议；
 - 文档和问题都只在局域网内传输；
 - 向量存 SQLite（`kb.db`），与聊天记录（`sessions.db`）分开，便于单独备份/清理。
 
@@ -68,7 +70,16 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET/POST | `/control/kb/collections` | 列出 / 创建集合（`name`, `embedding_model`） |
+| GET/POST | `/control/kb/collections` | 列出 / 创建集合（`name` 必填；`embedding_model` 可省略 / `""` / `"auto"` 自动选默认嵌入模型） |
+
+默认嵌入模型与本地嵌入节点配置（`~/.bicycle/config.toml`）：
+
+```toml
+[kb]
+embedding_model = "bge-m3-q4_k_m"      # 短期内固定默认向量模型
+auto_download_embedding_model = true
+local_embedding = true
+```
 | DELETE | `/control/kb/collections/{id}` | 删除集合及其文档、切块 |
 | GET/POST | `/control/kb/collections/{id}/documents` | 列出 / 入库文档（`name`, `content`） |
 | POST | `/control/kb/collections/{id}/search` | 只做检索（`query`, `top_k`），用于 UI 预览与调参 |
@@ -124,9 +135,11 @@
 - `/v1` 与 `/control` 按设计是明文 HTTP，生产部署需反向代理加 TLS；
 - 桌面端已有知识库页面（集合管理、文档入库 / 删除、检索预览、文件选择），带引用的问答在聊天页；命令行示例仍是 `examples/kb_assistant.py`。
 
-## 7. 下一步：工具调用与 Agent 循环
+## 7. 工具调用与 Agent 循环
 
-工具是"助手"变成"agent"的分界线。worker 协议已支持 GBNF（`GenerateRequest.grammar_gbnf`），因此可以完全在路由端实现约束式工具调用：
+> 现状：router 已不再在服务端执行工具，只把模型输出转换成 OpenAI / Anthropic 的 tool 调用；执行循环在独立的 [`bicycle-llm`](../crates/llm) crate，见 [llm-agent.md](llm-agent.md)。
+
+工具是"助手"变成"agent"的分界线。worker 协议支持 GBNF（`GenerateRequest.grammar_gbnf`），因此可以用约束式信封表达工具调用：
 
 1. 把工具 schema 转成 GBNF，约束模型输出
    `{"tool": "query_tickets", "arguments": {"status": "open"}}`；
@@ -138,7 +151,7 @@
 
 | 工具 | 用途 | 权限 |
 |---|---|---|
-| `read_file` | 读取工作区内的文档（可按会话选目录） | 只读，限于工作区或 `[agent] workspace_roots` 授权目录 |
+| `read_file` | 读取工作区内的文档（可按会话选目录） | 只读，限于工作区或已授权的外部目录（`[agent] workspace_roots` 或会话页 `+` 添加） |
 | `write_file` | 生成报告 / 导出回答 | 写入单独的输出目录 |
 | `query_tickets` | 查询工单系统（先用 SQLite 模拟） | 只读 |
 
@@ -148,9 +161,8 @@
 
 - 支持面：`/v1/chat/completions` 与 `/v1/kb/query`；具体模型 id 原样透传，不受影响；
 - 配置：`[routing] enabled / classifier_model / default_model / rules`，规则可带 `device` 指定优先节点（不可用时自动回退到正常调度），见 `examples/config.toml`；
-- 工具级联：配置 `tool_selector_model`（留空复用 `classifier_model`）后，`auto_execute_tools` 请求先由 SLM 选第一个工具并执行，执行模型带着工具结果写答案；选择失败时回退到原来的 agent loop；
 - 对比：`kb_eval --route` 用同一评测集跑路由版本，报告记录每个用例实际使用的模型与 token 数，可直接和不带 `--route` 的直出结果比较质量 / 延迟 / 成本；
-- 尚未做：多轮级联（目前只预选第一个工具）、按数据并行度动态重排节点。
+- 尚未做：按数据并行度动态重排节点。
 
 ## 8. 评测集（`evals/kb`）
 

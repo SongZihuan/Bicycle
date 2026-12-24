@@ -12,16 +12,17 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use bicycle_router::{
+    api::build_router,
     config::RouterConfig,
-    control::api_keys::{ApiKeyStore, SCOPE_CONVERSATIONS, SCOPE_INFERENCE},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::ConnectionManager,
+    control::access::api_keys::{ApiKeyStore, SCOPE_CONVERSATIONS, SCOPE_INFERENCE},
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::ConnectionManager,
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -58,13 +59,7 @@ async fn state(dir: &Path) -> AppState {
         pairing: Arc::new(PairingManager::load_or_create(dir, "Test-PC").unwrap()),
         api_keys: Arc::new(ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
+        kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     }

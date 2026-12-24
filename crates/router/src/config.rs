@@ -1,9 +1,6 @@
 //! Router configuration, stored at `~/.bicycle/config.toml`.
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use bicycle_protocol::state::BusyPolicy;
 use serde::{Deserialize, Serialize};
@@ -54,6 +51,8 @@ pub struct RouterConfig {
     pub pairing: PairingConfig,
     /// Run this PC itself as a worker (local llama.cpp inference).
     pub local_worker: LocalWorkerConfig,
+    /// Knowledge-base embedding model and local embedding node settings.
+    pub kb: KbConfig,
     /// Enable mDNS discovery (requires network support).
     pub mdns: bool,
     /// Enable the UDP broadcast fallback for networks that filter mDNS.
@@ -67,8 +66,10 @@ pub struct RouterConfig {
     pub agent: AgentConfig,
     /// Small-model task routing (`"model": "auto"`).
     pub routing: RoutingConfig,
-    /// External MCP tool servers.
-    pub mcp: McpConfig,
+    /// External OpenAI / Anthropic compatible upstream providers. Models they
+    /// serve are relayed over HTTP when local workers do not handle them (or
+    /// immediately when the upstream sets `prefer = true`).
+    pub upstreams: Vec<UpstreamProvider>,
     pub log: LogConfig,
 }
 
@@ -142,6 +143,36 @@ impl Default for PairingConfig {
     }
 }
 
+/// Knowledge-base embedding settings.
+///
+/// Short-term development standardizes on one strong multilingual model
+/// (`bge-m3-q4_k_m`). Once a collection is created its model is persisted in
+/// `kb_collections.embedding_model` and never switched behind the user's back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KbConfig {
+    /// Default embedding model id when a collection omits `embedding_model` or
+    /// passes `"auto"`. Also warmed up on the local embedding node at startup.
+    pub embedding_model: String,
+    /// Automatically download the default embedding model in the background
+    /// when it is missing from the local repository.
+    pub auto_download_embedding_model: bool,
+    /// Run a dedicated local (PC loopback) worker for embeddings so KB
+    /// ingestion and retrieval work without a phone and without competing for
+    /// chat model memory on phone workers.
+    pub local_embedding: bool,
+}
+
+impl Default for KbConfig {
+    fn default() -> Self {
+        Self {
+            embedding_model: bicycle_protocol::manifest::DEFAULT_EMBEDDING_MODEL_ID.into(),
+            auto_download_embedding_model: true,
+            local_embedding: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalWorkerConfig {
@@ -151,7 +182,9 @@ pub struct LocalWorkerConfig {
     pub device_id: String,
     /// Display name; empty uses `<router_name> (PC)`.
     pub name: String,
-    /// Layers offloaded to the GPU backend.
+    /// Layers offloaded to the GPU backend. `<0` (default) = auto (all layers
+    /// when a GPU backend such as Metal is available), `0` = CPU only, `>0` =
+    /// exact layer count.
     pub n_gpu_layers: i32,
     /// Safety bound for the worker's model store, GiB.
     pub quota_gb: u64,
@@ -163,7 +196,7 @@ impl Default for LocalWorkerConfig {
             enabled: true,
             device_id: "pc-local".into(),
             name: String::new(),
-            n_gpu_layers: 0,
+            n_gpu_layers: -1,
             quota_gb: 200,
         }
     }
@@ -219,62 +252,45 @@ impl Default for RouterConfig {
             worker: WorkerDefaults::default(),
             pairing: PairingConfig::default(),
             local_worker: LocalWorkerConfig::default(),
+            kb: KbConfig::default(),
             mdns: true,
             udp_discovery: true,
             auth_token: None,
             api: ApiConfig::default(),
             agent: AgentConfig::default(),
             routing: RoutingConfig::default(),
-            mcp: McpConfig::default(),
+            upstreams: Vec::new(),
             log: LogConfig::default(),
             data_dir,
         }
     }
 }
 
-/// Router-side agent loop and tool permissions.
+/// Router workspace configuration for the console and embedded agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
-    /// Tools router-side execution may run; empty means every registered
-    /// tool. Accepts exact names (`read_file`, `mcp__fs__read`) or `"*"`.
-    pub allowed_tools: Vec<String>,
-    /// Tools always refused, even when allowed above. `"*"` refuses all.
-    pub denied_tools: Vec<String>,
-    /// Tool rounds per request before the last call is handed back.
-    pub max_tool_rounds: usize,
     /// Extra directories a session may use as its workspace, besides
     /// `<data_dir>/workspace`. Absolute paths; the desktop console lists them
     /// in its workspace selector.
     pub workspace_roots: Vec<PathBuf>,
+    /// Max automatic retries per model call on transient failures (network,
+    /// timeout, 429/5xx). Default 3 (up to 4 attempts total).
+    pub max_retries: usize,
+    /// First retry backoff in milliseconds (doubles per retry).
+    pub retry_base_delay_ms: u64,
+    /// Backoff ceiling in milliseconds.
+    pub retry_max_delay_ms: u64,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            allowed_tools: Vec::new(),
-            denied_tools: Vec::new(),
-            max_tool_rounds: 4,
             workspace_roots: Vec::new(),
+            max_retries: 3,
+            retry_base_delay_ms: 1000,
+            retry_max_delay_ms: 8000,
         }
-    }
-}
-
-impl AgentConfig {
-    /// Whether router-side execution may run `tool`.
-    pub fn permits(&self, tool: &str) -> bool {
-        if self
-            .denied_tools
-            .iter()
-            .any(|denied| denied == "*" || denied == tool)
-        {
-            return false;
-        }
-        self.allowed_tools.is_empty()
-            || self
-                .allowed_tools
-                .iter()
-                .any(|allowed| allowed == "*" || allowed == tool)
     }
 }
 
@@ -306,18 +322,20 @@ pub struct RoutingConfig {
     pub classifier_max_tokens: u32,
     /// Deadline for the classifier, seconds.
     pub classifier_timeout_secs: u64,
-    /// Small model that picks the first tool for `auto_execute_tools`.
-    /// Empty falls back to `classifier_model`; when both are empty the
-    /// executor model decides (no cascade).
-    pub tool_selector_model: String,
-    /// Token budget for one tool-selection envelope.
-    pub tool_selector_max_tokens: u32,
-    /// Deadline for tool selection, seconds.
-    pub tool_selector_timeout_secs: u64,
     /// Model used when no rule matches the intent. Empty = the request fails.
     pub default_model: String,
     /// Intent → model rules; the first matching rule wins.
     pub rules: Vec<RoutingRule>,
+    /// Small model that attempts requests first in SLM cascade mode.
+    /// Together with `escalation_model` this implements
+    /// `路由器 → SLM 执行 → 验证器 → 失败则升级 LLM`: `"auto"` sessions (and
+    /// sessions explicitly using this SLM) run on `slm_model` first instead of
+    /// being statically assigned straight to a large model. Empty = disabled.
+    pub slm_model: String,
+    /// Stronger LLM that takes over when the verifier rejects the SLM's result
+    /// (broken envelope, repeated tool loop, persistent tool errors, empty or
+    /// placeholder answer). Must also be non-empty for `slm_model` cascade.
+    pub escalation_model: String,
 }
 
 impl Default for RoutingConfig {
@@ -327,12 +345,22 @@ impl Default for RoutingConfig {
             classifier_model: String::new(),
             classifier_max_tokens: 8,
             classifier_timeout_secs: 5,
-            tool_selector_model: String::new(),
-            tool_selector_max_tokens: 256,
-            tool_selector_timeout_secs: 20,
             default_model: String::new(),
             rules: Vec::new(),
+            slm_model: String::new(),
+            escalation_model: String::new(),
         }
+    }
+}
+
+impl RoutingConfig {
+    /// True when both `slm_model` and a distinct `escalation_model` are set.
+    /// Cascade is enabled by these two explicit model settings alone (it does
+    /// not require `enabled = true`, which governs intent-rule routing).
+    pub fn cascade_enabled(&self) -> bool {
+        !self.slm_model.trim().is_empty()
+            && !self.escalation_model.trim().is_empty()
+            && self.slm_model.trim() != self.escalation_model.trim()
     }
 }
 
@@ -350,40 +378,106 @@ pub struct RoutingRule {
     pub device: Option<String>,
 }
 
-/// External MCP tool servers, keyed by name in `config.toml`.
+/// Upstream wire protocol spoken by an external model provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamKind {
+    /// OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`).
+    #[default]
+    OpenAi,
+    /// Anthropic-compatible (`/v1/messages`, `/v1/messages/count_tokens`).
+    Anthropic,
+}
+
+/// One external OpenAI- or Anthropic-compatible model endpoint.
 ///
 /// ```toml
-/// [mcp.servers.filesystem]
-/// command = "npx"
-/// args = ["-y", "@modelcontextprotocol/server-filesystem", "/data/docs"]
+/// [[upstreams]]
+/// name = "openai"
+/// kind = "openai"
+/// base_url = "https://api.openai.com/v1"
+/// api_key_env = "OPENAI_API_KEY"
+/// models = ["gpt-4o-mini"]
+/// # prefer = true            # use upstream even for same-id local repo models
+/// # model_map = { "my-alias" = "gpt-4o-mini" }
+/// # ["*"] in `models` catches models no other route or worker claims.
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct McpConfig {
-    pub servers: BTreeMap<String, McpServerConfig>,
-}
-
-/// One stdio MCP server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct McpServerConfig {
-    /// Executable to spawn; empty disables the entry.
-    pub command: String,
-    pub args: Vec<String>,
-    /// Extra environment variables for the child process.
-    pub env: BTreeMap<String, String>,
-    /// Working directory of the child process.
-    pub cwd: Option<PathBuf>,
+pub struct UpstreamProvider {
+    /// Label reported as `owned_by` in `/v1/models` and used in logs.
+    pub name: String,
+    /// Wire protocol of this endpoint (`openai` or `anthropic`).
+    pub kind: UpstreamKind,
+    /// Base URL, with or without a trailing `/v1`.
+    pub base_url: String,
+    /// Literal API key sent upstream (`Authorization: Bearer` for OpenAI,
+    /// `x-api-key` for Anthropic).
+    pub api_key: Option<String>,
+    /// Environment variable read for the API key (used when `api_key` is unset).
+    pub api_key_env: Option<String>,
+    /// Public model ids routed here. `"*"` matches any model not matched exactly.
+    pub models: Vec<String>,
+    /// Optional public-name → upstream-model-id alias table.
+    pub model_map: std::collections::BTreeMap<String, String>,
+    /// Route listed models here even if the local repository has the same id.
+    pub prefer: bool,
+    /// Max seconds to wait for upstream response headers (time-to-first-byte).
+    pub timeout_secs: u64,
 }
 
-impl Default for McpServerConfig {
+impl Default for UpstreamProvider {
     fn default() -> Self {
         Self {
-            command: String::new(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: None,
+            name: String::new(),
+            kind: UpstreamKind::default(),
+            base_url: String::new(),
+            api_key: None,
+            api_key_env: None,
+            models: Vec::new(),
+            model_map: std::collections::BTreeMap::new(),
+            prefer: false,
+            timeout_secs: 300,
         }
+    }
+}
+
+impl UpstreamProvider {
+    /// Exact (non-wildcard) match: listed in `models` or a key of `model_map`.
+    pub fn serves_exact(&self, model: &str) -> bool {
+        self.models.iter().any(|entry| entry == model) || self.model_map.contains_key(model)
+    }
+
+    /// Whether this upstream can serve `model` (including `"*"` catch-all).
+    pub fn serves(&self, model: &str) -> bool {
+        self.serves_exact(model) || self.models.iter().any(|entry| entry == "*")
+    }
+
+    /// Model id to send to the upstream (`model_map` alias, else `model` itself).
+    pub fn upstream_model(&self, model: &str) -> String {
+        self.model_map
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| model.to_owned())
+    }
+
+    /// Resolved API key: literal `api_key` first, then `api_key_env`.
+    pub fn api_key(&self) -> Option<String> {
+        if let Some(key) = self
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            return Some(key.to_owned());
+        }
+        let env_name = self.api_key_env.as_deref()?.trim();
+        if env_name.is_empty() {
+            return None;
+        }
+        std::env::var(env_name)
+            .ok()
+            .filter(|key| !key.trim().is_empty())
     }
 }
 
@@ -481,46 +575,13 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bicycle_protocol::state::BusyPolicy;
 
     #[test]
     fn defaults_roundtrip_through_toml() {
         let config = RouterConfig::default();
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<RouterConfig>(&text).unwrap(), config);
-    }
-
-    #[test]
-    fn agent_tool_permissions() {
-        let mut policy = AgentConfig::default();
-        assert!(policy.permits("read_file"), "empty allowlist allows all");
-
-        policy.allowed_tools = vec!["read_file".into()];
-        assert!(policy.permits("read_file"));
-        assert!(!policy.permits("write_file"));
-
-        policy.denied_tools = vec!["read_file".into()];
-        assert!(!policy.permits("read_file"), "deny wins over allow");
-
-        policy.allowed_tools = vec!["*".into()];
-        policy.denied_tools = vec!["*".into()];
-        assert!(!policy.permits("anything"));
-    }
-
-    #[test]
-    fn mcp_servers_are_parsed() {
-        let config: RouterConfig = toml::from_str(
-            r#"
-            [mcp.servers.filesystem]
-            command = "npx"
-            args = ["-y", "server-filesystem", "/data"]
-            env = { NODE_NO_WARNINGS = "1" }
-            "#,
-        )
-        .unwrap();
-        let server = &config.mcp.servers["filesystem"];
-        assert_eq!(server.command, "npx");
-        assert_eq!(server.args.len(), 3);
-        assert_eq!(server.env["NODE_NO_WARNINGS"], "1");
     }
 
     #[test]
@@ -536,6 +597,22 @@ mod tests {
         assert_eq!(config.api.default_max_tokens, 4096);
         assert_eq!(config.api.sampling.top_k, 40);
         assert_eq!(config.advertise_host, None);
+        assert_eq!(
+            config.kb.embedding_model,
+            bicycle_protocol::manifest::DEFAULT_EMBEDDING_MODEL_ID
+        );
+        assert!(config.kb.auto_download_embedding_model);
+        assert!(config.kb.local_embedding);
+    }
+
+    #[test]
+    fn kb_section_overrides_only_specified_fields() {
+        let config: RouterConfig = toml::from_str("[kb]\nlocal_embedding = false\n").unwrap();
+        assert!(!config.kb.local_embedding);
+        assert_eq!(
+            config.kb.embedding_model,
+            bicycle_protocol::manifest::DEFAULT_EMBEDDING_MODEL_ID
+        );
     }
 
     #[test]

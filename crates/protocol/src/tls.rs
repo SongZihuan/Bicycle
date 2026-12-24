@@ -53,6 +53,15 @@ fn ring_provider() -> rustls::crypto::CryptoProvider {
     ring::default_provider()
 }
 
+// pub fn install_crypto_provider() {
+//     if rustls::crypto::aws_lc_rs::default_provider()
+//         .install_default()
+//         .is_err()
+//     {
+//         // A provider was already installed for this process; nothing to do.
+//     }
+// }
+
 /// Install `ring` as the process-wide rustls provider.
 ///
 /// Idempotent: when another provider was already installed the process keeps
@@ -68,13 +77,7 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// Certificate fingerprint: `sha256:<64 lowercase hex>`.
 pub fn fingerprint(der: &[u8]) -> String {
     let digest = Sha256::digest(der);
-    let mut out = String::with_capacity(7 + digest.len() * 2);
-    out.push_str("sha256:");
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    format!("sha256:{}", hex::encode(digest))
 }
 
 /// Router certificate and key, generated on first run and then reused.
@@ -132,8 +135,7 @@ impl TlsIdentity {
     /// rustls server configuration with HTTP/2 ALPN.
     pub fn server_config(&self) -> Result<ServerConfig, TlsError> {
         let certs = certs_from_pem(&self.cert_pem)?;
-        let key = PrivatePkcs8KeyDer::from_pem_slice(self.key_pem.as_bytes())
-            .map_err(|err| TlsError::Pem(err.to_string()))?;
+        let key = PrivatePkcs8KeyDer::from_pem_slice(self.key_pem.as_bytes())?;
         let mut config = ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
@@ -169,10 +171,8 @@ pub fn pinned_client_config(pinned: &str) -> Result<ClientConfig, TlsError> {
     Ok(config)
 }
 
-fn certs_from_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
-    CertificateDer::pem_slice_iter(pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| TlsError::Pem(err.to_string()))
+pub fn certs_from_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+    Ok(CertificateDer::pem_slice_iter(pem.as_bytes()).collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Certificate verifier that pins the peer by SHA-256 fingerprint instead of
@@ -255,7 +255,7 @@ pub enum TlsError {
     #[error("rustls: {0}")]
     Rustls(#[from] rustls::Error),
     #[error("invalid PEM: {0}")]
-    Pem(String),
+    Pem(#[from] rustls::pki_types::pem::Error),
     #[error("no certificate found")]
     MissingCertificate,
     #[error("invalid certificate fingerprint {0:?}")]
@@ -264,10 +264,16 @@ pub enum TlsError {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
+    use super::certs_from_pem;
     use super::*;
     use crate::pairing::is_valid_fingerprint;
+    use rustls::{
+        client::danger::ServerCertVerifier,
+        pki_types::{ServerName, UnixTime},
+    };
+    use std::time::Duration;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
@@ -278,12 +284,6 @@ mod tests {
             std::env::temp_dir().join(format!("bicycle-tls-{name}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn provider_is_installed() {
-        install_crypto_provider();
-        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
     #[test]

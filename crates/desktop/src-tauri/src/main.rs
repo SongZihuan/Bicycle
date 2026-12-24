@@ -3,11 +3,12 @@
 
 use bicycle_router::{
     config::{RouterConfig, default_config_path},
-    control::pairing::PairingManager,
+    control::access::pairing::PairingManager,
     logging, server,
 };
 use serde::Serialize;
 use tauri::Manager;
+use tauri_plugin_dialog::DialogExt;
 
 /// Access info handed to the webview: where the router API lives and the
 /// pairing token that guards `/control/*`.
@@ -33,8 +34,31 @@ fn router_access(state: tauri::State<'_, AccessInfo>) -> RouterAccess {
     }
 }
 
-fn main() {
+/// Open the native folder picker and return the chosen directory's absolute
+/// path (`None` when the user cancels). Runs on an async worker thread because
+/// `blocking_pick_folder` must not run on the main thread.
+#[tauri::command]
+async fn pick_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("选择工作目录")
+        .blocking_pick_folder();
+    Ok(match picked {
+        Some(file_path) => Some(
+            file_path
+                .into_path()
+                .map_err(|err| err.to_string())?
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        None => None,
+    })
+}
+
+fn main() -> tauri::Result<()> {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // The desktop app hosts the router in-process: one window, one
             // control plane. Phones dial the worker port of this same process.
@@ -51,12 +75,12 @@ fn main() {
 
             tauri::async_runtime::spawn(async move {
                 if let Err(err) = server::run(config).await {
-                    eprintln!("bicycle router stopped: {err:#}");
+                    tracing::error!("bicycle router stopped: {err:#}");
                 }
             });
+            
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![router_access])
+        .invoke_handler(tauri::generate_handler![router_access, pick_directory])
         .run(tauri::generate_context!())
-        .expect("error while running Bicycle");
 }

@@ -21,9 +21,9 @@ pub struct ChatTemplate {
 #[derive(Debug, thiserror::Error)]
 pub enum TemplateError {
     #[error("template: {0}")]
-    Compile(String),
+    Compile(#[source] minijinja::Error),
     #[error("render: {0}")]
-    Render(String),
+    Render(#[source] minijinja::Error),
 }
 
 impl ChatTemplate {
@@ -31,7 +31,7 @@ impl ChatTemplate {
         let mut env = Environment::new();
         env.set_undefined_behavior(UndefinedBehavior::Lenient);
         env.add_template_owned("chat", template.to_owned())
-            .map_err(|err| TemplateError::Compile(err.to_string()))?;
+            .map_err(TemplateError::Compile)?;
         Ok(Self { env })
     }
 
@@ -45,7 +45,7 @@ impl ChatTemplate {
         let template = self
             .env
             .get_template("chat")
-            .map_err(|err| TemplateError::Compile(err.to_string()))?;
+            .map_err(TemplateError::Compile)?;
         let messages: Vec<serde_json::Value> = messages
             .iter()
             .map(|message| {
@@ -63,13 +63,14 @@ impl ChatTemplate {
                 eos_token => eos_token,
                 add_generation_prompt => true,
             })
-            .map_err(|err| TemplateError::Render(err.to_string()))
+            .map_err(TemplateError::Render)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bicycle_protocol::v1::ChatMessage;
 
     fn messages() -> Vec<ChatMessage> {
         vec![

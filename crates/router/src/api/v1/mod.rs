@@ -27,7 +27,20 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         // Inference.
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/messages", post(anthropic::messages))
+        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         .route("/v1/responses", post(responses::responses))
+        .route(
+            "/v1/responses/{response_id}",
+            get(responses::retrieve_response).delete(responses::delete_response),
+        )
+        .route(
+            "/v1/responses/{response_id}/cancel",
+            post(responses::cancel_response),
+        )
+        .route(
+            "/v1/responses/{response_id}/input_items",
+            get(responses::list_response_input_items),
+        )
         .route("/v1/completions", post(completions::completions))
         .route("/v1/embeddings", post(embeddings::embeddings))
         // Knowledge base assistant: retrieval + cited answer.

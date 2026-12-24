@@ -19,6 +19,20 @@ export interface WorkerView {
   tokens_per_sec: number;
   backend: string;
   runtime_state: string;
+  /** Context size of the resident model (0 when unloaded). */
+  n_ctx: number;
+  /** Resolved inference parameters of the resident model, when reported. */
+  engine_params: {
+    n_ctx: number;
+    n_threads: number;
+    n_threads_batch: number;
+    kv_type: string;
+    load_mode: string;
+    n_gpu_layers: number;
+    n_batch: number;
+    n_ubatch: number;
+    auto_tune: boolean;
+  } | null;
   last_addr: string | null;
   /** The device is in the paired-device registry (rename/remove allowed). */
   paired: boolean;
@@ -28,11 +42,25 @@ export interface WorkerView {
   app_version: string | null;
   /** Model the phone runs by default (reported even while unloaded). */
   default_model: string | null;
+  /** Default sampling parameters reported proactively on connect. */
+  default_sampling: {
+    temperature: number;
+    top_p: number;
+    top_k: number;
+    repeat_penalty: number;
+    max_tokens: number;
+    /** 0 means a fresh random seed per request. */
+    seed: number;
+  } | null;
+  /** Router-side default sampling parameters for this device (edited on device page). */
+  sampling_overrides: GenerationSettings | null;
 }
 
 export interface ModelView {
   id: string;
   display_name: string;
+  /** Catalog model kind: chat/generation vs text embedding. */
+  model_type: "chat" | "embedding";
   family: string | null;
   quant: string | null;
   params_b: number | null;
@@ -74,7 +102,7 @@ export interface SourceProbeReport {
   results: SourceProbe[];
 }
 
-/** Optional per-turn sampling overrides; unset fields use the router defaults. */
+/** Optional per-turn sampling overrides; unset fields use the device's reported defaults. */
 export interface GenerationSettings {
   temperature?: number;
   top_p?: number;
@@ -179,9 +207,37 @@ export interface SessionSummary {
   model_id: string;
   /** Workspace subdirectory for `@` files and tools ("" = root). */
   workspace: string;
+  /** Agent profile of this session; `null` means the default profile. */
+  agent_id: string | null;
   created_at: number;
   updated_at: number;
   message_count: number;
+}
+
+/** A reusable agent profile: prompt, model preference, tool policy, budget. */
+export interface AgentProfile {
+  id: string;
+  name: string;
+  description: string;
+  system_prompt: string;
+  model_id: string | null;
+  allowed_tools: string[];
+  denied_tools: string[];
+  max_tool_rounds: number;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Partial profile body for create/update requests. */
+export interface AgentInput {
+  id?: string;
+  name?: string;
+  description?: string;
+  system_prompt?: string;
+  model_id?: string;
+  allowed_tools?: string[];
+  denied_tools?: string[];
+  max_tool_rounds?: number;
 }
 
 export interface SessionPage {
@@ -190,6 +246,15 @@ export interface SessionPage {
 }
 
 export type MessageStatus = "complete" | "partial" | "error";
+
+/** One step of an agent tool chain (live or persisted in `StoredMessage.tool_trace`). */
+export interface ToolTraceItem {
+  name: string;
+  arguments?: unknown;
+  /** `undefined` while the tool is still running. */
+  ok?: boolean;
+  output?: string;
+}
 
 /** One persisted message with the metadata of the turn that produced it. */
 export interface StoredMessage {
@@ -204,6 +269,8 @@ export interface StoredMessage {
   finish_reason: string | null;
   error: string | null;
   created_at: number;
+  /** JSON-encoded array of `ToolTraceItem`, `null` when no tools ran. */
+  tool_trace: string | null;
 }
 
 export interface MessagePage {
@@ -280,6 +347,30 @@ export type SessionStreamEvent =
       kv_reused: boolean;
     }
   | { type: "token"; text: string }
+  | {
+      type: "tool_call";
+      name: string;
+      arguments: unknown;
+    }
+  | {
+      type: "tool_result";
+      name: string;
+      ok: boolean;
+      output: string;
+    }
+  | {
+      type: "retrying";
+      retry: number;
+      max_retries: number;
+      delay_ms: number;
+      reason: string;
+    }
+  | {
+      type: "escalating";
+      from_model: string;
+      to_model: string;
+      reason: string;
+    }
   | {
       type: "finished";
       prompt_tokens: number;
@@ -376,4 +467,10 @@ export interface WorkspaceDir {
   value: string;
   label: string;
   group: string;
+}
+
+export interface WorkspaceBrowse {
+  parent: string;
+  directories: { path: string; name: string }[];
+  exact: string | null;
 }

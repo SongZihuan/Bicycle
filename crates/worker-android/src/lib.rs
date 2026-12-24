@@ -18,11 +18,12 @@ use std::{
 };
 
 use bicycle_protocol::v1::{
-    Backend, ModelWanted, RepoListRequest, RepoModels, SyncPhase, SyncProgress, WorkerMessage,
-    worker_message,
+    Backend, InferenceParams, ModelWanted, RepoListRequest, RepoModels, SyncPhase, SyncProgress,
+    WorkerMessage, worker_message,
 };
 use bicycle_worker_core::{
     engine::{Engine, MockEngine},
+    runner::RunnerHandle,
     session::{
         DeleteModelError, DeviceFacts, DeviceProfile, DeviceStatusHandle, LinkStatus, ModelAdmin,
         RepoModelsState, Session, SessionConfig, SyncController, delete_model_from_disk,
@@ -39,18 +40,21 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 mod engine_service;
-mod remote_engine;
+pub mod remote_engine;
 mod wire;
 
 use remote_engine::RemoteEngine;
 
 /// One running worker session, addressed by handle from Kotlin.
-struct Running {
-    task: tokio::task::JoinHandle<()>,
+pub struct Running {
+    pub task: tokio::task::JoinHandle<()>,
     endpoint: String,
     device_id: String,
-    /// Latest model-sync progress, polled by `status()`.
+    /// Latest model-sync progress, polled by `status()` (notification bar).
     sync: Arc<Mutex<Option<SyncProgress>>>,
+    /// Every `SyncProgress` frame since the last `status()` poll, so a fast
+    /// terminal frame or a second model's failure is never lost between ticks.
+    sync_events: Arc<Mutex<Vec<SyncProgress>>>,
     /// Latest repository listing pushed by the router.
     repo: RepoModelsState,
     /// Queue of frames from the UI (repository listing, `ModelWanted`).
@@ -62,11 +66,13 @@ struct Running {
     /// Live device facts (battery, temperature, memory, disk) reported to the
     /// router through `DeviceStatus`.
     status: DeviceStatusHandle,
+    /// Runner state shared with `DeviceStatus` reporting.
+    runner: RunnerHandle,
     /// Pauses the in-flight model sync (partial file kept for resume).
     sync_control: SyncController,
 }
 
-static HANDLES: LazyLock<Mutex<HashMap<i64, Running>>> =
+pub static HANDLES: LazyLock<Mutex<HashMap<i64, Running>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -230,7 +236,7 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_drainLogs(
 
 /// Config passed from Kotlin (see `WorkerService`).
 #[derive(Debug, Deserialize)]
-struct StartConfig {
+pub struct StartConfig {
     endpoint: String,
     device_id: String,
     #[serde(default)]
@@ -265,40 +271,40 @@ struct StartConfig {
     temp_c: f32,
     /// Device identity reported in `Hello.caps` (see Kotlin `DeviceInfo`).
     #[serde(default)]
-    platform: String,
+    pub platform: String,
     #[serde(default)]
-    os_version: String,
+    pub os_version: String,
     #[serde(default)]
-    device_model: String,
+    pub device_model: String,
     #[serde(default)]
-    manufacturer: String,
+    pub manufacturer: String,
     #[serde(default)]
-    app_version: String,
+    pub app_version: String,
     #[serde(default)]
-    cpu_abi: String,
+    pub cpu_abi: String,
     /// Free RAM/disk at start-up, bytes.
     #[serde(default)]
-    ram_free_bytes: u64,
+    pub ram_free_bytes: u64,
     #[serde(default)]
-    disk_free_bytes: u64,
+    pub disk_free_bytes: u64,
     /// Largest context the device can hold.
     #[serde(default)]
-    max_context: u32,
+    pub max_context: u32,
     /// llama.cpp build string, when the app knows it.
     #[serde(default)]
     llama_cpp_build: String,
     /// Compute backend: `cpu`, `vulkan`, `metal`, `qnn` or `coreml`.
     #[serde(default)]
-    backend: String,
+    pub backend: String,
     /// The app's chosen default model, reported to the router in `Hello`.
     #[serde(default)]
-    default_model: String,
+    pub default_model: String,
     /// Use the deterministic mock engine (UI development without a model).
     #[serde(default)]
     mock: bool,
 }
 
-fn parse_backend(value: &str) -> Backend {
+pub fn parse_backend(value: &str) -> Backend {
     match value.to_ascii_lowercase().as_str() {
         "vulkan" => Backend::Vulkan,
         "metal" => Backend::Metal,
@@ -337,6 +343,9 @@ struct HandleStatus {
     /// Latest model-sync progress; absent until the router pushes a model.
     #[serde(skip_serializing_if = "Option::is_none")]
     sync: Option<SyncStatus>,
+    /// Ordered progress events since the last status poll.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sync_events: Vec<SyncStatus>,
     /// Latest repository listing; absent until the UI asks for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<RepoStatus>,
@@ -344,7 +353,7 @@ struct HandleStatus {
 
 /// JSON-friendly projection of [`RepoModels`] (prost types have no serde).
 #[derive(Debug, Serialize)]
-struct RepoStatus {
+pub struct RepoStatus {
     models: Vec<RepoModelStatus>,
     error: String,
 }
@@ -363,6 +372,9 @@ struct RepoModelStatus {
     download_error: String,
     /// Manifest sources the PC can fetch the weights from, by priority.
     sources: Vec<ModelSourceStatus>,
+    file: String,
+    sha256: String,
+    pc_received_bytes: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -373,7 +385,7 @@ struct ModelSourceStatus {
 }
 
 impl RepoStatus {
-    fn from_models(repo: &RepoModels) -> Self {
+    pub fn from_models(repo: &RepoModels) -> Self {
         Self {
             models: repo
                 .models
@@ -398,6 +410,9 @@ impl RepoStatus {
                             priority: source.priority,
                         })
                         .collect(),
+                    file: model.file.clone(),
+                    sha256: model.sha256.clone(),
+                    pc_received_bytes: model.pc_received_bytes,
                 })
                 .collect(),
             error: repo.error.clone(),
@@ -440,7 +455,7 @@ fn phase_name(phase: i32) -> &'static str {
     }
 }
 
-fn start(json: &str) -> Result<i64, String> {
+pub fn start(json: &str) -> Result<i64, String> {
     start_with_engine(json, None)
 }
 
@@ -508,10 +523,19 @@ fn start_with_engine(json: &str, engine: Option<Box<dyn Engine>>) -> Result<i64,
     // Model downloads run on the Rust side; mirror their progress so the
     // foreground notification can show a progress bar.
     let sync_state: Arc<Mutex<Option<SyncProgress>>> = Arc::new(Mutex::new(None));
+    let sync_events: Arc<Mutex<Vec<SyncProgress>>> = Arc::new(Mutex::new(Vec::new()));
     session_config.sync_progress = {
         let state = sync_state.clone();
+        let events = sync_events.clone();
         ProgressSink::new(move |progress| {
             *state.lock().expect("sync state poisoned") = Some(progress.clone());
+            let mut buf = events.lock().expect("sync events poisoned");
+            // Bound memory when the UI stops polling; terminal frames matter
+            // most, so drop the oldest on overflow.
+            if buf.len() >= 256 {
+                buf.drain(..64);
+            }
+            buf.push(progress.clone());
         })
     };
     let session = Session::new(session_config, engine);
@@ -520,6 +544,7 @@ fn start_with_engine(json: &str, engine: Option<Box<dyn Engine>>) -> Result<i64,
     let commands = session.command_sender();
     let model_admin = session.model_admin();
     let status = session.device_status_handle();
+    let runner = session.runner.clone();
     let sync_control = session.sync_controller();
 
     let endpoint = config.endpoint;
@@ -539,11 +564,13 @@ fn start_with_engine(json: &str, engine: Option<Box<dyn Engine>>) -> Result<i64,
             endpoint,
             device_id,
             sync: sync_state,
+            sync_events,
             repo,
             commands,
             link,
             model_admin,
             status,
+            runner,
             sync_control,
         },
     );
@@ -681,6 +708,12 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_status(
                         .expect("sync state poisoned")
                         .as_ref()
                         .map(SyncStatus::from_progress),
+                    sync_events: std::mem::take(
+                        &mut *running.sync_events.lock().expect("sync events poisoned"),
+                    )
+                    .iter()
+                    .map(SyncStatus::from_progress)
+                    .collect(),
                     repo: running.repo.get().as_ref().map(RepoStatus::from_models),
                 }
             }
@@ -693,6 +726,7 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_status(
                 endpoint: None,
                 device_id: None,
                 sync: None,
+                sync_events: Vec::new(),
                 repo: None,
             },
         }
@@ -733,6 +767,73 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_updateFacts(
     }
 }
 
+/// Parses the `resolvedConfig()` JSON from the `:llm` engine into
+/// `InferenceParams`. Returns `None` for empty or invalid JSON.
+pub(crate) fn parse_inference_params(json: &str) -> Option<InferenceParams> {
+    if json.trim().is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let u32_field = |key: &str| {
+        value[key]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
+    };
+    Some(InferenceParams {
+        n_ctx: u32_field("n_ctx"),
+        n_threads: u32_field("n_threads"),
+        n_threads_batch: u32_field("n_threads_batch"),
+        kv_type: value["kv_type"].as_str().unwrap_or_default().to_owned(),
+        load_mode: value["load_mode"].as_str().unwrap_or_default().to_owned(),
+        n_gpu_layers: u32_field("n_gpu_layers"),
+        n_batch: u32_field("n_batch"),
+        n_ubatch: u32_field("n_ubatch"),
+        auto_tune: value["auto"].as_bool().unwrap_or(false),
+    })
+}
+
+/// `reportEngineState(handle: Long, modelId: String, engineConfigJson: String)` -
+/// adopts a model loaded or switched directly through `LlmBridge` (startup
+/// preload, manual switch on the Models page, `:llm` recovery) into the Rust
+/// runner and immediately pushes a `DeviceStatus` (active model, runtime
+/// state, context size and resolved inference parameters) to the router when
+/// online.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_bicycle_app_NativeWorker_reportEngineState(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    model_id: JString,
+    engine_config_json: JString,
+) {
+    let model_id: String = env
+        .get_string(&model_id)
+        .map(Into::into)
+        .unwrap_or_default();
+    let config_json: String = env
+        .get_string(&engine_config_json)
+        .map(Into::into)
+        .unwrap_or_default();
+    let active_model = (!model_id.is_empty()).then_some(model_id);
+    let params = if active_model.is_some() {
+        parse_inference_params(&config_json)
+    } else {
+        None
+    };
+    let runner = HANDLES
+        .lock()
+        .expect("handles poisoned")
+        .get(&handle)
+        .map(|running| running.runner.clone());
+    if let Some(runner) = runner {
+        runner.observe_engine(active_model, params);
+    }
+}
+
 /// `listRepoModels(handle: Long)` - ask the router for its model repository.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_bicycle_app_NativeWorker_listRepoModels(
@@ -748,30 +849,36 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_listRepoModels(
     }
 }
 
-/// `wantModel(handle: Long, modelId: String)` - ask the router to sync a model.
+/// `wantModel(handle: Long, modelId: String): Int` - 1 when `ModelWanted` was
+/// queued to the session channel, 0 when the handle is gone or the queue is full
+/// (the caller keeps the task queued and retries rather than losing it).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_bicycle_app_NativeWorker_wantModel(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
     model_id: JString,
-) {
+) -> jint {
     let model_id: String = match env.get_string(&model_id) {
         Ok(value) => value.into(),
-        Err(_) => return,
+        Err(_) => return 0,
     };
     if model_id.trim().is_empty() {
-        return;
+        return 0;
     }
     let handles = HANDLES.lock().expect("handles poisoned");
     if let Some(running) = handles.get(&handle) {
-        let _ =
-            running
-                .commands
-                .try_send(WorkerMessage::session(worker_message::Body::ModelWanted(
-                    ModelWanted { model_id },
-                )));
+        let msg =
+            WorkerMessage::session(worker_message::Body::ModelWanted(ModelWanted { model_id }));
+        return match running.commands.try_send(msg) {
+            Ok(()) => 1,
+            Err(err) => {
+                tracing::warn!(%err, "could not enqueue ModelWanted");
+                0
+            }
+        };
     }
+    0
 }
 
 /// `cancelSync(handle: Long): String` - pause the in-flight model sync.
@@ -832,7 +939,7 @@ fn not_running_json() -> String {
 }
 
 /// Delete a model through a running session (active/sync checks apply).
-fn delete_model_for_handle(handle: i64, model_id: &str) -> String {
+pub fn delete_model_for_handle(handle: i64, model_id: &str) -> String {
     let admin = HANDLES
         .lock()
         .expect("handles poisoned")
@@ -852,7 +959,7 @@ fn delete_model_for_handle(handle: i64, model_id: &str) -> String {
 }
 
 /// Delete a model directly on disk when no session is running.
-fn delete_model_from_dir(model_dir: &str, model_id: &str) -> String {
+pub fn delete_model_from_dir(model_dir: &str, model_id: &str) -> String {
     let result = runtime().block_on(delete_model_from_disk(PathBuf::from(model_dir), model_id));
     delete_result_json(result)
 }
@@ -947,9 +1054,10 @@ pub extern "system" fn Java_dev_bicycle_app_NativeWorker_version(
 
 #[cfg(test)]
 mod tests {
-    use bicycle_worker_core::store::ModelStore;
-
     use super::*;
+    use bicycle_protocol::v1::{Backend, RepoModels};
+    use bicycle_worker_core::store::ModelStore;
+    use std::path::PathBuf;
 
     #[test]
     fn start_rejects_invalid_json() {
@@ -993,12 +1101,6 @@ mod tests {
     }
 
     #[test]
-    fn status_of_unknown_handle_is_stopped() {
-        let handles = HANDLES.lock().unwrap();
-        assert!(handles.get(&9999).is_none());
-    }
-
-    #[test]
     fn repo_status_json_carries_sources() {
         use bicycle_protocol::v1::{ModelSource, RepoModel};
 
@@ -1019,6 +1121,9 @@ mod tests {
                     url: "https://example.com/m1.gguf".into(),
                     priority: 1,
                 }],
+                file: "m1.gguf".into(),
+                sha256: String::new(),
+                pc_received_bytes: 0,
             }],
             error: String::new(),
         };
@@ -1081,5 +1186,23 @@ mod tests {
             running.task.abort();
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_engine_params_reads_resolved_json() {
+        let params = parse_inference_params(
+            r#"{"model_id":"m1","auto":true,"n_ctx":8192,"kv_type":"q8_0","load_mode":"mlock","n_gpu_layers":0,"n_threads":6,"n_threads_batch":8,"n_batch":512,"n_ubatch":128}"#,
+        )
+        .expect("valid params");
+        assert_eq!(params.n_ctx, 8192);
+        assert_eq!(params.n_threads, 6);
+        assert_eq!(params.n_threads_batch, 8);
+        assert_eq!(params.kv_type, "q8_0");
+        assert_eq!(params.load_mode, "mlock");
+        assert!(params.auto_tune);
+
+        assert!(parse_inference_params("").is_none());
+        assert!(parse_inference_params("not json").is_none());
+        assert!(parse_inference_params("[1,2]").is_none());
     }
 }

@@ -23,15 +23,18 @@ use tokio_rustls::TlsAcceptor;
 use crate::{
     api::build_router,
     config::RouterConfig,
-    control::api_keys::ApiKeyStore,
-    control::discovery::{MdnsBroadcast, SERVICE_TYPE, UDP_DISCOVERY_PORT, UdpResponder},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::WorkerLink,
-    conversations::store::{DB_FILE, SessionRuntimes, SessionStore},
+    control::access::api_keys::ApiKeyStore,
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::discovery::{MdnsBroadcast, SERVICE_TYPE, UDP_DISCOVERY_PORT, UdpResponder},
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::WorkerLink,
+    conversations::{
+        service::SessionRuntimes,
+        store::{DB_FILE, SessionStore},
+    },
     state::AppState,
 };
 
@@ -97,10 +100,7 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
     let advertise_ip = advertise_host
         .parse::<std::net::Ipv4Addr>()
         .ok()
-        .or_else(|| match local_ip_address::local_ip() {
-            Ok(std::net::IpAddr::V4(ip)) => Some(ip),
-            _ => None,
-        });
+        .or_else(crate::control::nodes::discovery::default_route_ip);
 
     // mDNS: advertise the worker endpoint so phones can find this PC. Kept
     // alive for the whole run; failure only loses automatic discovery.
@@ -143,11 +143,12 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
 
     // Worker link: phones dial this gRPC endpoint and stay connected.
     let scheduler = Arc::new(AsyncMutex::new(Scheduler::default()));
-    let model_pull = crate::control::nodes::worker_link::ModelPull {
+    let model_pull = crate::control::nodes::model_pull::ModelPull {
         repo: repo.clone(),
         downloads: downloads.clone(),
         advertise_host,
         port: config.port,
+        queue: Default::default(),
     };
     let worker_link = WorkerLink::new(pairing.clone(), registry.clone(), scheduler.clone())
         .with_model_pull(model_pull)
@@ -181,16 +182,24 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
         }
     });
 
-    // The PC can also be a worker: same protocol over loopback, local engine.
-    // Paused for now: on the PC the router only routes. Local model execution
-    // on the PC is a later feature; keep the code below for when it returns.
-    // if config.local_worker.enabled {
-    //     local_worker::spawn(&config, &registry, &repo, tls_fingerprint);
-    //     tracing::info!(
-    //         device = %config.local_worker.device_id,
-    //         "local PC worker started"
-    //     );
-    // }
+    // Dedicated local embedding worker for the knowledge base. Unlike chat,
+    // embeddings run locally by default so building a knowledge base never
+    // depends on a phone being online.
+    #[cfg(feature = "local-embeddings")]
+    if config.local_worker.enabled && config.kb.local_embedding {
+        crate::control::nodes::local_worker::spawn_embedding_node(
+            &config,
+            &registry,
+            repo.clone(),
+            downloads.clone(),
+            tls_fingerprint.clone(),
+        );
+        tracing::info!(
+            device = %config.local_worker.device_id,
+            model = %config.kb.embedding_model,
+            "local PC embedding node started"
+        );
+    }
 
     let addr: SocketAddr = format!("{}:{}", config.bind, config.port)
         .parse()
@@ -201,16 +210,11 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
             .context("open session history")?,
     );
     let kb = Arc::new(
-        crate::kb::KbStore::open(config.data_dir.join(crate::kb::DB_FILE))
+        bicycle_kb::KbStore::open(config.data_dir.join(bicycle_kb::DB_FILE))
             .await
             .context("open knowledge base")?,
     );
-    let mcp = Arc::new(crate::agent::mcp::McpManager::connect(&config.mcp).await);
-    let audit = Arc::new(
-        crate::agent::audit::AuditLog::open(config.data_dir.join(crate::agent::audit::DB_FILE))
-            .await
-            .context("open tool audit log")?,
-    );
+    workers.load_sampling_patches(config.data_dir.join("device-sampling.json"));
     let state = AppState {
         config: Arc::new(config),
         repo,
@@ -221,11 +225,82 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
         api_keys,
         sessions,
         kb,
-        mcp,
-        audit,
         runtimes: SessionRuntimes::default(),
         downloads,
     };
+    // Pre-warm the pinned default embedding model on the local embedding node
+    // once it is online and the GGUF is present, so the first document upload
+    // does not pay cold model-load latency. Best-effort: never blocks startup.
+    #[cfg(feature = "local-embeddings")]
+    if state.config.local_worker.enabled && state.config.kb.local_embedding {
+        let warm_state = state.clone();
+        tokio::spawn(async move {
+            let model_id = warm_state
+                .repo
+                .preferred_embedding_model(Some(&warm_state.config.kb.embedding_model))
+                .map(|m| m.id)
+                .unwrap_or_default();
+            if model_id.is_empty() {
+                return;
+            }
+            let device_id = warm_state.config.local_worker.device_id.clone();
+            // Wait for model file on disk (up to 15 minutes to cover background download).
+            for _ in 0..1800 {
+                if warm_state
+                    .repo
+                    .get(&model_id)
+                    .is_some_and(|m| warm_state.repo.is_downloaded(&m))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if !warm_state
+                .repo
+                .get(&model_id)
+                .is_some_and(|m| warm_state.repo.is_downloaded(&m))
+            {
+                tracing::info!(model = %model_id, "default embedding model not downloaded yet; warm-up deferred");
+                return;
+            }
+            for _ in 0..120 {
+                if warm_state.workers.is_online(&device_id).await {
+                    let request = bicycle_protocol::v1::EmbedRequest {
+                        model_id: model_id.clone(),
+                        inputs: vec!["warmup".to_owned()],
+                    };
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(120),
+                        crate::inference::embeddings::dispatch_embed_on(
+                            &warm_state.inference(),
+                            &request,
+                            Some(device_id.clone()),
+                        ),
+                    )
+                    .await;
+                    match result {
+                        Ok(Ok(_)) => tracing::info!(
+                            model = %model_id,
+                            device = %device_id,
+                            "local embedding model loaded and warm"
+                        ),
+                        Ok(Err(err)) => tracing::warn!(
+                            model = %model_id,
+                            %err,
+                            "local embedding model warm-up failed (will load on first request)"
+                        ),
+                        Err(_) => tracing::warn!(
+                            model = %model_id,
+                            "local embedding model warm-up timed out"
+                        ),
+                    }
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+    }
+
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(addr)

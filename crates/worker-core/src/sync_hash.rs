@@ -13,10 +13,10 @@ use sha2::{
 };
 
 /// SHA-256 block size in bytes.
-const BLOCK: usize = 64;
+pub const BLOCK: usize = 64;
 
 /// SHA-256 initial chaining value (FIPS 180-4 §5.3.3).
-const IV: [u32; 8] = [
+pub const IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
@@ -144,7 +144,9 @@ impl ResumableSha256 {
         self.blocks.clear();
         self.blocks.extend(
             blocks
-                .chunks_exact(BLOCK)
+                .as_chunks::<BLOCK>()
+                .0
+                .iter()
                 .map(|chunk| *GenericArray::from_slice(chunk)),
         );
         compress256(&mut self.state, &self.blocks);
@@ -153,10 +155,12 @@ impl ResumableSha256 {
 
 #[cfg(test)]
 mod tests {
+    use super::BLOCK;
+    use super::IV;
     use super::*;
-    use sha2::{Digest as _, Sha256};
+    use sha2::Digest;
+    use sha2::Sha256;
 
-    /// Deterministic pseudo-random bytes (xorshift64*).
     fn sample(len: usize) -> Vec<u8> {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         (0..len)
@@ -170,11 +174,7 @@ mod tests {
     }
 
     fn digest(hasher: ResumableSha256) -> String {
-        hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        hex::encode(hasher.finalize())
     }
 
     #[test]
@@ -183,7 +183,11 @@ mod tests {
             let data = sample(len);
             let mut hasher = ResumableSha256::new();
             hasher.update(&data);
-            assert_eq!(digest(hasher), hex(&Sha256::digest(&data)), "len {len}");
+            assert_eq!(
+                digest(hasher),
+                hex::encode(Sha256::digest(&data)),
+                "len {len}"
+            );
         }
     }
 
@@ -194,7 +198,7 @@ mod tests {
         for chunk in data.chunks(37) {
             hasher.update(chunk);
         }
-        assert_eq!(digest(hasher), hex(&Sha256::digest(&data)));
+        assert_eq!(digest(hasher), hex::encode(Sha256::digest(&data)));
     }
 
     #[test]
@@ -210,7 +214,7 @@ mod tests {
             resumed.update(&data[split..]);
             assert_eq!(
                 digest(resumed),
-                hex(&Sha256::digest(&data)),
+                hex::encode(Sha256::digest(&data)),
                 "split at {split}"
             );
         }
@@ -225,7 +229,7 @@ mod tests {
         let restored: HashCheckpoint = serde_json::from_str(&json).unwrap();
         let mut resumed = ResumableSha256::restore(&restored).unwrap();
         resumed.update(&data[123..]);
-        assert_eq!(digest(resumed), hex(&Sha256::digest(&data)));
+        assert_eq!(digest(resumed), hex::encode(Sha256::digest(&data)));
     }
 
     #[test]
@@ -236,9 +240,5 @@ mod tests {
             tail: vec![0; BLOCK],
         };
         assert!(ResumableSha256::restore(&checkpoint).is_none());
-    }
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 }

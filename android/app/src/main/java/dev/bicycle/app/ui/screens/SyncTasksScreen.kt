@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,7 +27,6 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -55,7 +55,6 @@ import dev.bicycle.app.state.SyncTasks
 import dev.bicycle.app.ui.UiMessages
 import dev.bicycle.app.ui.components.EmptyState
 import dev.bicycle.app.ui.components.ModelFamilyLogo
-import dev.bicycle.app.ui.components.SectionCard
 import dev.bicycle.app.ui.components.StatusChip
 import dev.bicycle.app.ui.components.Tone
 import dev.bicycle.app.ui.components.formatBytes
@@ -88,7 +87,7 @@ private fun copyToClipboard(context: Context, label: String, text: String) {
 }
 
 private fun SyncTaskState.tone(): Tone = when (this) {
-    SyncTaskState.Queued, SyncTaskState.Downloading -> Tone.Brand
+    SyncTaskState.Queued, SyncTaskState.WaitingPc, SyncTaskState.Downloading -> Tone.Brand
     SyncTaskState.Verifying -> Tone.Warn
     SyncTaskState.Paused -> Tone.Neutral
     SyncTaskState.Done -> Tone.Ok
@@ -96,8 +95,8 @@ private fun SyncTaskState.tone(): Tone = when (this) {
 }
 
 /**
- * Compact queue summary embedded in the 仓库 page: the running download with
- * speed/ETA plus a shortcut to the full task history.
+ * Single compact transfer card for 仓库. Replaces the old status.sync banner +
+ * queue card pair: finished-only history does not take up screen space.
  */
 @Composable
 fun SyncTasksSummaryCard(
@@ -106,111 +105,152 @@ fun SyncTasksSummaryCard(
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
 ) {
-    if (tasks.isEmpty()) return
+    val visible = tasks.filter { it.state != SyncTaskState.Done }
+    if (visible.isEmpty()) return
     val tokens = BicycleThemeTokens.colors
-    val active = tasks.firstOrNull { it.active }
-        ?: tasks.firstOrNull { it.state == SyncTaskState.Queued }
-        ?: tasks.firstOrNull { it.state == SyncTaskState.Paused }
-        ?: tasks.first()
-    val waiting = tasks.count { it.state == SyncTaskState.Queued }
-    val paused = tasks.count { it.state == SyncTaskState.Paused }
-    val done = tasks.count { it.state == SyncTaskState.Done }
+    val active = visible.firstOrNull { it.active }
+        ?: visible.firstOrNull { it.state == SyncTaskState.WaitingPc }
+        ?: visible.firstOrNull { it.state == SyncTaskState.Queued }
+        ?: visible.firstOrNull { it.state == SyncTaskState.Paused }
+        ?: visible.firstOrNull { it.state == SyncTaskState.Failed }
+        ?: visible.first()
+    val waiting = visible.count { it.state == SyncTaskState.Queued || it.state == SyncTaskState.WaitingPc }
+    val failedCount = visible.count { it.state == SyncTaskState.Failed }
+    val shape = RoundedCornerShape(18.dp)
 
-    SectionCard(
-        title = "模型同步任务",
-        icon = Icons.Filled.Sync,
-        iconTone = active.state.tone(),
-        trailing = {
-            StatusChip("${tasks.size} 条记录", Tone.Neutral, mono = true)
-        },
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            ModelFamilyLogo(modelId = active.modelId, size = 34.dp)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    active.displayName,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    active.modelId,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            StatusChip(active.state.label, active.state.tone(), withDot = active.active)
-        }
-
-        if (active.totalBytes > 0) {
-            LinearProgressIndicator(
-                progress = { active.percent / 100f },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(50)),
-            )
-        }
-
-        Text(
-            buildString {
-                append("${active.percent}%")
-                append(" · ${formatBytes(active.receivedBytes)} / ${formatBytes(active.totalBytes)}")
-                if (active.active) {
-                    append(" · ${formatSpeed(active.speedBps)}")
-                    formatEta(active.etaSeconds)?.let { append(" · $it") }
-                }
-                if (waiting > 0) append(" · 排队 $waiting")
-                if (paused > 0) append(" · 暂停 $paused")
-                if (done > 0) append(" · 完成 $done")
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .clickable(onClick = onOpenAll),
+        shape = shape,
+        color = tokens.cardSurface,
+        border = BorderStroke(
+            width = if (active.active) 1.5.dp else 1.dp,
+            color = when {
+                active.active -> MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                active.state == SyncTaskState.Failed -> MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                else -> tokens.cardBorder
             },
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        HorizontalDivider(color = tokens.cardBorder)
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            when {
-                active.active || active.state == SyncTaskState.Queued ->
-                    TextButton(
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "传输与同步",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                StatusChip(active.state.label, active.state.tone(), withDot = active.active)
+                if (visible.size > 1) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "共 ${visible.size} 项",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(
+                    onClick = onOpenAll,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    Text("全部", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                ModelFamilyLogo(modelId = active.modelId, size = 34.dp)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        active.displayName.ifEmpty { active.modelId },
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val detail = buildString {
+                        if (active.state == SyncTaskState.Failed) {
+                            append(active.error.ifEmpty { "同步失败，点右侧重试" })
+                            return@buildString
+                        }
+                        if (active.totalBytes > 0) {
+                            append("${active.percent}% · ${formatBytes(active.receivedBytes)}/${formatBytes(active.totalBytes)}")
+                        }
+                        if (active.state == SyncTaskState.WaitingPc && active.pcPercent > 0) {
+                            if (isNotEmpty()) append(" · ")
+                            append("PC 已下载 ${active.pcPercent}%")
+                        }
+                        if (active.active) {
+                            formatSpeed(active.speedBps).takeIf { it != "-" }?.let {
+                                if (isNotEmpty()) append(" · ")
+                                append(it)
+                            }
+                            formatEta(active.etaSeconds)?.let {
+                                if (isNotEmpty()) append(" · ")
+                                append(it)
+                            }
+                        }
+                        if (waiting > 1 || (waiting == 1 && active.state != SyncTaskState.Queued && active.state != SyncTaskState.WaitingPc)) {
+                            if (isNotEmpty()) append(" · ")
+                            append("排队 $waiting")
+                        }
+                        if (failedCount > 0) {
+                            if (isNotEmpty()) append(" · ")
+                            append("失败 $failedCount")
+                        }
+                    }.ifEmpty { active.error.ifEmpty { active.state.label } }
+                    Text(
+                        detail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (active.state == SyncTaskState.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                when {
+                    active.waiting -> IconButton(
                         onClick = { onPause(active.modelId) },
-                        contentPadding = ButtonDefaults.TextButtonWithIconContentPadding,
+                        modifier = Modifier.size(34.dp),
                     ) {
-                        Icon(Icons.Filled.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("暂停")
+                        Icon(Icons.Filled.Pause, contentDescription = "暂停同步", modifier = Modifier.size(20.dp))
                     }
-                active.state == SyncTaskState.Paused || active.state == SyncTaskState.Failed ->
-                    TextButton(
+                    active.state == SyncTaskState.Paused || active.state == SyncTaskState.Failed -> IconButton(
                         onClick = { onResume(active.modelId) },
-                        contentPadding = ButtonDefaults.TextButtonWithIconContentPadding,
+                        modifier = Modifier.size(34.dp),
                     ) {
                         Icon(
-                            if (active.state == SyncTaskState.Failed) {
-                                Icons.Filled.Refresh
-                            } else {
-                                Icons.Filled.PlayArrow
-                            },
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
+                            if (active.state == SyncTaskState.Failed) Icons.Filled.Refresh else Icons.Filled.PlayArrow,
+                            contentDescription = if (active.state == SyncTaskState.Failed) "重试同步" else "继续同步",
+                            modifier = Modifier.size(20.dp),
+                            tint = MaterialTheme.colorScheme.primary,
                         )
-                        Spacer(Modifier.width(5.dp))
-                        Text(if (active.state == SyncTaskState.Failed) "重试" else "继续")
                     }
-                else -> Spacer(Modifier.width(4.dp))
+                }
             }
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = onOpenAll) {
-                Text("查看全部任务")
+
+            when {
+                active.totalBytes > 0 -> LinearProgressIndicator(
+                    progress = { active.percent / 100f },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(50)),
+                    color = if (active.state == SyncTaskState.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                )
+                active.active -> LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(50)),
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                )
             }
         }
     }
@@ -232,7 +272,7 @@ fun SyncTasksScreen(
     modifier: Modifier = Modifier,
 ) {
     val tokens = BicycleThemeTokens.colors
-    val activeOrQueued = tasks.filter { it.active || it.state == SyncTaskState.Queued }
+    val activeOrQueued = tasks.filter { it.waiting }
     val resumable = tasks.filter { it.state == SyncTaskState.Paused || it.state == SyncTaskState.Failed }
     val finished = tasks.count { it.state == SyncTaskState.Done || it.state == SyncTaskState.Failed }
 
@@ -409,6 +449,9 @@ private fun SyncTaskCard(
                     buildString {
                         append("${task.percent}%")
                         append(" · ${formatBytes(task.receivedBytes)} / ${formatBytes(task.totalBytes)}")
+                        if (task.state == SyncTaskState.WaitingPc && task.pcReceivedBytes > 0) {
+                            append(" · PC 已下载 ${formatBytes(task.pcReceivedBytes)}")
+                        }
                     },
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -480,7 +523,7 @@ private fun SyncTaskCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 when {
-                    task.active || task.state == SyncTaskState.Queued -> OutlinedButton(
+                    task.waiting -> OutlinedButton(
                         onClick = onPause,
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),

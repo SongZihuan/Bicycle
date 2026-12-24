@@ -30,7 +30,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind, is_valid_id};
+use bicycle_protocol::manifest::{
+    ManifestError, ModelManifest, ModelSource, SourceKind, is_valid_id,
+};
+use bicycle_protocol::time::now_unix;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -63,6 +66,9 @@ const RECORD_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// One source gets this long to answer a reachability probe.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Overall window for pre-download source ranking probes; sources that do not
+/// answer within this window keep their manifest order as fallbacks.
+const SOURCE_PROBE_WINDOW: Duration = Duration::from_secs(3);
 /// Read/write buffer for model data.
 const CHUNK_SIZE: usize = 64 * 1024;
 /// A source that sends nothing for this long is abandoned.
@@ -345,9 +351,9 @@ impl DownloadManager {
     ) -> Result<DownloadSnapshot, DownloadError> {
         manifest
             .validate()
-            .map_err(|err| DownloadError::InvalidManifest {
+            .map_err(|source| DownloadError::InvalidManifest {
                 id: manifest.id.clone(),
-                reason: err.to_string(),
+                source,
             })?;
         if let Some(url) = source
             && !manifest
@@ -362,8 +368,9 @@ impl DownloadManager {
             source = source.unwrap_or("(manifest order)"),
             "creating model download task"
         );
-        let final_path = self.final_path(&manifest);
-        if final_path.is_file() {
+        // Only a complete file of the expected size counts as present; a
+        // leftover wrong-sized file must be replaced, not reported as Done.
+        if self.inner.repo.is_downloaded(&manifest) {
             return Err(DownloadError::AlreadyPresent(manifest.id));
         }
 
@@ -464,7 +471,7 @@ impl DownloadManager {
         if !is_valid_id(model_id) {
             return Err(DownloadError::InvalidManifest {
                 id: model_id.to_owned(),
-                reason: "invalid model id".to_owned(),
+                source: ManifestError::InvalidId(model_id.to_owned()),
             });
         }
 
@@ -511,10 +518,6 @@ impl DownloadManager {
             .root()
             .join(crate::control::models::repo::MODELS_DIR)
             .join(model_id)
-    }
-
-    fn final_path(&self, manifest: &ModelManifest) -> PathBuf {
-        self.model_dir(&manifest.id).join(&manifest.file)
     }
 
     // ------------------------------------------------------------------
@@ -662,6 +665,14 @@ impl Inner {
 
         let final_path = dir.join(&manifest.file);
         let part_path = dir.join(format!("{}{PART_SUFFIX}", manifest.file));
+        // A final-named file of the wrong size is stale/corrupt data and must
+        // never survive a successful rename nor satisfy `is_downloaded`.
+        if tokio::fs::metadata(&final_path)
+            .await
+            .is_ok_and(|meta| meta.len() != manifest.size_bytes)
+        {
+            let _ = fs::remove_file(&final_path).await;
+        }
 
         let mut sources = manifest.sources.clone();
         // A model already present in a configured local directory is copied
@@ -686,6 +697,9 @@ impl Inner {
                 source.priority,
             )
         });
+        if preferred.is_none() {
+            sources = self.rank_network_sources(&manifest.id, sources).await;
+        }
 
         let mut last_error = format!("model {} has no usable source", manifest.id);
         for source in &sources {
@@ -727,7 +741,7 @@ impl Inner {
                         snapshot.state = DownloadState::Verifying;
                         snapshot.received_bytes = total;
                     });
-                    let digest = hex_digest(&hasher.finalize());
+                    let digest = hex::encode(hasher.finalize());
                     if digest == manifest.sha256 {
                         fs::rename(&part_path, &final_path).await?;
                         fs::write(dir.join(VERIFIED_MARKER), &digest).await?;
@@ -760,6 +774,76 @@ impl Inner {
             }
         }
         Err(JobError::Failed(last_error))
+    }
+
+    /// Order network sources by measured reachability and header latency.
+    ///
+    /// Manifest priority alone picks an unreachable `huggingface.co` or a slow
+    /// mirror first and wastes 10–30s on timeouts per download. Probing for a
+    /// short bounded window lets a reachable fast mirror win while unresponsive
+    /// sources stay as fallbacks in priority order. Local sources stay first.
+    async fn rank_network_sources(
+        &self,
+        model_id: &str,
+        sources: Vec<ModelSource>,
+    ) -> Vec<ModelSource> {
+        let local: Vec<ModelSource> = sources
+            .iter()
+            .filter(|source| source.kind == SourceKind::Local)
+            .cloned()
+            .collect();
+        let network: Vec<ModelSource> = sources
+            .into_iter()
+            .filter(|source| source.kind != SourceKind::Local)
+            .collect();
+        if network.len() <= 1 {
+            let mut all = local;
+            all.extend(network);
+            return all;
+        }
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for source in &network {
+            let client = self.client.clone();
+            let source = source.clone();
+            tasks.spawn(async move { probe_source(client, source).await });
+        }
+        let mut latencies: Vec<(u64, u32, String)> = Vec::new();
+        let _ = tokio::time::timeout(SOURCE_PROBE_WINDOW, async {
+            while let Some(joined) = tasks.join_next().await {
+                if let Ok(probe) = joined
+                    && probe.reachable
+                    && !latencies.iter().any(|(_, _, url)| url == &probe.url)
+                {
+                    latencies.push((probe.latency_ms, probe.priority, probe.url));
+                }
+            }
+        })
+        .await;
+        tasks.abort_all();
+        latencies.sort_by_key(|(latency, priority, _)| (*latency, *priority));
+
+        let mut ordered: Vec<ModelSource> = local;
+        let mut added = std::collections::BTreeSet::new();
+        for (_, _, url) in &latencies {
+            if let Some(source) = network.iter().find(|source| &source.url == url)
+                && added.insert(source.url.clone())
+            {
+                ordered.push(source.clone());
+            }
+        }
+        for source in &network {
+            if !added.contains(&source.url) {
+                ordered.push(source.clone());
+            }
+        }
+        tracing::info!(
+            model = %model_id,
+            reachable = latencies.len(),
+            order = ?ordered.iter().map(|source| source.url.as_str()).collect::<Vec<_>>(),
+            "ranked download sources by probe"
+        );
+        ordered
     }
 
     /// Copy one source into the `.part` file, resuming where possible.
@@ -1017,7 +1101,9 @@ fn load_records(repo: &ModelRepository, path: &Path) -> BTreeMap<String, Job> {
 
         snapshot.source = None;
         snapshot.total_bytes = manifest.size_bytes;
-        if final_path.is_file() {
+        let complete_on_disk =
+            std::fs::metadata(&final_path).is_ok_and(|meta| meta.len() == manifest.size_bytes);
+        if complete_on_disk {
             snapshot.state = DownloadState::Done;
             snapshot.error = None;
             snapshot.received_bytes = manifest.size_bytes;
@@ -1209,19 +1295,6 @@ fn dir_size(path: &Path) -> u64 {
     total
 }
 
-fn hex_digest(digest: &[u8]) -> String {
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-fn now_unix() -> u64 {
-    bicycle_protocol::time::now_unix()
-}
-
 // ============================================================================
 // Errors
 // ============================================================================
@@ -1240,8 +1313,12 @@ pub enum DownloadError {
     UnknownSource(String),
     #[error("repository quota exceeded: {needed} bytes needed, {free} bytes free")]
     Quota { needed: u64, free: u64 },
-    #[error("invalid manifest for {id:?}: {reason}")]
-    InvalidManifest { id: String, reason: String },
+    #[error("invalid manifest for {id:?}: {source}")]
+    InvalidManifest {
+        id: String,
+        #[source]
+        source: ManifestError,
+    },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
@@ -1251,16 +1328,20 @@ pub enum DownloadError {
 }
 
 /// Failure of one source attempt.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum FetchError {
+    #[error("download cancelled")]
     Cancelled,
+    #[error("{0}")]
     Failed(String),
 }
 
 /// Terminal failure of a whole job.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum JobError {
+    #[error("download cancelled")]
     Cancelled,
+    #[error("{0}")]
     Failed(String),
 }
 
@@ -1282,12 +1363,9 @@ impl From<serde_json::Error> for JobError {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::SocketAddr,
-        sync::Arc,
-        time::{SystemTime, UNIX_EPOCH},
-    };
-
+    type TestGate = Arc<StdMutex<Vec<mpsc::Sender<Vec<u8>>>>>;
+    use super::*;
+    use crate::control::models::repo::ModelRepository;
     use axum::{
         Router,
         body::Body,
@@ -1296,11 +1374,18 @@ mod tests {
         response::{IntoResponse, Response},
         routing::get,
     };
-    use bicycle_protocol::manifest::ModelSource;
+    use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
+    use sha2::{Digest, Sha256};
+    use std::net::SocketAddr;
+    use std::time::UNIX_EPOCH;
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex as StdMutex},
+        time::{Duration, SystemTime},
+    };
+
     use tokio::sync::mpsc;
     use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
-
-    use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1316,13 +1401,14 @@ mod tests {
     }
 
     fn sha256(bytes: &[u8]) -> String {
-        hex_digest(&Sha256::digest(bytes))
+        hex::encode(Sha256::digest(bytes))
     }
 
     fn manifest(id: &str, file: &str, bytes: &[u8], sources: Vec<ModelSource>) -> ModelManifest {
         ModelManifest {
             id: id.into(),
             display_name: "Demo".into(),
+            model_type: bicycle_protocol::manifest::ModelType::Chat,
             family: None,
             params_b: None,
             quant: Some("Q4_K_M".into()),
@@ -1581,9 +1667,15 @@ mod tests {
         // The catalog is the repository's source of truth for the model.
         let repo_dir = dir.join("repo");
         std::fs::create_dir_all(&repo_dir).unwrap();
+        let builtin: serde_json::Value =
+            serde_json::from_str(crate::control::models::catalog::DEFAULT_CATALOG).unwrap();
         std::fs::write(
-            repo_dir.join(crate::control::models::repo::CATALOG_FILE),
-            serde_json::to_string_pretty(&serde_json::json!({ "models": [manifest] })).unwrap(),
+            repo_dir.join(crate::control::models::catalog::CATALOG_FILE),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "catalog_version": builtin["catalog_version"],
+                "models": [manifest],
+            }))
+            .unwrap(),
         )
         .unwrap();
         let repo = Arc::new(ModelRepository::open(repo_dir.clone()).unwrap());
@@ -1612,7 +1704,7 @@ mod tests {
         assert!(repo.get("demo").is_some());
         assert!(manager.get("demo").is_none());
         let catalog =
-            std::fs::read_to_string(repo_dir.join(crate::control::models::repo::CATALOG_FILE))
+            std::fs::read_to_string(repo_dir.join(crate::control::models::catalog::CATALOG_FILE))
                 .unwrap();
         assert!(catalog.contains("\"demo\""));
 
@@ -1786,7 +1878,7 @@ mod tests {
         ignore_range: bool,
         /// When set, response bodies stay open until the test drops the
         /// senders collected here.
-        gate: Option<Arc<StdMutex<Vec<mpsc::Sender<Vec<u8>>>>>>,
+        gate: Option<TestGate>,
     }
 
     async fn http_handler(State(state): State<HttpState>, headers: HeaderMap) -> Response {
@@ -2110,6 +2202,100 @@ mod tests {
             wait_for(&manager, id, |s| !s.is_active()).await;
         }
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wrong_size_final_file_is_not_considered_downloaded_and_gets_replaced() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let dir = temp_dir("wrong-size-final");
+            let src_bytes = content(8_192);
+            let src_file = dir.join("src.gguf");
+            std::fs::write(&src_file, &src_bytes).unwrap();
+
+            let manager = open_manager(&dir);
+            let m = manifest(
+                "demo",
+                "demo.gguf",
+                &src_bytes,
+                vec![local_source(&src_file)],
+            );
+            let model_dir = dir.join("repo").join("models").join("demo");
+            std::fs::create_dir_all(&model_dir).unwrap();
+            std::fs::write(model_dir.join("demo.gguf"), vec![0u8; 1_024]).unwrap();
+
+            assert!(!manager.inner.repo.is_downloaded(&m));
+            manager.start(m.clone()).unwrap();
+            let snapshot = wait_for(&manager, "demo", |s| !s.is_active()).await;
+            assert_eq!(snapshot.state, DownloadState::Done, "{snapshot:?}");
+            assert!(manager.inner.repo.is_downloaded(&m));
+            assert_eq!(
+                std::fs::read(model_dir.join("demo.gguf")).unwrap(),
+                src_bytes
+            );
+
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn rank_network_sources_keeps_local_first_and_reachable_before_unreachable() {
+        let dir = temp_dir("rank-sources");
+        let manager = open_manager(&dir);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Minimal HTTP/1.1 responder for range probes.
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    let mut buf = [0u8; 512];
+                    if socket.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        // Reserve an unused localhost port and close it: connections fail fast.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let sources = vec![
+            ModelSource {
+                kind: SourceKind::Hf,
+                url: format!("http://{closed_addr}/dead.gguf"),
+                priority: 0,
+            },
+            ModelSource {
+                kind: SourceKind::Hf,
+                url: format!("http://{addr}/ok.gguf"),
+                priority: 2,
+            },
+            ModelSource {
+                kind: SourceKind::Local,
+                url: "/tmp/local.gguf".into(),
+                priority: 9,
+            },
+        ];
+        let ranked = manager
+            .inner
+            .rank_network_sources("demo", sources.clone())
+            .await;
+        assert_eq!(ranked.len(), sources.len());
+        assert_eq!(ranked[0].kind, SourceKind::Local);
+        assert_eq!(ranked[1].url, format!("http://{addr}/ok.gguf"));
+        assert_eq!(ranked[2].url, format!("http://{closed_addr}/dead.gguf"));
+
+        server.abort();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

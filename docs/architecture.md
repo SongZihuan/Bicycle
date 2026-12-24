@@ -157,12 +157,11 @@ PC 端默认同时作为本机 worker 参与推理（`[local_worker]`，无手�
 ├── devices.json            # 已配对设备（token 加密）
 ├── pairing.json            # 本机路由身份与证书
 └── repo/
-    ├── index.json
+    ├── catalog.json         # 模型目录（含 catalog_version，版本不一致时由内置目录刷新）
     └── models/
         └── qwen2.5-7b-instruct-q4_k_m/
             ├── manifest.json
-            ├── qwen2.5-7b-instruct-q4_k_m.gguf
-            └── .verified
+            └── qwen2.5-7b-instruct-q4_k_m.gguf
 ```
 
 ### 6.3 模型清单 manifest
@@ -171,6 +170,7 @@ PC 端默认同时作为本机 worker 参与推理（`[local_worker]`，无手�
 {
   "id": "qwen2.5-7b-instruct-q4_k_m",
   "display_name": "Qwen2.5 7B Instruct (Q4_K_M)",
+  "model_type": "chat",
   "family": "qwen2.5",
   "params_b": 7.6,
   "quant": "Q4_K_M",
@@ -195,6 +195,7 @@ PC 端默认同时作为本机 worker 参与推理（`[local_worker]`，无手�
 
 字段约束：
 
+- `model_type` 区分模型用途：`chat`（对话/文本生成，缺省默认）或 `embedding`（文本嵌入模型）。`ModelRepository::list_by_type` 按类型查询；聊天会话与 `"auto"` 回退只选 `chat` 模型，知识库创建 collection 时要求 `embedding_model` 必须是 `embedding` 模型，`/v1/models` 支持 `?model_type=` 过滤并返回该字段；Android 端优先读 `model_type`，缺失时才回退到名称启发式判断；
 - `sha256` 必填，否则拒绝入库；
 - `min_ram_mb` 用于手机端"能不能跑"的预判；
 - `llama_cpp_min_build` 约束 GGUF 兼容性；
@@ -751,7 +752,7 @@ switch_busy_policy = "drain"
 [local_worker]
 enabled = true
 device_id = "pc-local"
-n_gpu_layers = 0
+n_gpu_layers = -1
 quota_gb = 200
 ```
 

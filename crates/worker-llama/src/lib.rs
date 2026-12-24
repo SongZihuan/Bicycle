@@ -12,7 +12,7 @@
 pub mod chat_template;
 
 mod calibration;
-mod tuning;
+pub mod tuning;
 
 pub use calibration::ThreadCalibration;
 
@@ -98,8 +98,21 @@ pub enum KvCacheType {
     F16,
     /// 8-bit: the phone default, half the memory of f16.
     Q8_0,
-    /// 4-bit: smallest, lowest quality.
+    /// 4-bit: disabled at context creation (causes gibberish on Qwen-class models).
     Q4_0,
+}
+
+/// Clamp KV cache type to types known to preserve model output quality.
+///
+/// Q4_0 K/V quantization is never used for context creation (even when
+/// requested explicitly or stored in older app preferences): it degrades
+/// attention enough to produce gibberish on models such as Qwen2.5. Memory
+/// pressure is handled by shrinking context in auto tuning instead.
+pub(crate) fn normalize_kv_type(kv: KvCacheType) -> KvCacheType {
+    match kv {
+        KvCacheType::Q4_0 => KvCacheType::Q8_0,
+        other => other,
+    }
 }
 
 impl KvCacheType {
@@ -298,17 +311,17 @@ pub struct LoadTuning {
 
 /// Values actually used by the last successful load, after auto resolution.
 #[derive(Debug, Clone, Copy)]
-struct ResolvedTuning {
-    auto: bool,
-    n_ctx: u32,
-    kv_type: KvCacheType,
-    load_mode: ModelLoadMode,
-    n_gpu_layers: i32,
-    n_threads: i32,
-    n_threads_batch: i32,
-    n_batch: u32,
-    n_ubatch: u32,
-    budget_bytes: u64,
+pub struct ResolvedTuning {
+    pub auto: bool,
+    pub n_ctx: u32,
+    pub kv_type: KvCacheType,
+    pub load_mode: ModelLoadMode,
+    pub n_gpu_layers: i32,
+    pub n_threads: i32,
+    pub n_threads_batch: i32,
+    pub n_batch: u32,
+    pub n_ubatch: u32,
+    pub budget_bytes: u64,
 }
 
 /// llama.cpp engine backed by a model directory.
@@ -321,7 +334,7 @@ pub struct LlamaEngine {
     model: *mut sys::llama_model,
     ctx: *mut sys::llama_context,
     vocab: *const sys::llama_vocab,
-    active: Option<String>,
+    pub active: Option<String>,
     n_ctx: u32,
     /// Tokens whose KV entries are present in the context, in order.
     cached_tokens: Vec<sys::llama_token>,
@@ -337,7 +350,10 @@ pub struct LlamaEngine {
     n_batch: u32,
     n_ubatch: u32,
     /// Parameters resolved by the last successful load (for logs/status).
-    resolved: Option<ResolvedTuning>,
+    pub resolved: Option<ResolvedTuning>,
+    /// Dedicated embedding engine: sizes `n_ubatch` to the context window so
+    /// non-causal pooling models accept long inputs beyond the 512 chat ubatch.
+    embedding_only: bool,
 }
 
 // SAFETY: the engine is moved to the runner thread once and only used there;
@@ -362,6 +378,7 @@ impl LlamaEngine {
             n_batch: N_BATCH,
             n_ubatch: N_UBATCH,
             resolved: None,
+            embedding_only: false,
         }
     }
 
@@ -370,10 +387,25 @@ impl LlamaEngine {
         self.tuning = tuning;
     }
 
-    /// Offload this many layers to the GPU backend (0 = CPU only).
+    /// Offload this many layers to the GPU backend (`0` = CPU only, `<0` =
+    /// auto: offload all when a GPU backend is available).
     pub fn with_gpu_layers(mut self, n_gpu_layers: i32) -> Self {
         self.n_gpu_layers = n_gpu_layers;
         self
+    }
+
+    /// Mark this engine as serving only embedding models (local PC KB node).
+    pub fn with_embedding_only(mut self, enabled: bool) -> Self {
+        self.embedding_only = enabled;
+        self
+    }
+
+    /// Whether the linked llama.cpp has a GPU offload backend compiled in
+    /// (Metal on Mac builds, Vulkan when enabled). Safe before any model load.
+    pub fn gpu_offload_supported() -> bool {
+        backend_init();
+        // SAFETY: backend_init registered all static backends; read-only query.
+        unsafe { sys::llama_supports_gpu_offload() }
     }
 
     /// Actual context size of the loaded model (0 when unloaded).
@@ -541,6 +573,21 @@ impl Drop for LlamaEngine {
 }
 
 impl Engine for LlamaEngine {
+    fn resolved_params(&self) -> Option<bicycle_protocol::v1::InferenceParams> {
+        let resolved = self.resolved?;
+        Some(bicycle_protocol::v1::InferenceParams {
+            n_ctx: resolved.n_ctx,
+            n_threads: u32::try_from(resolved.n_threads).unwrap_or(0),
+            n_threads_batch: u32::try_from(resolved.n_threads_batch).unwrap_or(0),
+            kv_type: resolved.kv_type.as_str().to_owned(),
+            load_mode: resolved.load_mode.as_str().to_owned(),
+            n_gpu_layers: u32::try_from(resolved.n_gpu_layers).unwrap_or(0),
+            n_batch: resolved.n_batch,
+            n_ubatch: resolved.n_ubatch,
+            auto_tune: resolved.auto,
+        })
+    }
+
     fn load(&mut self, model_id: &str, config: &LoadConfig) -> Result<(), EngineError> {
         backend_init();
         let path = self.resolve_model(model_id)?;
@@ -558,6 +605,13 @@ impl Engine for LlamaEngine {
         let path = CString::new(path.to_string_lossy().as_bytes())
             .map_err(|_| EngineError::Other("model path contains NUL".into()))?;
 
+        // A negative `with_gpu_layers` value means "auto": offload everything
+        // when a GPU backend is compiled in, run on CPU otherwise.
+        let engine_gpu_layers = if self.n_gpu_layers < 0 {
+            if gpu_offload { ALL_GPU_LAYERS } else { 0 }
+        } else {
+            self.n_gpu_layers
+        };
         // An explicit app value wins over auto; absent values keep the
         // engine's own defaults.
         let gpu_layers = if config.n_gpu_layers > 0 {
@@ -572,7 +626,7 @@ impl Engine for LlamaEngine {
                 0
             }
         } else {
-            self.n_gpu_layers
+            engine_gpu_layers
         };
         // `Auto` means "let the engine decide", not "pin llama.cpp's auto".
         let load_mode_override = self
@@ -642,6 +696,14 @@ impl Engine for LlamaEngine {
         } else {
             config.n_ctx
         };
+        // Respect the model's training context window even when memory auto
+        // tuning is off: running past n_ctx_train degrades attention quality.
+        let train_cap = if facts.n_ctx_train >= tuning::MIN_CTX {
+            facts.n_ctx_train
+        } else {
+            u32::MAX
+        };
+        let requested_ctx = requested_ctx.min(train_cap);
         let auto_plan =
             auto.then(|| tuning::plan(requested_ctx, facts, available.unwrap_or(0), gpu_offload));
         let ctx_cap = self.tuning.n_ctx_cap.filter(|cap| *cap > 0);
@@ -651,7 +713,8 @@ impl Engine for LlamaEngine {
             (Some(plan), None) => plan.n_ctx,
             (None, Some(cap)) => requested_ctx.min(cap),
             (None, None) => requested_ctx,
-        };
+        }
+        .min(train_cap);
         let kv_type = match config.kv_type {
             KvType::Unspecified => self
                 .tuning
@@ -662,14 +725,32 @@ impl Engine for LlamaEngine {
             KvType::Q8_0 => KvCacheType::Q8_0,
             KvType::Q4_0 => KvCacheType::Q4_0,
         };
-        let (n_batch, n_ubatch) =
+        let kv_type = {
+            let normalized = normalize_kv_type(kv_type);
+            if normalized != kv_type {
+                tracing::warn!(%model_id, "q4_0 KV cache is unsupported; using q8_0 instead");
+            }
+            normalized
+        };
+        let (mut n_batch, mut n_ubatch) =
             auto_plan.map_or((N_BATCH, N_UBATCH), |plan| (plan.n_batch, plan.n_ubatch));
+        if self.embedding_only {
+            // llama.cpp requires n_ubatch >= n_tokens for non-causal attention
+            // (used by pooling embedding models). Sizing ubatch to the context
+            // window prevents 500-800 char CJK chunks from failing ContextOverflow.
+            n_ubatch = n_ctx.clamp(64, 4096).min(n_ctx);
+            n_batch = n_batch.max(n_ubatch);
+        }
+        let max_gpu_layers = i32::try_from(facts.n_layer.saturating_add(1)).unwrap_or(i32::MAX);
         let mut applied_gpu_layers =
             if self.tuning.n_gpu_layers.is_some() || config.n_gpu_layers > 0 {
                 gpu_layers
             } else {
                 auto_plan.map_or(gpu_layers, |plan| plan.n_gpu_layers)
             };
+        if applied_gpu_layers > max_gpu_layers {
+            applied_gpu_layers = max_gpu_layers;
+        }
 
         // SAFETY: `model` is loaded and owned here; params are plain values.
         let mut ctx = unsafe {
@@ -730,27 +811,30 @@ impl Engine for LlamaEngine {
                 )
             };
         }
-        if ctx.is_null() && n_ctx > tuning::MIN_CTX {
-            let smaller = (n_ctx / 2).max(tuning::MIN_CTX);
+        // Never fall back to Q4_0 KV here: Q4_0 cache causes gibberish on
+        // models such as Qwen (see normalize_kv_type). Keep Q8_0 (or the F16
+        // fallback above) and halve the context instead.
+        let retry_floor = requested_ctx.min(tuning::MIN_CTX);
+        let mut retry_ctx = n_ctx;
+        while ctx.is_null() && retry_ctx > retry_floor {
+            retry_ctx = (retry_ctx / 2).max(retry_floor);
             tracing::warn!(
                 %model_id,
-                n_ctx = smaller,
-                "context allocation failed; retrying smaller with q4_0 KV"
+                n_ctx = retry_ctx,
+                kv = ?effective_kv,
+                "context allocation failed; retrying with smaller context"
             );
             ctx = unsafe {
                 init_context(
                     model,
-                    smaller,
+                    retry_ctx,
                     n_batch,
                     n_ubatch,
                     threads,
                     threads_batch,
-                    KvCacheType::Q4_0,
+                    effective_kv,
                 )
             };
-            if !ctx.is_null() {
-                effective_kv = KvCacheType::Q4_0;
-            }
         }
         if ctx.is_null() {
             // SAFETY: `model` is still owned here.
@@ -1068,7 +1152,7 @@ impl Engine for LlamaEngine {
 ///
 /// Leaves at least one token to decode: the sampler needs logits from the
 /// last prompt token, which only a forward pass produces.
-pub(crate) fn reusable_prefix(prompt: &[sys::llama_token], cached: &[sys::llama_token]) -> usize {
+pub fn reusable_prefix(prompt: &[sys::llama_token], cached: &[sys::llama_token]) -> usize {
     let mut reuse = 0usize;
     while reuse < prompt.len() && reuse < cached.len() && prompt[reuse] == cached[reuse] {
         reuse += 1;
@@ -1083,7 +1167,7 @@ pub(crate) fn reusable_prefix(prompt: &[sys::llama_token], cached: &[sys::llama_
 ///
 /// # Safety
 /// `ctx` must be a valid context owned by the caller.
-pub(crate) unsafe fn llama_clear(ctx: *mut sys::llama_context) {
+pub unsafe fn llama_clear(ctx: *mut sys::llama_context) {
     let memory = sys::llama_get_memory(ctx);
     if !memory.is_null() {
         sys::llama_memory_clear(memory, true);
@@ -1095,7 +1179,7 @@ pub(crate) unsafe fn llama_clear(ctx: *mut sys::llama_context) {
 ///
 /// # Safety
 /// `ctx` must be a valid context owned by the caller.
-unsafe fn process_tokens(
+pub unsafe fn process_tokens(
     ctx: *mut sys::llama_context,
     tokens: &[sys::llama_token],
     start_pos: i32,
@@ -1175,12 +1259,18 @@ pub(crate) unsafe fn render_prompt(
 
     let roles: Vec<CString> = messages
         .iter()
-        .map(|m| CString::new(m.role.as_bytes()).unwrap_or_default())
-        .collect();
+        .map(|m| {
+            CString::new(m.role.as_bytes())
+                .map_err(|_| EngineError::Other("message role contains NUL".into()))
+        })
+        .collect::<Result<_, _>>()?;
     let contents: Vec<CString> = messages
         .iter()
-        .map(|m| CString::new(m.content.as_bytes()).unwrap_or_default())
-        .collect();
+        .map(|m| {
+            CString::new(m.content.as_bytes())
+                .map_err(|_| EngineError::Other("message content contains NUL".into()))
+        })
+        .collect::<Result<_, _>>()?;
     let chat: Vec<sys::llama_chat_message> = roles
         .iter()
         .zip(&contents)
@@ -1220,7 +1310,7 @@ pub(crate) unsafe fn render_prompt(
 }
 
 /// Compile `template` once and reuse it while the text stays the same.
-fn cached_template<'a>(
+pub fn cached_template<'a>(
     cache: &'a mut Option<(String, crate::chat_template::ChatTemplate)>,
     template: &str,
 ) -> Result<&'a crate::chat_template::ChatTemplate, crate::chat_template::TemplateError> {
@@ -1360,8 +1450,14 @@ impl Drop for Sampler {
     }
 }
 
-/// Build the sampling chain: penalties -> top_k -> top_p -> temp -> grammar
+/// Build the sampling chain: grammar -> penalties -> top_k -> top_p -> temp
 /// -> distribution.
+///
+/// Grammar must run before top_k/top_p/temp (matching llama.cpp `common_sampler`).
+/// If top_k/top_p run first, the few surviving tokens may all be rejected by the
+/// grammar, leaving every logit at `-INFINITY`; `dist` then samples an arbitrary
+/// grammar-invalid token from NaN probabilities and `llama_grammar_accept_token`
+/// throws an uncaught C++ exception across the FFI boundary (aborting the process).
 ///
 /// # Safety
 /// `vocab` must belong to a loaded model and `grammar` must outlive the chain.
@@ -1378,6 +1474,18 @@ pub(crate) unsafe fn build_sampler(
     }
     let sampler = Sampler(chain);
 
+    if let Some(grammar) = grammar {
+        let root = c"root";
+        let grammar_sampler =
+            sys::llama_sampler_init_grammar(vocab, grammar.as_ptr(), root.as_ptr());
+        if grammar_sampler.is_null() {
+            // A null sampler in the chain dereferences on the first sample
+            // (llama.cpp has no null check); drop the chain and report a
+            // client error instead of crashing the process.
+            return Err(EngineError::InvalidGrammar);
+        }
+        sys::llama_sampler_chain_add(chain, grammar_sampler);
+    }
     let n_vocab = sys::llama_vocab_n_tokens(vocab);
     if sampling.repeat_penalty > 0.0 && sampling.repeat_penalty != 1.0 {
         sys::llama_sampler_chain_add(
@@ -1398,18 +1506,6 @@ pub(crate) unsafe fn build_sampler(
         sys::llama_sampler_chain_add(chain, sys::llama_sampler_init_top_p(sampling.top_p, 1));
     }
     sys::llama_sampler_chain_add(chain, sys::llama_sampler_init_temp(sampling.temperature));
-    if let Some(grammar) = grammar {
-        let root = c"root";
-        let grammar_sampler =
-            sys::llama_sampler_init_grammar(vocab, grammar.as_ptr(), root.as_ptr());
-        if grammar_sampler.is_null() {
-            // A null sampler in the chain dereferences on the first sample
-            // (llama.cpp has no null check); drop the chain and report a
-            // client error instead of crashing the process.
-            return Err(EngineError::InvalidGrammar);
-        }
-        sys::llama_sampler_chain_add(chain, grammar_sampler);
-    }
     let seed = if sampling.seed == 0 {
         DEFAULT_SEED
     } else {
@@ -1452,12 +1548,12 @@ extern "C" fn abort_callback(data: *mut c_void) -> bool {
 
 /// Buffers token bytes so that only complete UTF-8 text reaches the stream.
 #[derive(Default)]
-pub(crate) struct Utf8Buffer {
+pub struct Utf8Buffer {
     pending: Vec<u8>,
 }
 
 impl Utf8Buffer {
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> String {
+    pub fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
         let mut out = String::new();
         loop {
@@ -1491,7 +1587,16 @@ impl Utf8Buffer {
 
 #[cfg(test)]
 mod tests {
+    use crate::{Utf8Buffer, reusable_prefix};
+
     use super::*;
+
+    #[test]
+    fn q4_kv_is_normalized_to_q8() {
+        assert_eq!(normalize_kv_type(KvCacheType::Q4_0), KvCacheType::Q8_0);
+        assert_eq!(normalize_kv_type(KvCacheType::Q8_0), KvCacheType::Q8_0);
+        assert_eq!(normalize_kv_type(KvCacheType::F16), KvCacheType::F16);
+    }
 
     #[test]
     fn utf8_buffer_joins_split_sequences() {

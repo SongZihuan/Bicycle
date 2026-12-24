@@ -39,16 +39,22 @@ data class RepoCatalogEntry(
     val installedOnPhone: Boolean = false,
     val pcDownloadState: String = "",
     val pcDownloadError: String = "",
+    val pcReceivedBytes: Long = 0L,
     val downloadPath: String = "",
     val logoPath: String = "",
     val sources: List<ModelSourceInfo> = emptyList(),
     val rawJson: String = "",
+    /** Catalog `model_type` ("chat" / "embedding"); empty for legacy routers. */
+    val modelType: String = "",
 ) {
     /** Whether this entry is a text-embedding model rather than a chat LLM. */
     val isEmbedding: Boolean
-        get() {
+        get() = if (modelType.isNotBlank()) {
+            modelType.equals("embedding", ignoreCase = true)
+        } else {
+            // Fallback for older PCs whose manifest has no model_type.
             val text = "$id $family $displayName".lowercase()
-            return text.contains("embed") ||
+            text.contains("embed") ||
                 text.contains("bge") ||
                 text.contains("minilm")
         }
@@ -247,10 +253,12 @@ object RepoCatalog {
                         installedOnPhone = obj.optBoolean("installed", false),
                         pcDownloadState = obj.optString("download_state").trim(),
                         pcDownloadError = obj.optString("download_error").trim(),
+                        pcReceivedBytes = obj.optLong("pc_received_bytes", 0L),
                         downloadPath = obj.optString("download_path").trim(),
                         logoPath = obj.optString("logo_path").trim(),
                         sources = sources,
                         rawJson = runCatching { obj.toString(2) }.getOrElse { obj.toString() },
+                        modelType = obj.optString("model_type").trim(),
                     ),
                 )
             }
@@ -344,9 +352,9 @@ object RepoCatalog {
                     logo = spec?.logo.orEmpty(),
                     paramsB = spec?.paramsB ?: 0.0,
                     quant = info.quant.ifEmpty { spec?.quant.orEmpty() },
-                    file = spec?.file.orEmpty(),
+                    file = info.file.ifEmpty { spec?.file.orEmpty() },
                     sizeBytes = if (info.sizeBytes > 0) info.sizeBytes else (spec?.sizeBytes ?: 0L),
-                    sha256 = spec?.sha256.orEmpty(),
+                    sha256 = info.sha256.ifEmpty { spec?.sha256.orEmpty() },
                     nCtxMax = if (info.nCtxMax > 0) info.nCtxMax else (spec?.nCtxMax ?: 0),
                     nCtxDefault = if (info.nCtxDefault > 0) info.nCtxDefault else (spec?.nCtxDefault ?: 0),
                     chatTemplate = spec?.chatTemplate.orEmpty(),
@@ -357,10 +365,12 @@ object RepoCatalog {
                     installedOnPhone = info.installed,
                     pcDownloadState = info.downloadState,
                     pcDownloadError = info.downloadError,
+                    pcReceivedBytes = info.pcReceivedBytes,
                     downloadPath = spec?.downloadPath.orEmpty(),
                     logoPath = spec?.logoPath.orEmpty(),
                     sources = info.sources.ifEmpty { spec?.sources.orEmpty() },
                     rawJson = spec?.rawJson ?: buildJsonFromRepoInfo(info),
+                    modelType = spec?.modelType.orEmpty(),
                 )
             }
             return RepoCatalogSnapshot(
@@ -417,6 +427,9 @@ object RepoCatalog {
                 installedOnPhone = item.id in installedIds || (live?.installed == true),
                 pcDownloadState = live?.downloadState?.ifEmpty { item.pcDownloadState } ?: item.pcDownloadState,
                 pcDownloadError = live?.downloadError?.ifEmpty { item.pcDownloadError } ?: item.pcDownloadError,
+                pcReceivedBytes = if ((live?.pcReceivedBytes ?: 0L) > 0) live!!.pcReceivedBytes else item.pcReceivedBytes,
+                file = live?.file?.ifEmpty { item.file } ?: item.file,
+                sha256 = live?.sha256?.ifEmpty { item.sha256 } ?: item.sha256,
                 sources = if (!live?.sources.isNullOrEmpty()) live!!.sources else item.sources,
             )
         }.toMutableList()
@@ -431,13 +444,16 @@ object RepoCatalog {
                         .trim()
                         .ifEmpty { profileOf(extra.id).displayName },
                     quant = extra.quant,
+                    file = extra.file,
                     sizeBytes = extra.sizeBytes,
+                    sha256 = extra.sha256,
                     nCtxMax = extra.nCtxMax,
                     nCtxDefault = extra.nCtxDefault,
                     downloadedOnPc = extra.downloaded,
                     installedOnPhone = extra.id in installedIds || extra.installed,
                     pcDownloadState = extra.downloadState,
                     pcDownloadError = extra.downloadError,
+                    pcReceivedBytes = extra.pcReceivedBytes,
                     sources = extra.sources,
                     rawJson = buildJsonFromRepoInfo(extra),
                 ),
@@ -486,11 +502,14 @@ object RepoCatalog {
         put("id", info.id)
         put("display_name", info.displayName)
         put("quant", info.quant)
+        put("file", info.file)
         put("size_bytes", info.sizeBytes)
+        put("sha256", info.sha256)
         put("n_ctx_max", info.nCtxMax)
         put("n_ctx_default", info.nCtxDefault)
         put("downloaded", info.downloaded)
         put("installed", info.installed)
+        put("pc_received_bytes", info.pcReceivedBytes)
         if (info.downloadState.isNotEmpty()) put("download_state", info.downloadState)
         put(
             "sources",

@@ -1,18 +1,14 @@
 //! GBNF grammars for constrained decoding.
 //!
-//! The worker samples with a grammar when `GenerateRequest.grammar_gbnf` is
-//! set, which lets the router guarantee machine-readable output from small
-//! models: valid JSON for `response_format`, and a fixed tool-call envelope
-//! when `tools` are offered.
+//! The implementation lives in `bicycle-llm` together with the tool envelope
+//! it constrains; this module keeps the historical
+//! `crate::inference::grammar` path working for the router's provider API.
 
-use serde_json::Value;
+pub use bicycle_llm::agent::grammar::*;
 
-use crate::inference::tools::{ToolChoice, ToolSpec};
-
-/// Base JSON rules shared by every generated grammar.
-///
-/// Kept free of a `root` rule so callers can define their own entry point.
-const JSON_RULES: &str = r#"
+// Router OpenAI/Anthropic/Responses tool contract: generic prompt (no built-in
+// KB-agent rules) plus single- or multi-call JSON envelopes.
+const ROUTER_JSON_RULES: &str = r#"
 json-value ::= json-object | json-array | json-string | json-number | "true" | "false" | "null"
 json-object ::= "{" ws ( json-member ( ws "," ws json-member )* )? ws "}"
 json-member ::= json-string ws ":" ws json-value
@@ -29,235 +25,59 @@ json-exp ::= [eE] [+-]? [0-9]+
 ws ::= [ \t\n\r]*
 "#;
 
-/// Grammar for any JSON value.
-pub fn json_value_grammar() -> String {
-    format!("{JSON_RULES}\nroot ::= json-value\n")
-}
-
-/// Grammar for JSON matching a (subset of) JSON Schema.
+/// Grammar for local tool calling on the router's `/v1` endpoints.
 ///
-/// Supported: `type` (`object`, `array`, `string`, `number`, `integer`,
-/// `boolean`, `null`), `properties`/`required`, `items`, `enum`, `const`,
-/// `anyOf`/`oneOf`. Anything else degrades to a generic JSON value rather
-/// than rejecting the request.
-pub fn json_schema_grammar(schema: &Value) -> Result<String, String> {
-    let mut builder = SchemaBuilder::default();
-    let root = builder.schema(schema)?;
-    Ok(format!(
-        "{JSON_RULES}\n{}\nroot ::= {root}\n",
-        builder.rules.join("\n")
-    ))
-}
-
-/// Grammar for the tool-call envelope.
-///
-/// Every reply is one compact JSON object:
-///
-/// - `{"action":"tool","name":"<tool>","arguments":{...}}`
-/// - `{"action":"final","content":"<answer>"}`
-///
-/// `tool_choice` narrows the grammar: `required`/`function` forbid a final
-/// answer, so the model must call a tool.
-pub fn tool_envelope_grammar(tools: &[ToolSpec], choice: &ToolChoice) -> String {
+/// Supports three forms (key order fixed so streaming can parse incrementally):
+/// - `{"action":"final","content":"..."}`
+/// - `{"action":"tool","name":"...","arguments":{...}}`
+/// - `{"action":"tool","calls":[{"name":"...","arguments":{...}}, ...]}` (when
+///   `allow_parallel` is true)
+pub fn router_tool_grammar(
+    tools: &[bicycle_llm::agent::tools::ToolSpec],
+    choice: &bicycle_llm::agent::tools::ToolChoice,
+    allow_parallel: bool,
+) -> String {
+    use bicycle_llm::agent::tools::ToolChoice;
+    let allow_final = matches!(choice, ToolChoice::Auto | ToolChoice::None);
     let names: Vec<&str> = match choice {
         ToolChoice::Function(name) => vec![name.as_str()],
         _ => tools.iter().map(|tool| tool.name.as_str()).collect(),
     };
     let name_rule = names
         .iter()
-        .map(|name| literal(&serde_json::to_string(name).expect("tool name is a string")))
+        .map(|name| {
+            let lit = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_owned());
+            let mut quoted = String::from("\"");
+            for ch in lit.chars() {
+                match ch {
+                    '\\' => quoted.push_str("\\\\"),
+                    '"' => quoted.push_str("\\\""),
+                    other => quoted.push(other),
+                }
+            }
+            quoted.push('"');
+            quoted
+        })
         .collect::<Vec<_>>()
         .join(" | ");
-    // `{{`/`}}` are format escapes; the grammar itself has single braces.
-    let final_rule = r#""{{\"action\":\"final\",\"content\":" json-string "}""#;
-    let tool_rule = format!(
+
+    // Interpolated by name below (not via format! itself): single `{`, no `}}`.
+    let final_rule = r#""{\"action\":\"final\",\"content\":" json-string "}""#;
+    let single_tool = format!(
         r#""{{\"action\":\"tool\",\"name\":" ({name_rule}) ",\"arguments\":" json-value "}}""#
     );
-    let root = match choice {
-        ToolChoice::Required | ToolChoice::Function(_) => "tool-call",
-        _ => "final | tool-call",
+    let call_item = format!(r#""{{\"name\":" ({name_rule}) ",\"arguments\":" json-value "}}""#);
+    let multi_tool = format!(
+        r#""{{\"action\":\"tool\",\"calls\":[" ws {call_item} ( ws \",\" ws {call_item} )* ws "]}}""#
+    );
+
+    let root = match (allow_final, allow_parallel) {
+        (true, true) => "final | tool-single | tool-multi",
+        (true, false) => "final | tool-single",
+        (false, true) => "tool-single | tool-multi",
+        (false, false) => "tool-single",
     };
-    format!("{JSON_RULES}\nroot ::= {root}\nfinal ::= {final_rule}\ntool-call ::= {tool_rule}\n")
-}
-
-/// Quote `text` as a GBNF literal (it matches exactly, escapes included).
-fn literal(text: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// Builds a grammar from a JSON Schema, naming each nested rule `sN`.
-#[derive(Default)]
-struct SchemaBuilder {
-    rules: Vec<String>,
-    next: usize,
-}
-
-impl SchemaBuilder {
-    fn add(&mut self, body: impl Into<String>) -> String {
-        let name = format!("s{}", self.next);
-        self.next += 1;
-        self.rules.push(format!("{name} ::= {}", body.into()));
-        name
-    }
-
-    fn schema(&mut self, schema: &Value) -> Result<String, String> {
-        if let Some(constant) = schema.get("const") {
-            return Ok(self.add(literal(
-                &serde_json::to_string(constant).expect("JSON is serializable"),
-            )));
-        }
-        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-            if values.is_empty() {
-                return Err("`enum` must not be empty".into());
-            }
-            let alternatives = values
-                .iter()
-                .map(|value| literal(&serde_json::to_string(value).expect("JSON is serializable")))
-                .collect::<Vec<_>>()
-                .join(" | ");
-            return Ok(self.add(alternatives));
-        }
-        for key in ["anyOf", "oneOf"] {
-            if let Some(options) = schema.get(key).and_then(Value::as_array) {
-                if options.is_empty() {
-                    return Err(format!("`{key}` must not be empty"));
-                }
-                let alternatives = options
-                    .iter()
-                    .map(|option| self.schema(option))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join(" | ");
-                return Ok(self.add(alternatives));
-            }
-        }
-        match schema.get("type").and_then(Value::as_str) {
-            Some("string") => Ok("json-string".into()),
-            Some("number") => Ok("json-number".into()),
-            Some("integer") => Ok("json-int".into()),
-            Some("boolean") => Ok(self.add(r#""true" | "false""#)),
-            Some("null") => Ok(self.add(r#""null""#)),
-            Some("array") => {
-                let item = match schema.get("items") {
-                    Some(items) => self.schema(items)?,
-                    None => "json-value".into(),
-                };
-                Ok(self.add(format!(
-                    r#""[" ws ( {item} ( ws "," ws {item} )* )? ws "]""#
-                )))
-            }
-            Some("object") => self.object(schema),
-            Some(other) => Err(format!("unsupported schema type {other:?}")),
-            None if schema.get("properties").is_some() => self.object(schema),
-            None => Ok("json-value".into()),
-        }
-    }
-
-    fn object(&mut self, schema: &Value) -> Result<String, String> {
-        let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-            return Ok("json-object".into());
-        };
-        let required: Vec<&str> = schema
-            .get("required")
-            .and_then(Value::as_array)
-            .map(|names| names.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        let mut required_members = Vec::new();
-        let mut optional_members = Vec::new();
-        for (name, subschema) in properties {
-            let value = self.schema(subschema)?;
-            let key = literal(&serde_json::to_string(name).expect("property name is a string"));
-            let member = self.add(format!("{key} ws \":\" ws {value}"));
-            if required.contains(&name.as_str()) {
-                required_members.push(member);
-            } else {
-                optional_members.push(member);
-            }
-        }
-
-        let mut body = String::from(r#""{" ws "#);
-        if required_members.is_empty() {
-            if !optional_members.is_empty() {
-                let optional = optional_members.join(" | ");
-                body.push_str(&format!(
-                    r#"( {optional} ( ws "," ws ( {optional} ) )* )? "#
-                ));
-            }
-        } else {
-            body.push_str(&required_members.join(r#" ws "," ws "#));
-            if !optional_members.is_empty() {
-                let optional = optional_members.join(" | ");
-                body.push_str(&format!(r#" ( ws "," ws ( {optional} ) )* "#));
-            }
-        }
-        body.push_str(r#"ws "}""#);
-        Ok(self.add(body))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    fn tool(name: &str) -> ToolSpec {
-        ToolSpec {
-            name: name.into(),
-            description: String::new(),
-            parameters: json!({ "type": "object" }),
-        }
-    }
-
-    #[test]
-    fn json_grammar_has_a_root() {
-        let grammar = json_value_grammar();
-        assert!(grammar.contains("root ::= json-value"));
-        assert!(grammar.contains("json-object ::="));
-    }
-
-    #[test]
-    fn schema_grammar_builds_objects_and_enums() {
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "name": { "type": "string" },
-                "age": { "type": "integer" },
-                "level": { "enum": ["junior", "senior"] }
-            },
-            "required": ["name", "level"]
-        });
-        let grammar = json_schema_grammar(&schema).unwrap();
-        assert!(grammar.contains("root ::= s"));
-        // The `level` enum becomes a literal alternation.
-        assert!(grammar.contains(r#""\"junior\"" | "\"senior\"""#));
-        assert!(grammar.contains(r#"ws "}""#));
-    }
-
-    #[test]
-    fn envelope_grammar_respects_tool_choice() {
-        let tools = [tool("read_file"), tool("kb_search")];
-        let auto = tool_envelope_grammar(&tools, &ToolChoice::Auto);
-        assert!(auto.contains("root ::= final | tool-call"));
-        assert!(auto.contains(r#"read_file"#));
-        assert!(auto.contains(r#"kb_search"#));
-
-        let required = tool_envelope_grammar(&tools, &ToolChoice::Required);
-        assert!(required.contains("root ::= tool-call"));
-
-        let named = tool_envelope_grammar(&tools, &ToolChoice::Function("read_file".into()));
-        assert!(named.contains("root ::= tool-call"));
-        assert!(!named.contains("kb_search"));
-    }
+    format!(
+        "{ROUTER_JSON_RULES}\nroot ::= {root}\nfinal ::= {final_rule}\ntool-single ::= {single_tool}\ntool-multi ::= {multi_tool}\ncall-item ::= {call_item}\n"
+    )
 }

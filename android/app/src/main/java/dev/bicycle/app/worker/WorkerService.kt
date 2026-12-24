@@ -40,6 +40,8 @@ import dev.bicycle.app.state.SyncStatus
 import dev.bicycle.app.state.SyncTaskState
 import dev.bicycle.app.state.SyncTasks
 import dev.bicycle.app.state.WorkerState
+import dev.bicycle.app.state.profileOf
+import dev.bicycle.app.ui.UiMessages
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -63,6 +65,8 @@ class WorkerService : Service() {
         const val ACTION_STOP = "dev.bicycle.app.action.STOP"
         const val ACTION_RESTART = "dev.bicycle.app.action.RESTART"
         const val ACTION_CALIBRATE = "dev.bicycle.app.action.CALIBRATE"
+        const val ACTION_SWITCH_MODEL = "dev.bicycle.app.action.SWITCH_MODEL"
+        private const val EXTRA_MODEL_ID = "dev.bicycle.app.extra.MODEL_ID"
 
         @Volatile
         var running: Boolean = false
@@ -84,6 +88,18 @@ class WorkerService : Service() {
             context.startService(
                 Intent(context, WorkerService::class.java).setAction(ACTION_CALIBRATE),
             )
+        }
+
+        /**
+         * Loads [modelId] into the `:llm` engine immediately without tearing
+         * down the router session. Starts the foreground service first when
+         * it is not running yet.
+         */
+        fun switchModel(context: Context, modelId: String) {
+            val intent = Intent(context, WorkerService::class.java)
+                .setAction(ACTION_SWITCH_MODEL)
+                .putExtra(EXTRA_MODEL_ID, modelId)
+            context.startForegroundService(intent)
         }
 
         /** Tear the current session down and connect again (re-pairing). */
@@ -138,7 +154,6 @@ class WorkerService : Service() {
             val current = handle
             if (current != 0L && NativeWorker.available()) NativeWorker.wantModel(current, modelId)
         }
-
         /**
          * Queues a model sync and makes sure the foreground service runs it.
          *
@@ -169,7 +184,7 @@ class WorkerService : Service() {
                         AppLog.warn(TAG, "无法暂停同步（原生会话未响应）：$modelId")
                     }
                 }
-                SyncTaskState.Queued -> SyncTasks.markPaused(context, modelId)
+                SyncTaskState.Queued, SyncTaskState.WaitingPc -> SyncTasks.markPaused(context, modelId)
                 else -> Unit
             }
         }
@@ -186,7 +201,7 @@ class WorkerService : Service() {
 
         /** Pauses (when needed) and forgets one task. */
         fun removeSyncTask(context: Context, modelId: String) {
-            if (SyncTasks.find(modelId)?.active == true) pauseSync(context, modelId)
+            if (SyncTasks.find(modelId)?.waiting == true) pauseSync(context, modelId)
             SyncTasks.remove(context, modelId)
         }
 
@@ -210,18 +225,26 @@ class WorkerService : Service() {
             val status = WorkerState.status.value
             if (!status.online) return
             val running = status.sync
-            if (running != null && running.phase in setOf("downloading", "verifying")) return
+            if (running != null && running.phase in setOf("downloading", "verifying")) {
+                // Only block on real transfers; a task already failed/paused
+                // locally must not deadlock the queue on a stale status frame.
+                val tracked = SyncTasks.find(running.modelId)
+                if (tracked == null || tracked.active) return
+            }
             val next = SyncTasks.nextQueued() ?: return
-            SyncTasks.markDispatched(context, next.modelId)
-            runCatching { NativeWorker.wantModel(current, next.modelId) }
-                .onFailure { err ->
-                    SyncTasks.markFailed(context, next.modelId, "无法请求同步：${err.message}")
-                }
+            val queued = runCatching { NativeWorker.wantModel(current, next.modelId) }.getOrDefault(0) == 1
+            if (queued) {
+                SyncTasks.markDispatched(context, next.modelId)
+            } else {
+                AppLog.warn(TAG, "同步请求暂未发出（会话队列已满或已断开）：${next.modelId}")
+            }
         }
     }
 
     @Volatile
     private var bridge: LlmBridge? = null
+
+    private val switchInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -276,6 +299,25 @@ class WorkerService : Service() {
                 return START_NOT_STICKY
             }
 
+            ACTION_SWITCH_MODEL -> {
+                val modelId = intent.getStringExtra(EXTRA_MODEL_ID).orEmpty()
+                if (modelId.isEmpty()) {
+                    UiMessages.show("模型 ID 为空，无法切换")
+                    return START_NOT_STICKY
+                }
+                promoteToForeground("正在切换模型：$modelId…")
+                WorkerState.publishSwitching(modelId)
+                if (handle == 0L && !startWorker()) {
+                    WorkerState.publishSwitching("")
+                    UiMessages.show("推理服务启动失败，无法切换模型")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                scheduleDiscoverCheck(1_000)
+                switchModelInternal(modelId)
+                return START_STICKY
+            }
+
             else -> {
                 // A null intent means the system restarted the service after
                 // killing the process: reconnect with the stored pairing.
@@ -326,6 +368,62 @@ class WorkerService : Service() {
                     AppLog.warn(TAG, "CPU 校准失败：${err.message}")
                 }
         }, "thread-calibration").start()
+    }
+
+    /**
+     * Switches the resident model on a background thread via [LlmBridge.load].
+     *
+     * Keeping the session alive means `activeModel` on the router updates on
+     * the next status report, and a later router load for another model still
+     * works normally. On success the switched model also becomes the startup
+     * preload default so a restart keeps it.
+     */
+    private fun switchModelInternal(modelId: String) {
+        val bridge = this.bridge
+        if (bridge == null) {
+            WorkerState.publishSwitching("")
+            UiMessages.show("推理引擎未就绪，请稍后再试")
+            return
+        }
+        if (WorkerState.status.value.generating) {
+            WorkerState.publishSwitching("")
+            UiMessages.show("正在生成回复，请稍后再切换模型")
+            return
+        }
+        if (!switchInProgress.compareAndSet(false, true)) {
+            // Another switch thread owns clearing `switchingModel`.
+            UiMessages.show("正在切换模型，请稍候…")
+            return
+        }
+        WorkerState.publishSwitching(modelId)
+        val displayName = profileOf(modelId).displayName
+        Thread({
+            try {
+                val prefs = EnginePrefs(this@WorkerService)
+                bridge.load(modelId, prefs.lastNCtx)
+                prefs.defaultModel = modelId
+                AppLog.info(TAG, "已手动切换模型：$modelId")
+                UiMessages.show("已切换模型：$displayName")
+                // Push the switched model and its inference parameters to the
+                // router right away instead of waiting for the next tick.
+                val config = bridge.currentEngineConfig().ifEmpty {
+                    WorkerState.status.value.engineConfig
+                }
+                if (config.isNotEmpty()) WorkerState.publishEngineConfig(config)
+                lastReportedEngine = modelId to config
+                val currentHandle = handle
+                if (currentHandle != 0L) {
+                    runCatching { NativeWorker.reportEngineState(currentHandle, modelId, config) }
+                }
+            } catch (err: Exception) {
+                AppLog.error(TAG, "切换模型失败：${err.message ?: err}")
+                UiMessages.show("切换模型失败：${err.message ?: "加载异常"}")
+            } finally {
+                WorkerState.publishSwitching("")
+                switchInProgress.set(false)
+                tickerHandler?.post { refreshNotification() }
+            }
+        }, "model-switch").start()
     }
 
     /** Starts the worker session; returns false when it cannot start. */
@@ -434,6 +532,7 @@ class WorkerService : Service() {
         lastOnline = null
         lastSyncPhase = null
         lastModel = null
+        lastReportedEngine = null
         WorkerState.publishCalibration()
         WorkerState.publishStopped()
         if (hadSession) AppLog.info(TAG, "推理服务已停止")
@@ -666,6 +765,7 @@ class WorkerService : Service() {
         // Connected: no need to keep browsing for the router.
         if (status?.online == true && discovery != null) mainHandler.post { stopDiscovery() }
         val model = runCatching { bridge?.activeModel() }.getOrNull().orEmpty()
+        reportEngineToRouter(status, model)
         WorkerState.publishSession(
             running = status?.running == true,
             online = status?.online == true,
@@ -677,12 +777,15 @@ class WorkerService : Service() {
             failedAttempts = status?.failedAttempts ?: 0,
             retryInMs = status?.retryInMs ?: 0,
         )
-        // Fold the same frame into the sync queue, expire stalled tasks and
-        // start the next queued download once the worker is online.
-        SyncTasks.observe(this, status?.sync)
+        // Fold every progress frame (not just the latest one) into the sync
+        // queue, overlay PC download progress/errors, expire stalled tasks
+        // and start the next queued download once the worker is online.
+        val syncEvents = status?.syncEvents?.takeIf { it.isNotEmpty() } ?: listOfNotNull(status?.sync)
+        for (event in syncEvents) SyncTasks.observe(this, event)
+        SyncTasks.mergePcState(this, status?.repo?.models, status?.repo?.error.orEmpty())
         SyncTasks.tick(this)
         dispatchNextSync(this)
-        logTransitions(status, model)
+        logTransitions(status, model, syncEvents)
 
         val sync = status?.sync
         val queued = SyncTasks.queuedCount()
@@ -691,7 +794,7 @@ class WorkerService : Service() {
             status == null || !status.running -> "服务已退出"
             sync?.phase == "downloading" -> "同步模型 ${sync.modelId} (${sync.percent}%)"
             sync?.phase == "verifying" -> "校验模型 ${sync.modelId}"
-            sync?.phase == "failed" -> "运行中 · 模型同步失败"
+            sync?.phase == "failed" && sync.error != "cancelled" -> "运行中 · 模型同步失败"
             !status.online ->
                 if (status.failedAttempts > 0) {
                     "重连路由端中…（第 ${status.failedAttempts} 次）"
@@ -710,8 +813,40 @@ class WorkerService : Service() {
     private var lastOnline: Boolean? = null
     private var lastSyncPhase: String? = null
     private var lastModel: String? = null
+    /** Last (activeModel, engineConfigJson) pair pushed to the Rust session. */
+    private var lastReportedEngine: Pair<String, String>? = null
 
-    private fun logTransitions(status: NativeStatus?, model: String) {
+    /**
+     * Reconciles the model actually resident in `:llm` (and its resolved
+     * inference parameters) into the Rust session whenever connected.
+     *
+     * Covers states the Rust runner did not itself initiate: startup
+     * `preloadDefault`, local switches, and reloads after a `:llm` restart.
+     * Reconnects re-push from a clean baseline because offline resets
+     * `lastReportedEngine`.
+     */
+    private fun reportEngineToRouter(status: NativeStatus?, model: String) {
+        val currentHandle = handle
+        if (currentHandle == 0L || status?.online != true || !NativeWorker.available()) {
+            lastReportedEngine = null
+            return
+        }
+        val config = if (model.isEmpty()) {
+            ""
+        } else {
+            WorkerState.status.value.engineConfig.ifEmpty {
+                bridge?.currentEngineConfig().orEmpty().also {
+                    if (it.isNotEmpty()) WorkerState.publishEngineConfig(it)
+                }
+            }
+        }
+        val next = model to config
+        if (next == lastReportedEngine) return
+        runCatching { NativeWorker.reportEngineState(currentHandle, model, config) }
+            .onSuccess { lastReportedEngine = next }
+    }
+
+    private fun logTransitions(status: NativeStatus?, model: String, syncEvents: List<SyncStatus>) {
         val online = status?.online == true
         val previousOnline = lastOnline
         lastOnline = online
@@ -723,14 +858,24 @@ class WorkerService : Service() {
             }
         }
 
+        // Non-terminal phases from the latest frame; terminal frames are
+        // logged once each from the full event list below.
         val sync = status?.sync
         if (sync?.phase != lastSyncPhase) {
             lastSyncPhase = sync?.phase
             when (sync?.phase) {
                 "downloading" -> AppLog.info(TAG, "开始同步模型 ${sync.modelId}")
                 "verifying" -> AppLog.info(TAG, "校验模型 ${sync.modelId}")
-                "done" -> AppLog.info(TAG, "模型同步完成：${sync.modelId}")
-                "failed" -> AppLog.error(TAG, "模型同步失败：${sync.error.ifEmpty { sync.modelId }}")
+            }
+        }
+        for (event in syncEvents) {
+            when (event.phase) {
+                "done" -> AppLog.info(TAG, "模型同步完成：${event.modelId}")
+                "failed" -> if (event.error != "cancelled") {
+                    AppLog.error(TAG, "模型同步失败（${event.modelId}）：${event.error.ifEmpty { "未知错误" }}")
+                } else {
+                    AppLog.warn(TAG, "模型同步已取消（将断点续传）：${event.modelId}")
+                }
             }
         }
 
@@ -751,6 +896,8 @@ class WorkerService : Service() {
         val running: Boolean,
         val online: Boolean,
         val sync: SyncStatus?,
+        /** Ordered progress events since the previous status poll. */
+        val syncEvents: List<SyncStatus> = emptyList(),
         /** PC model repository, present after a repository request. */
         val repo: RepoSnapshot? = null,
         /** Why the last connect attempt failed; empty once online. */
@@ -761,24 +908,34 @@ class WorkerService : Service() {
         val retryInMs: Long = 0,
     )
 
+    private fun parseSync(obj: JSONObject): SyncStatus = SyncStatus(
+        modelId = obj.optString("model_id"),
+        receivedBytes = obj.optLong("received_bytes"),
+        totalBytes = obj.optLong("total_bytes"),
+        phase = obj.optString("phase"),
+        error = obj.optString("error"),
+        url = obj.optString("url"),
+    )
+
     private fun sessionStatus(): NativeStatus? {
         val json = runCatching { NativeWorker.status(handle) }.getOrNull() ?: return null
         return runCatching {
             val obj = JSONObject(json)
-            val sync = obj.optJSONObject("sync")?.let {
-                SyncStatus(
-                    modelId = it.optString("model_id"),
-                    receivedBytes = it.optLong("received_bytes"),
-                    totalBytes = it.optLong("total_bytes"),
-                    phase = it.optString("phase"),
-                    error = it.optString("error"),
-                    url = it.optString("url"),
-                )
+            val sync = obj.optJSONObject("sync")?.let(::parseSync)
+            val eventsJson = obj.optJSONArray("sync_events")
+            val syncEvents = buildList {
+                if (eventsJson != null) {
+                    for (index in 0 until eventsJson.length()) {
+                        val item = eventsJson.optJSONObject(index) ?: continue
+                        add(parseSync(item))
+                    }
+                }
             }
             NativeStatus(
                 running = obj.optBoolean("running"),
                 online = obj.optBoolean("online"),
                 sync = sync,
+                syncEvents = syncEvents,
                 repo = parseRepo(obj),
                 linkError = obj.optString("link_error"),
                 failedAttempts = obj.optInt("failed_attempts"),
@@ -820,6 +977,9 @@ class WorkerService : Service() {
                         downloadState = model.optString("download_state"),
                         downloadError = model.optString("download_error"),
                         sources = sources,
+                        file = model.optString("file"),
+                        sha256 = model.optString("sha256"),
+                        pcReceivedBytes = model.optLong("pc_received_bytes"),
                     ),
                 )
             }

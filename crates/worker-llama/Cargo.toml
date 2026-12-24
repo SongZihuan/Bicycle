@@ -14,3 +14,6 @@ minijinja = { version = "3", features = ["json", "serde"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+bicycle-llm = { path = "../llm" }

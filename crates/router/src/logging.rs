@@ -110,10 +110,10 @@ pub fn prune(dir: &Path, prefix: &str, max_files: usize) -> std::io::Result<usiz
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use super::*;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()

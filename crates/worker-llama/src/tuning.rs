@@ -10,14 +10,18 @@
 
 use crate::{KvCacheType, ModelLoadMode};
 
-/// Smallest context worth creating: below this most chat prompts overflow.
-pub(crate) const MIN_CTX: u32 = 512;
+/// Smallest context auto-tuning (and OOM retries) may shrink to. 4096 matches
+/// the smallest context preset in the Android tuning UI and leaves room for a
+/// tool protocol prompt plus several tool rounds. Explicit user requests below
+/// this (e.g. 512-token embedding models) are still honored via `context_target`
+/// and the OOM `retry_floor`.
+pub const MIN_CTX: u32 = 4096;
 
 /// Upper bound for the logical batch (prompt chunks are split to fit).
 const MAX_BATCH: u32 = 2048;
 
-const MIB: u64 = 1024 * 1024;
-const GIB: u64 = 1024 * MIB;
+pub const MIB: u64 = 1024 * 1024;
+pub const GIB: u64 = 1024 * MIB;
 
 /// Share of `MemAvailable` the engine may plan with. The rest is headroom for
 /// the UI process, page cache and the kernel's own reclaim.
@@ -30,7 +34,7 @@ const INITIAL_RESERVE: u64 = GIB;
 
 /// Memory-relevant facts read from a loaded GGUF model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ModelFacts {
+pub struct ModelFacts {
     /// Weight bytes reported by llama.cpp (or the on-disk size when larger).
     pub weights_bytes: u64,
     pub n_layer: u32,
@@ -51,7 +55,7 @@ impl ModelFacts {
     /// Each layer stores one K and one V tensor with
     /// `n_head_kv * head_dim` elements. Quantized types are blocked (32
     /// values per block), so the block count is rounded up per tensor.
-    pub(crate) fn kv_bytes_per_token(self, kv: KvCacheType) -> u64 {
+    pub fn kv_bytes_per_token(self, kv: KvCacheType) -> u64 {
         // One K (or V) tensor per layer, blocked independently.
         let elements_per_tensor = u64::from(self.n_head_kv.max(1)).saturating_mul(self.head_dim());
         let bytes_per_tensor = match kv {
@@ -68,7 +72,7 @@ impl ModelFacts {
 
 /// Parameters derived from the device and the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AutoPlan {
+pub struct AutoPlan {
     pub n_ctx: u32,
     pub kv_type: KvCacheType,
     pub load_mode: ModelLoadMode,
@@ -81,7 +85,7 @@ pub(crate) struct AutoPlan {
 /// Plan a load for `requested_ctx` on a device with `available_bytes` free.
 ///
 /// `gpu_offload` reflects whether the linked llama.cpp has a GPU backend.
-pub(crate) fn plan(
+pub fn plan(
     requested_ctx: u32,
     model: ModelFacts,
     available_bytes: u64,
@@ -123,7 +127,7 @@ pub(crate) fn plan(
 /// Pick mlock vs mmap before the model is loaded, when only its file size is
 /// known. A model that fits comfortably is pinned; otherwise pages stay
 /// reclaimable instead of risking the low-memory killer.
-pub(crate) fn initial_load_mode(file_bytes: u64, available_bytes: u64) -> ModelLoadMode {
+pub fn initial_load_mode(file_bytes: u64, available_bytes: u64) -> ModelLoadMode {
     if file_bytes.saturating_add(INITIAL_RESERVE) <= memory_budget(available_bytes) {
         ModelLoadMode::Mlock
     } else {
@@ -132,12 +136,12 @@ pub(crate) fn initial_load_mode(file_bytes: u64, available_bytes: u64) -> ModelL
 }
 
 /// Bytes the engine may plan with, leaving headroom on top of MemAvailable.
-pub(crate) fn memory_budget(available_bytes: u64) -> u64 {
+pub fn memory_budget(available_bytes: u64) -> u64 {
     available_bytes.saturating_mul(BUDGET_NUM) / BUDGET_DEN
 }
 
 fn context_target(requested: u32, n_ctx_train: u32) -> u32 {
-    let requested = requested.max(MIN_CTX);
+    let requested = requested.max(1);
     if n_ctx_train >= MIN_CTX {
         requested.min(n_ctx_train)
     } else {
@@ -184,24 +188,13 @@ fn choose_kv_and_ctx(
     compute: u64,
     target: u32,
 ) -> (KvCacheType, u32) {
+    // Never trade KV precision below Q8_0: Q4_0 KV destroys attention quality
+    // on models like Qwen (gibberish output). Shrink the context instead.
     let q8_fit = context_fit(model, budget, compute, KvCacheType::Q8_0);
     if q8_fit >= target {
-        return (KvCacheType::Q8_0, target);
-    }
-
-    let q4_fit = context_fit(model, budget, compute, KvCacheType::Q4_0);
-    if q4_fit >= target {
-        return (KvCacheType::Q4_0, target);
-    }
-
-    // Neither type holds the whole request. Keep Q8 while it covers at least
-    // half the request; below that the extra context is worth more than the
-    // KV precision.
-    let q8_floor = (target / 2).max(MIN_CTX);
-    if q8_fit >= q8_floor {
-        (KvCacheType::Q8_0, q8_fit.max(MIN_CTX))
+        (KvCacheType::Q8_0, target)
     } else {
-        (KvCacheType::Q4_0, q4_fit.max(MIN_CTX))
+        (KvCacheType::Q8_0, q8_fit.max(MIN_CTX))
     }
 }
 
@@ -216,7 +209,14 @@ fn fits(model: ModelFacts, budget: u64, compute: u64, n_ctx: u32, kv: KvCacheTyp
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::GIB;
+    use super::MIB;
+    use super::MIN_CTX;
+    use super::ModelFacts;
+    use super::initial_load_mode;
+    use super::memory_budget;
+    use super::plan;
+    use crate::{KvCacheType, ModelLoadMode};
 
     fn stories_3b() -> ModelFacts {
         ModelFacts {
@@ -271,24 +271,29 @@ mod tests {
     fn oversized_model_falls_back_to_small_context_and_mmap() {
         let plan = plan(8192, llama_7b(), 4 * GIB, false);
 
-        assert_eq!(plan.kv_type, KvCacheType::Q4_0);
+        assert_eq!(plan.kv_type, KvCacheType::Q8_0);
         assert_eq!(plan.n_ctx, MIN_CTX);
         assert_eq!(plan.load_mode, ModelLoadMode::Mmap);
         assert_eq!(plan.n_ubatch, 128);
     }
 
     #[test]
-    fn q4_kv_is_chosen_when_q8_holds_less_than_half() {
-        // 7B on 7GB available: Q8 cannot hold half of 8192, Q4 holds more.
+    fn q4_kv_is_never_planned_even_when_q8_holds_less_than_half() {
+        // 7B on 7GB available: Q8 cannot hold half of 8192, but Q4 is never
+        // used because it produces gibberish on sensitive models. Shrink ctx.
         let plan = plan(8192, llama_7b(), 7 * GIB, false);
 
-        assert_eq!(plan.kv_type, KvCacheType::Q4_0);
+        assert_eq!(plan.kv_type, KvCacheType::Q8_0);
         assert!(
-            plan.n_ctx > 4096,
-            "Q4 should buy more than half: {}",
+            plan.n_ctx >= MIN_CTX,
+            "context keeps the floor: {}",
             plan.n_ctx
         );
-        assert!(plan.n_ctx < 8192);
+        assert!(
+            plan.n_ctx < 8192,
+            "context shrinks to fit Q8 KV: {}",
+            plan.n_ctx
+        );
     }
 
     #[test]
@@ -306,6 +311,20 @@ mod tests {
 
         assert_eq!(plan.n_ctx, 1024);
         assert_eq!(plan.kv_type, KvCacheType::Q8_0);
+    }
+
+    #[test]
+    fn auto_shrink_never_drops_below_4k() {
+        assert_eq!(MIN_CTX, 4096);
+        // A 7B model on a tight 5GB budget cannot hold 8192 Q8 KV; the floor
+        // is 4096 rather than an unusable tiny window.
+        let tight = plan(8192, llama_7b(), 5 * GIB, false);
+        assert_eq!(tight.n_ctx, 4096);
+        // Mid-range budgets that fit e.g. 6144 tokens keep the larger size.
+        for avail in [6, 7, 8] {
+            let plan = plan(8192, stories_3b(), avail * GIB, false);
+            assert!(plan.n_ctx >= 4096, "avail {avail} GiB -> {}", plan.n_ctx);
+        }
     }
 
     #[test]

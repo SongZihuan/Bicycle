@@ -113,9 +113,10 @@ pub enum RegistryError {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use super::*;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
 
     fn temp_file(name: &str) -> PathBuf {
         let nanos = SystemTime::now()

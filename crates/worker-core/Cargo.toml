@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 bicycle-protocol = { workspace = true }
 hyper-util = { workspace = true }
+hex = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }

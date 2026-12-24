@@ -11,15 +11,15 @@ use std::{
 
 use crate::inference::InferenceContext;
 use crate::{
-    control::scheduler::{RouteError, RouteRequest},
-    control::worker_link::{Generation, LinkError, RequestKind},
+    control::nodes::scheduler::{RouteError, RouteRequest},
+    control::nodes::worker_link::{Generation, LinkError, RequestKind},
     conversations::store::{MessageMeta, MessageStatus, SessionStore},
 };
 use bicycle_protocol::{
-    openai::{FinishReason as OpenAiFinish, Stop, Usage},
+    openai::{self, FinishReason as OpenAiFinish, Stop, Usage},
     v1::{
         BusyPolicy, ChatMessage, ErrorCode, FinishReason, GenerateRequest, RequestError,
-        SwitchPhase, SwitchRequest, gen_event, router_message, worker_message,
+        SamplingParams, SwitchPhase, SwitchRequest, gen_event, router_message, worker_message,
     },
 };
 
@@ -32,6 +32,70 @@ pub const MAX_PLACEMENT_RETRIES: usize = 1;
 /// How many times a prompt may be trimmed when it overflows the context.
 pub const MAX_CONTEXT_TRIMS: usize = 2;
 
+/// Prompt budget left after the model's answer and safety framing.
+///
+/// Every HTTP surface uses this so a long replayed session cannot overflow a
+/// phone's context before the worker gets a chance to trim it.
+pub fn history_budget(default_ctx: u32, max_tokens: u32) -> usize {
+    (default_ctx as usize)
+        .saturating_sub(max_tokens as usize)
+        .saturating_sub(256)
+        .max(256)
+}
+
+/// Fit replayed history into a prompt budget.
+///
+/// Leading system messages are kept (truncated only when they alone exceed a
+/// third of the budget). The newest turns are then kept until the budget is
+/// full; the very latest turn is always represented, truncated if necessary.
+/// This is the router-side use of the `bicycle-llm` context layer: small
+/// models should never receive an unbounded transcript.
+pub fn fit_messages(mut messages: Vec<ChatMessage>, budget_tokens: usize) -> Vec<ChatMessage> {
+    use bicycle_llm::context::{estimate_tokens, truncate_to_tokens};
+
+    if budget_tokens == 0 || messages.is_empty() {
+        return messages;
+    }
+    let split = messages
+        .iter()
+        .position(|message| message.role != "system")
+        .unwrap_or(messages.len());
+    let tail = messages.split_off(split);
+    let mut system = messages;
+    let system_budget = (budget_tokens / 3).max(32);
+    let mut used = 0usize;
+    for message in &mut system {
+        let tokens = estimate_tokens(&message.content) + 4;
+        if used + tokens > system_budget {
+            message.content =
+                truncate_to_tokens(&message.content, system_budget.saturating_sub(used + 4));
+        }
+        used = used.saturating_add(estimate_tokens(&message.content) + 4);
+    }
+
+    let mut kept = Vec::new();
+    for mut message in tail.into_iter().rev() {
+        let tokens = estimate_tokens(&message.content) + 4;
+        if kept.is_empty() {
+            let room = budget_tokens.saturating_sub(used);
+            if tokens > room {
+                message.content = truncate_to_tokens(&message.content, room.saturating_sub(4));
+            }
+            used = used.saturating_add(estimate_tokens(&message.content) + 4);
+            kept.push(message);
+            continue;
+        }
+        if used.saturating_add(tokens) > budget_tokens {
+            break;
+        }
+        used = used.saturating_add(tokens);
+        kept.push(message);
+    }
+    kept.reverse();
+    system.extend(kept);
+    system
+}
+
 /// A generation that has produced at least one frame, and its worker.
 pub struct Dispatched {
     pub generation: Generation,
@@ -41,9 +105,9 @@ pub struct Dispatched {
 /// Why placing a request failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {
-    #[error("{0}")]
+    #[error(transparent)]
     Route(#[from] RouteError),
-    #[error("{0}")]
+    #[error(transparent)]
     Link(#[from] LinkError),
     #[error("{message}")]
     Worker { code: i32, message: String },
@@ -79,6 +143,81 @@ pub async fn dispatch_chat_with(
     request: &GenerateRequest,
     preferred_device: Option<&str>,
 ) -> Result<Dispatched, ChatError> {
+    dispatch_chat_inner(ctx, session_id, request, preferred_device, None).await
+}
+
+/// Per-field sampling overrides from the console composer. A field left
+/// `None` falls back to the target device's reported default sampling, and
+/// then to the router defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SamplingOverrides {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub max_tokens: Option<u32>,
+    pub repeat_penalty: Option<f32>,
+    pub seed: Option<u64>,
+}
+
+/// Fill unset sampling fields from device defaults, then router defaults.
+pub fn resolve_sampling(
+    overrides: &SamplingOverrides,
+    device: Option<&SamplingParams>,
+    fallback: &SamplingParams,
+) -> SamplingParams {
+    SamplingParams {
+        temperature: overrides
+            .temperature
+            .or(device.map(|d| d.temperature))
+            .unwrap_or(fallback.temperature),
+        top_p: overrides
+            .top_p
+            .or(device.map(|d| d.top_p))
+            .unwrap_or(fallback.top_p),
+        top_k: overrides
+            .top_k
+            .or(device.map(|d| d.top_k))
+            .unwrap_or(fallback.top_k),
+        max_tokens: overrides
+            .max_tokens
+            .or(device.map(|d| d.max_tokens))
+            .unwrap_or(fallback.max_tokens),
+        repeat_penalty: overrides
+            .repeat_penalty
+            .or(device.map(|d| d.repeat_penalty))
+            .unwrap_or(fallback.repeat_penalty),
+        seed: overrides
+            .seed
+            .or(device.map(|d| d.seed))
+            .unwrap_or(fallback.seed),
+    }
+}
+
+/// Like [`dispatch_chat`], but fills unset sampling fields per target device.
+pub async fn dispatch_chat_with_sampling(
+    ctx: &InferenceContext,
+    session_id: &str,
+    request: &GenerateRequest,
+    overrides: &SamplingOverrides,
+) -> Result<Dispatched, ChatError> {
+    dispatch_chat_inner(ctx, session_id, request, None, Some(overrides)).await
+}
+
+async fn dispatch_chat_inner(
+    ctx: &InferenceContext,
+    session_id: &str,
+    request: &GenerateRequest,
+    preferred_device: Option<&str>,
+    overrides: Option<&SamplingOverrides>,
+) -> Result<Dispatched, ChatError> {
+    let router_sampling = SamplingParams {
+        temperature: ctx.config.api.sampling.temperature,
+        top_p: ctx.config.api.sampling.top_p,
+        top_k: ctx.config.api.sampling.top_k,
+        repeat_penalty: ctx.config.api.sampling.repeat_penalty,
+        seed: 0,
+        max_tokens: ctx.config.api.default_max_tokens,
+    };
     // Local copy: context-overflow recovery may trim the prompt.
     let mut request = request.clone();
     let model_id = request.model_id.clone();
@@ -89,6 +228,12 @@ pub async fn dispatch_chat_with(
     // (the only worker is excluded), this is the error worth reporting, not
     // "no worker has the model".
     let mut first_error: Option<ChatError> = None;
+    // Cold-start model switches exclude the worker from routing until the
+    // switch finishes; concurrent requests for that model wait for the load
+    // instead of failing 503 immediately.
+    let switch_wait_budget =
+        Duration::from_secs(ctx.config.api.ttft_timeout_secs.max(1)).min(MODEL_SWITCH_TIMEOUT);
+    let mut switch_wait_deadline: Option<Instant> = None;
 
     loop {
         let routed = {
@@ -111,7 +256,23 @@ pub async fn dispatch_chat_with(
         };
         let (decision, switch, lease) = match routed {
             Ok(placed) => placed,
-            Err(err) => return Err(first_error.unwrap_or(ChatError::Route(err))),
+            Err(err) => {
+                if matches!(&err, RouteError::AllWorkersBusy(_)) && excluded.is_empty() {
+                    let now = Instant::now();
+                    let deadline =
+                        *switch_wait_deadline.get_or_insert_with(|| now + switch_wait_budget);
+                    if now < deadline {
+                        tokio::time::sleep(
+                            deadline
+                                .saturating_duration_since(now)
+                                .min(Duration::from_millis(100)),
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+                return Err(first_error.unwrap_or(ChatError::Route(err)));
+            }
         };
         let device_id = decision.device_id.clone();
 
@@ -133,12 +294,21 @@ pub async fn dispatch_chat_with(
             }
         }
 
+        let mut outbound = request.clone();
+        if let Some(overrides) = overrides {
+            let device_defaults = ctx.workers.default_sampling(&device_id).await;
+            outbound.sampling = Some(resolve_sampling(
+                overrides,
+                device_defaults.as_ref(),
+                &router_sampling,
+            ));
+        }
         let mut generation = match ctx
             .workers
             .dispatch(
                 &device_id,
                 RequestKind::Generate,
-                router_message::Body::Generate(request.clone()),
+                router_message::Body::Generate(outbound),
             )
             .await
         {
@@ -308,6 +478,12 @@ async fn load_model_on_worker(
     device_id: &str,
     model_id: &str,
 ) -> Result<(), ChatError> {
+    // Use the model's catalog default context (bounded by n_ctx_max) instead
+    // of 0, which made the worker inherit a previous model's context or the
+    // engine's hardcoded fallback.
+    let n_ctx = ctx
+        .repo
+        .load_n_ctx(model_id, None, ctx.config.worker.default_ctx);
     let mut generation = ctx
         .workers
         .dispatch(
@@ -318,8 +494,7 @@ async fn load_model_on_worker(
                 // Wait for in-flight work instead of killing other sessions.
                 on_busy: BusyPolicy::Queue as i32,
                 auto_sync: false,
-                // 0 keeps the context already in use (or the engine default).
-                n_ctx: 0,
+                n_ctx,
             }),
         )
         .await?;
@@ -410,35 +585,50 @@ pub fn finish_reason(reason: i32) -> bicycle_protocol::openai::FinishReason {
 /// from *now*: callers pass the TTFT budget on the first call and switch to
 /// the per-token timeout from then on.
 pub async fn next_event(generation: &mut Generation, timeout: Duration) -> PumpEvent {
+    use crate::inference::metrics;
+
+    let request_id = generation.request_id.clone();
+    let request_id = request_id.as_str();
+    metrics::track_poll(request_id);
     let deadline = Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            metrics::record_done(request_id);
             return PumpEvent::Timeout;
         }
         let frame = match tokio::time::timeout(left, generation.next()).await {
-            Err(_) => return PumpEvent::Timeout,
-            Ok(None) => return PumpEvent::Disconnected,
+            Err(_) => {
+                metrics::record_done(request_id);
+                return PumpEvent::Timeout;
+            }
+            Ok(None) => {
+                metrics::record_done(request_id);
+                return PumpEvent::Disconnected;
+            }
             Ok(Some(frame)) => frame,
         };
         match frame.body {
             Some(worker_message::Body::GenEvent(event)) => match event.event {
                 Some(gen_event::Event::Started(stats)) => {
+                    metrics::record_started(request_id, stats.prompt_tokens);
                     return PumpEvent::Started {
                         prompt_tokens: stats.prompt_tokens,
                     };
                 }
-                Some(gen_event::Event::Token(token)) => return PumpEvent::Token(token.text),
+                Some(gen_event::Event::Token(token)) => {
+                    metrics::record_token(request_id);
+                    return PumpEvent::Token(token.text);
+                }
                 Some(gen_event::Event::Finished(stats)) => {
+                    metrics::record_done(request_id);
                     return PumpEvent::Finished {
-                        usage: bicycle_protocol::openai::Usage::new(
-                            stats.prompt_tokens,
-                            stats.completion_tokens,
-                        ),
+                        usage: openai::usage(stats.prompt_tokens, stats.completion_tokens),
                         finish: finish_reason(stats.finish_reason),
                     };
                 }
                 Some(gen_event::Event::Error(err)) => {
+                    metrics::record_done(request_id);
                     return PumpEvent::Failed {
                         code: err.code,
                         message: err.message,
@@ -447,6 +637,7 @@ pub async fn next_event(generation: &mut Generation, timeout: Duration) -> PumpE
                 None => {}
             },
             Some(worker_message::Body::Error(err)) => {
+                metrics::record_done(request_id);
                 return PumpEvent::Failed {
                     code: err.code,
                     message: err.message,
@@ -471,6 +662,8 @@ pub struct TurnRecorder {
     assistant_saved: bool,
     user_id: Option<i64>,
     assistant_id: Option<i64>,
+    persist: bool,
+    tool_trace: Option<String>,
 }
 
 impl TurnRecorder {
@@ -491,6 +684,21 @@ impl TurnRecorder {
             assistant_saved: false,
             user_id: None,
             assistant_id: None,
+            persist: true,
+            tool_trace: None,
+        }
+    }
+
+    /// Recorder for stateless turns: never writes to the session store.
+    pub fn stateless(
+        sessions: Arc<SessionStore>,
+        session_id: String,
+        model: String,
+        user_text: Option<String>,
+    ) -> Self {
+        Self {
+            persist: false,
+            ..Self::new(sessions, session_id, model, String::new(), user_text)
         }
     }
 
@@ -498,9 +706,14 @@ impl TurnRecorder {
         self.device_id = device_id.to_owned();
     }
 
+    /// Attach the JSON-encoded tool trace of this turn to the assistant row.
+    pub fn set_tool_trace(&mut self, trace: Option<String>) {
+        self.tool_trace = trace;
+    }
+
     /// Save the user message once; returns its row id.
     pub async fn begin(&mut self) -> Option<i64> {
-        if self.user_saved {
+        if self.user_saved || !self.persist {
             return self.user_id;
         }
         self.user_saved = true;
@@ -535,6 +748,23 @@ impl TurnRecorder {
         self.user_id
     }
 
+    /// Persist a failed aggregation (idempotent); partial text is preserved.
+    pub async fn record_aggregate_error(&mut self, err: &AggregateError) {
+        let (finish_reason, error) = match err {
+            AggregateError::Worker { message, .. } => ("error", message.as_str()),
+            AggregateError::Timeout { .. } => ("timeout", "worker_timeout"),
+            AggregateError::Disconnected { .. } => ("error", "worker_disconnected"),
+        };
+        self.finish(
+            err.text(),
+            MessageStatus::Error,
+            finish_reason,
+            None,
+            Some(error),
+        )
+        .await;
+    }
+
     /// Save the assistant reply once; returns its row id.
     pub async fn finish(
         &mut self,
@@ -544,21 +774,25 @@ impl TurnRecorder {
         usage: Option<Usage>,
         error: Option<&str>,
     ) -> Option<i64> {
+        if !self.persist {
+            return None;
+        }
         self.begin().await;
         if self.assistant_saved {
             return self.assistant_id;
         }
-        if text.is_empty() && error.is_none() {
+        if text.is_empty() && error.is_none() && self.tool_trace.is_none() {
             return None;
         }
         self.assistant_saved = true;
         let meta = MessageMeta {
             model_id: Some(self.model.clone()),
             device_id: Some(self.device_id.clone()),
-            prompt_tokens: usage.map(|u| u.prompt_tokens),
-            completion_tokens: usage.map(|u| u.completion_tokens),
+            prompt_tokens: usage.as_ref().map(|u| u.prompt_tokens),
+            completion_tokens: usage.as_ref().map(|u| u.completion_tokens),
             finish_reason: Some(finish_reason.to_owned()),
             error: error.map(str::to_owned),
+            tool_trace: self.tool_trace.clone(),
         };
         match self
             .sessions
@@ -586,19 +820,18 @@ pub struct Aggregated {
 
 /// Why aggregating a generation failed; the partial text is kept so callers
 /// can persist what the client would have seen.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum AggregateError {
+    #[error("{message}")]
     Worker {
         code: i32,
         message: String,
         text: String,
     },
-    Timeout {
-        text: String,
-    },
-    Disconnected {
-        text: String,
-    },
+    #[error("the worker did not answer in time")]
+    Timeout { text: String },
+    #[error("the worker connection closed")]
+    Disconnected { text: String },
 }
 
 impl AggregateError {
@@ -624,7 +857,8 @@ pub async fn aggregate(
 
     let (usage, mut finish) = loop {
         match next_event(generation, timeout).await {
-            PumpEvent::Started { .. } => timeout = token_timeout,
+            // Workers emit `Started` before prefill runs, so TTFT must still apply.
+            PumpEvent::Started { .. } => {}
             PumpEvent::Token(token) => {
                 timeout = token_timeout;
                 text.push_str(&token);
@@ -643,7 +877,7 @@ pub async fn aggregate(
     };
 
     if let Some(stop) = stop
-        && let Some(index) = stop.find(&text)
+        && let Some(index) = openai::stop_find(stop, &text)
     {
         text.truncate(index);
         finish = OpenAiFinish::Stop;
@@ -657,13 +891,19 @@ pub async fn aggregate(
 
 #[cfg(test)]
 mod tests {
-    use bicycle_protocol::v1::{
-        ChatMessage, ErrorCode, GenEvent, GenStarted, RequestError, Token, WorkerMessage,
-        gen_event, worker_message,
-    };
-
+    use super::trim_oldest;
+    use super::wait_for_first_frame;
     use super::*;
-    use crate::control::nodes::worker_link::Generation;
+    use crate::{
+        control::nodes::worker_link::Generation,
+        conversations::store::{MessageStatus, SessionStore},
+    };
+    use bicycle_protocol::v1::GenEvent;
+    use bicycle_protocol::v1::GenStarted;
+    use bicycle_protocol::v1::Token;
+    use bicycle_protocol::v1::WorkerMessage;
+    use bicycle_protocol::v1::{ChatMessage, ErrorCode, RequestError, gen_event, worker_message};
+    use std::sync::Arc;
 
     fn started() -> WorkerMessage {
         WorkerMessage::event(
@@ -677,6 +917,52 @@ mod tests {
                 })),
             }),
         )
+    }
+
+    #[test]
+    fn resolve_sampling_prefers_overrides_then_device_then_router() {
+        let fallback = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 40,
+            repeat_penalty: 1.1,
+            seed: 0,
+            max_tokens: 4096,
+        };
+        let device = SamplingParams {
+            temperature: 0.6,
+            top_p: 0.9,
+            top_k: 20,
+            repeat_penalty: 1.2,
+            seed: 7,
+            max_tokens: 2048,
+        };
+
+        // All fields left empty: device defaults win over router defaults.
+        let from_device = resolve_sampling(&SamplingOverrides::default(), Some(&device), &fallback);
+        assert_eq!(from_device, device);
+
+        // Without device-reported defaults, fall back to router defaults.
+        let from_router = resolve_sampling(&SamplingOverrides::default(), None, &fallback);
+        assert_eq!(from_router, fallback);
+
+        // Explicit composer fields win over both; unset ones still come from the device.
+        let overrides = SamplingOverrides {
+            temperature: Some(1.2),
+            max_tokens: Some(512),
+            seed: Some(0),
+            ..SamplingOverrides::default()
+        };
+        let merged = resolve_sampling(&overrides, Some(&device), &fallback);
+        assert_eq!(
+            merged,
+            SamplingParams {
+                temperature: 1.2,
+                max_tokens: 512,
+                seed: 0,
+                ..device
+            }
+        );
     }
 
     fn token() -> WorkerMessage {
@@ -755,6 +1041,40 @@ mod tests {
         while trim_oldest(&mut messages) {}
         assert_eq!(messages.len(), 2, "system + newest");
         assert_eq!(messages[1].content, "u3");
+    }
+
+    #[test]
+    fn history_budget_keeps_output_and_a_floor() {
+        let budget = history_budget(8192, 1024);
+        assert!(budget < 8192 - 1024);
+        assert!(budget > 6000);
+        assert_eq!(history_budget(100, 4096), 256);
+    }
+
+    #[test]
+    fn fitting_messages_keeps_system_and_the_newest_turns() {
+        let messages: Vec<ChatMessage> = [
+            ("system", "规则".repeat(100)),
+            ("user", "旧问题".repeat(500)),
+            ("assistant", "旧回答".repeat(500)),
+            ("user", "新问题".to_owned()),
+        ]
+        .into_iter()
+        .map(|(role, content)| ChatMessage {
+            role: role.into(),
+            content,
+        })
+        .collect();
+
+        let fitted = fit_messages(messages, 120);
+        assert_eq!(fitted[0].role, "system");
+        assert!(fitted[0].content.chars().count() < 300);
+        assert_eq!(fitted.last().unwrap().content, "新问题");
+        let used: usize = fitted
+            .iter()
+            .map(|message| bicycle_llm::context::estimate_tokens(&message.content) + 4)
+            .sum();
+        assert!(used <= 140, "fitted prompt used {used} tokens");
     }
 
     #[tokio::test]

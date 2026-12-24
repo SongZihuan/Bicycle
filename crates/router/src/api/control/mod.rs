@@ -1,11 +1,10 @@
 //! `/control/*` pairing-token-protected console endpoints.
 
+pub mod agents;
 pub mod api_keys;
-pub mod audit;
 pub mod downloads;
 pub mod kb;
 pub mod logs;
-pub mod mcp;
 pub mod overview;
 pub mod pairing;
 pub mod sessions;
@@ -14,7 +13,7 @@ pub mod workspace;
 
 use axum::{
     Router,
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 
 use crate::state::AppState;
@@ -41,6 +40,10 @@ pub fn routes(_state: &AppState) -> Router<AppState> {
         .route(
             "/control/workers/{device_id}/sync",
             post(workers::sync_worker),
+        )
+        .route(
+            "/control/workers/{device_id}/sampling",
+            put(workers::set_worker_sampling),
         )
         .route(
             "/control/workers/{device_id}/delete-model",
@@ -89,6 +92,17 @@ pub fn routes(_state: &AppState) -> Router<AppState> {
             "/control/sessions/{id}/messages",
             post(sessions::send_message),
         )
+        .route("/control/sessions/{id}/stop", post(sessions::stop_message))
+        .route(
+            "/control/agents",
+            get(agents::list_agents).post(agents::create_agent),
+        )
+        .route(
+            "/control/agents/{id}",
+            get(agents::get_agent)
+                .patch(agents::update_agent)
+                .delete(agents::delete_agent),
+        )
         .route(
             "/control/api-keys",
             get(api_keys::list_keys).post(api_keys::create_key),
@@ -122,6 +136,6 @@ pub fn routes(_state: &AppState) -> Router<AppState> {
             "/control/workspace/dirs",
             get(workspace::dirs).post(workspace::create_dir),
         )
-        .route("/control/audit", get(audit::list_audit))
-        .route("/control/mcp", get(mcp::status))
+        .route("/control/workspace/roots", post(workspace::add_root))
+        .route("/control/workspace/browse", get(workspace::browse))
 }

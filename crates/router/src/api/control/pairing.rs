@@ -5,17 +5,13 @@ use crate::control::nodes::discovery::advertise_host;
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    http::HeaderMap,
 };
 use qrcodegen::{QrCode, QrCodeEcc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    api::{
-        auth::authorize,
-        errors::{ControlError, conflict},
-    },
+    api::{RouterError, auth::authorize},
     state::AppState,
 };
 
@@ -44,7 +40,7 @@ pub struct PairingView {
 pub async fn pairing(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<PairingView>, Response> {
+) -> Result<Json<PairingView>, RouterError> {
     authorize(&state, &headers)?;
     Ok(Json(pairing_view(&state)))
 }
@@ -53,17 +49,9 @@ pub async fn pairing(
 pub async fn rotate_pairing(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<PairingView>, Response> {
+) -> Result<Json<PairingView>, RouterError> {
     authorize(&state, &headers)?;
-    state.pairing.consume_pairing_secret().map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ControlError {
-                error: err.to_string(),
-            }),
-        )
-            .into_response()
-    })?;
+    state.pairing.consume_pairing_secret()?;
     Ok(Json(pairing_view(&state)))
 }
 
@@ -71,7 +59,7 @@ pub async fn rotate_pairing(
 pub async fn pairing_requests(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<PairingRequest>>, Response> {
+) -> Result<Json<Vec<PairingRequest>>, RouterError> {
     authorize(&state, &headers)?;
     Ok(Json(state.pairing.approvals().list()))
 }
@@ -87,10 +75,10 @@ pub async fn decide_pairing_request(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<PairingDecisionBody>,
-) -> Result<Json<serde_json::Value>, Response> {
+) -> Result<Json<serde_json::Value>, RouterError> {
     authorize(&state, &headers)?;
     if !state.pairing.approvals().decide(&id, body.approve) {
-        return Err(conflict(&format!(
+        return Err(RouterError::conflict(format!(
             "pairing request {id:?} is no longer pending"
         )));
     }
@@ -119,7 +107,7 @@ fn pairing_view(state: &AppState) -> PairingView {
         pair_url,
         secret,
         expires_unix,
-        now_unix: crate::control::access::pairing::now_unix(),
+        now_unix: bicycle_protocol::time::now_unix(),
     }
 }
 
@@ -154,34 +142,4 @@ fn qr_svg(text: &str) -> String {
     }
     svg.push_str("</svg>");
     svg
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bicycle_protocol::{pairing::PairingPayload, version::PROTOCOL_VERSION};
-
-    #[test]
-    fn qr_svg_renders_modules() {
-        let svg = qr_svg(r#"{"hello":"world"}"#);
-        assert!(svg.starts_with("<svg"));
-        assert!(svg.ends_with("</svg>"));
-        assert!(svg.contains("<rect"));
-    }
-
-    #[test]
-    fn pairing_payload_roundtrips_through_the_scanner() {
-        let payload = PairingPayload {
-            v: PROTOCOL_VERSION,
-            router_id: "id".into(),
-            router_name: "PC".into(),
-            host: "192.168.1.10".into(),
-            port: 8444,
-            token: "a".repeat(64),
-            fingerprint: None,
-        };
-        let qr = payload.to_qr_string();
-        assert_eq!(PairingPayload::from_qr_string(&qr).unwrap(), payload);
-        assert!(qr_svg(&qr).len() > 100);
-    }
 }

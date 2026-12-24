@@ -39,8 +39,18 @@ switch_busy_policy = "drain"  # 切换模型时处理进行中的请求：drain 
 enabled = true           # PC 自己也作为 worker 参与推理
 device_id = "pc-local"
 name = ""                # 留空显示为 "<router_name> (PC)"
-n_gpu_layers = 0         # 有显卡/加速后端时可调大
+# GPU 加速：mac 默认 -1 自动把全部模型层卸载到 Metal（Apple GPU），无需配置；
+# 0 = 强制纯 CPU，>0 = 指定卸载层数。
+n_gpu_layers = -1
 quota_gb = 200
+
+# 知识库嵌入设置：短期内固定使用 BGE-M3（中英文检索强、无需任务前缀，1024 维）。
+# 创建集合时 embedding_model 省略、留空或填 "auto" 都会绑定这里的默认模型，
+# 且创建后绑定关系不再改变（不会因为手机当前加载了别的嵌入模型而切换）。
+[kb]
+embedding_model = "bge-m3-q4_k_m"
+auto_download_embedding_model = true   # 默认模型未下载时后台自动下载
+local_embedding = true                 # 在 PC 本地启动专用嵌入节点（仅加载嵌入模型，不与聊天争内存）
 
 [api]
 # key = "sk-..."         # 旧式单一 key，仍兼容；新 key 建议在控制台「API 密钥」页创建
@@ -62,20 +72,9 @@ file = true              # 同时写入滚动日志文件
 file_prefix = "router"   # 文件名: router.<YYYY-MM-DD>
 max_files = 7            # 保留最近 7 个文件，0 表示全部保留
 
-# 外部 MCP 工具服务器（stdio）：路由端作为 MCP 客户端连接。
-# 开启 auto_execute_tools 的请求会自动获得 mcp__<server>__<tool> 工具。
-# [mcp.servers.filesystem]
-# command = "npx"
-# args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/docs"]
-# env = { NODE_NO_WARNINGS = "1" }
-# cwd = "/path/to/project"
-
-# 路由端 agent：工具权限与审计。
+# 工作区：允许会话选择的外部目录（绝对路径）。
 # [agent]
-# allowed_tools = ["read_file", "kb_search"]      # 空 = 允许所有已注册工具
-# denied_tools = ["mcp__filesystem__write_file"]  # 优先于 allow，支持 "*"
-# max_tool_rounds = 4
-# workspace_roots = ["/Users/me/projects", "D:/work"]  # 允许会话选择的外部工作区目录（绝对路径）
+# workspace_roots = ["/Users/me/projects", "D:/work"]
 
 # 小模型任务路由：请求里写 "model": "auto" 时，先用分类模型（或关键词兜底）
 # 判断意图，再按规则选择真正执行的模型。
@@ -84,9 +83,6 @@ max_files = 7            # 保留最近 7 个文件，0 表示全部保留
 # classifier_model = "qwen2.5-0.5b-instruct-q4_k_m"  # 留空 = 只用关键词启发式
 # classifier_max_tokens = 8
 # classifier_timeout_secs = 5
-# tool_selector_model = "qwen2.5-0.5b-instruct-q4_k_m"  # auto_execute_tools 时先由 SLM 选第一个工具；留空用 classifier_model
-# tool_selector_max_tokens = 256
-# tool_selector_timeout_secs = 20
 # default_model = "qwen2.5-7b-instruct-q4_k_m"       # 没有规则命中时使用
 #
 # [[routing.rules]]
@@ -97,3 +93,28 @@ max_files = 7            # 保留最近 7 个文件，0 表示全部保留
 # intent = "tool_use"
 # model = "qwen2.5-7b-instruct-q4_k_m"
 # device = "phone-1"     # 可选：优先节点；不能服务或不健康时自动回退
+
+# SLM 级联（路由器 → SLM 执行 → 验证器 → 失败升级 LLM）：
+# 同时设置 slm_model 与非空的 escalation_model 即开启（不要求 enabled = true）。
+# model = "auto"（或显式使用 slm_model）的会话先交给 SLM 执行；内置确定性验证器
+# 检查坏信封、重复无效工具调用、持续工具报错、空回复或轮数耗尽占位回复，失败时
+# 带着已收集的工具证据与失败原因升级到 escalation_model 继续完成本轮。
+# slm_model = "qwen2.5-1.5b-instruct-q4_k_m"
+# escalation_model = "qwen2.5-7b-instruct-q4_k_m"
+
+# 外部上游 provider 转接：本地 worker 不提供的模型（或 prefer = true 的同名模型）
+# 可转发到 OpenAI 兼容或 Anthropic 兼容服务；支持跨协议转换与本地无节点时自动回退。
+# [[upstreams]]
+# name = "openai"
+# kind = "openai"
+# base_url = "https://api.openai.com"
+# api_key_env = "OPENAI_API_KEY"
+# models = ["gpt-4o-mini"]
+#
+# [[upstreams]]
+# name = "claude"
+# kind = "anthropic"
+# base_url = "https://api.anthropic.com"
+# api_key_env = "ANTHROPIC_API_KEY"
+# models = ["claude-sonnet-4-5"]
+# prefer = false

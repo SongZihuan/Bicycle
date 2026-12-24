@@ -12,15 +12,11 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use bicycle_router::{
-    config::RouterConfig,
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::ConnectionManager,
-    conversations::store::SessionStore,
-    http::{AppState, build_router},
+    api::build_router, config::RouterConfig, control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager, control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry, control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::ConnectionManager, conversations::store::SessionStore,
+    state::AppState,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -55,15 +51,9 @@ async fn state(dir: &Path) -> AppState {
         workers: ConnectionManager::new(),
         scheduler: Arc::new(tokio::sync::Mutex::new(Scheduler::default())),
         pairing: Arc::new(PairingManager::load_or_create(dir, "Test-PC").unwrap()),
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
+        kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     }
@@ -254,7 +244,7 @@ async fn v1_conversations_require_a_key_when_configured() {
 }
 
 #[tokio::test]
-async fn chat_rejects_unknown_conversation_id() {
+async fn chat_ignores_private_conversation_id_extension() {
     let dir = temp_dir("chat");
     let model_dir = dir.join("repo").join("models").join("mock-model");
     std::fs::create_dir_all(&model_dir).unwrap();
@@ -286,8 +276,10 @@ async fn chat_rejects_unknown_conversation_id() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "conversation_not_found");
+    // `conversation_id` is not on the OpenAI chat SDK type; it is ignored as an
+    // unknown key rather than 404ing on a conversation lookup.
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_ne!(body["error"]["code"], "conversation_not_found");
 
     std::fs::remove_dir_all(dir).unwrap();
 }

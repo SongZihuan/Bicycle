@@ -7,7 +7,8 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
+    path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicU64, Ordering},
@@ -16,32 +17,30 @@ use std::{
 };
 
 use bicycle_protocol::{
-    manifest::{ModelManifest, SourceKind},
     session::new_request_id,
     state::Backend as WorkerBackend,
+    time::now_unix,
     v1::{
-        self, DeviceStatus, Hello, HelloAck, ModelInfo, RepoModel, RepoModels, RouterMessage,
-        StopRequest, SyncRequest, WorkerMessage, gen_event, router_message, router_server::Router,
-        worker_message,
+        self, DeviceStatus, Hello, HelloAck, RouterMessage, StopRequest, WorkerMessage, gen_event,
+        router_message, router_server::Router, worker_message,
     },
     version::PROTOCOL_VERSION,
 };
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc};
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, Streaming};
 
+use super::model_pull::{ModelPull, handle_model_wanted, send_repo_models};
 use crate::{
     config::PairingApproval,
-    control::downloader::{DownloadError, DownloadManager, DownloadState},
-    control::pairing::{
-        PairingError, PairingManager, PairingRequest, TOKEN_BYTES, constant_time_eq, now_unix,
-        random_hex,
+    control::access::pairing::{
+        PairingError, PairingManager, PairingRequest, TOKEN_BYTES, constant_time_eq, random_hex,
     },
-    control::registry::{DeviceEntry, DeviceRegistry},
-    control::repo::ModelRepository,
-    control::scheduler::{Scheduler, WorkerInfo, WorkerLease},
+    control::nodes::registry::{DeviceEntry, DeviceRegistry},
+    control::nodes::scheduler::{Scheduler, WorkerInfo, WorkerLease},
 };
 
 /// Heartbeat interval handed to workers during the handshake (seconds).
@@ -57,7 +56,6 @@ pub const MAX_AUTH_FAILURES: u32 = 5;
 /// Cooldown after repeated handshake failures.
 pub const AUTH_COOLDOWN: Duration = Duration::from_secs(60);
 /// How long a phone-initiated pull waits for the PC-side download to finish.
-const PC_DOWNLOAD_WAIT: Duration = Duration::from_secs(3600);
 /// How long a client nonce is remembered for replay detection.
 pub const NONCE_TTL: Duration = Duration::from_secs(600);
 /// Nonces remembered per device.
@@ -87,7 +85,7 @@ pub enum RequestKind {
 
 /// One request awaiting worker frames.
 #[derive(Debug)]
-struct PendingRequest {
+pub struct PendingRequest {
     tx: mpsc::Sender<WorkerMessage>,
     /// Read when cancel/switch semantics land.
     #[allow(dead_code)]
@@ -96,20 +94,121 @@ struct PendingRequest {
 
 /// Live state of one connected worker.
 #[derive(Debug)]
-struct WorkerHandle {
-    tx: mpsc::Sender<RouterMessage>,
-    status: DeviceStatus,
+pub struct WorkerHandle {
+    pub tx: mpsc::Sender<RouterMessage>,
+    pub status: DeviceStatus,
     /// Whether the engine reported an embedding backend in `Hello.caps`.
-    supports_embeddings: bool,
-    last_seen: Instant,
-    pending: HashMap<String, PendingRequest>,
+    pub supports_embeddings: bool,
+    /// Default sampling parameters reported by the device in `Hello.caps`.
+    pub default_sampling: Option<v1::SamplingParams>,
+    pub last_seen: Instant,
+    pub pending: HashMap<String, PendingRequest>,
     /// Monotonic id of this connection. A reconnect replaces the entry, and
     /// the replaced connection must not unregister its successor when its
     /// read loop finally ends.
-    connection_id: u64,
+    pub connection_id: u64,
     /// Cancelled when a newer connection for the same device replaces this
     /// one, so the old read loop stops mutating shared state.
-    cancel: CancellationToken,
+    pub cancel: CancellationToken,
+}
+
+/// Router-side per-device sampling defaults configured on the console device
+/// card. Unset fields fall back to the phone-reported `Hello` defaults (and
+/// then router defaults); persisted to `<data_dir>/device-sampling.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SamplingPatch {
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub repeat_penalty: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+}
+
+impl SamplingPatch {
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none()
+            && self.top_p.is_none()
+            && self.top_k.is_none()
+            && self.repeat_penalty.is_none()
+            && self.max_tokens.is_none()
+            && self.seed.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(v) = self.temperature
+            && (!v.is_finite() || !(0.0..=2.0).contains(&v))
+        {
+            return Err("temperature 必须在 0–2 之间".to_owned());
+        }
+        if let Some(v) = self.top_p
+            && (!v.is_finite() || v <= 0.0 || v > 1.0)
+        {
+            return Err("top_p 必须在 (0, 1] 之间".to_owned());
+        }
+        if let Some(v) = self.top_k
+            && v == 0
+        {
+            return Err("top_k 必须大于 0".to_owned());
+        }
+        if let Some(v) = self.repeat_penalty
+            && (!v.is_finite() || v <= 0.0)
+        {
+            return Err("repeat_penalty 必须大于 0".to_owned());
+        }
+        if let Some(v) = self.max_tokens
+            && v == 0
+        {
+            return Err("max_tokens 必须大于 0".to_owned());
+        }
+        Ok(())
+    }
+
+    fn apply_to(&self, base: &mut v1::SamplingParams) {
+        if let Some(v) = self.temperature {
+            base.temperature = v;
+        }
+        if let Some(v) = self.top_p {
+            base.top_p = v;
+        }
+        if let Some(v) = self.top_k {
+            base.top_k = v;
+        }
+        if let Some(v) = self.repeat_penalty {
+            base.repeat_penalty = v;
+        }
+        if let Some(v) = self.max_tokens {
+            base.max_tokens = v;
+        }
+        if let Some(v) = self.seed {
+            base.seed = v;
+        }
+    }
+}
+
+fn merge_sampling(
+    reported: Option<v1::SamplingParams>,
+    patch: &SamplingPatch,
+) -> Option<v1::SamplingParams> {
+    if reported.is_none() && patch.is_empty() {
+        return None;
+    }
+    let mut base = reported.unwrap_or(v1::SamplingParams {
+        temperature: 0.7,
+        top_p: 0.95,
+        top_k: 40,
+        repeat_penalty: 1.1,
+        max_tokens: 4096,
+        seed: 0,
+    });
+    patch.apply_to(&mut base);
+    Some(base)
 }
 
 /// Handle to every currently connected worker, shared by the gRPC service and
@@ -118,6 +217,8 @@ struct WorkerHandle {
 pub struct ConnectionManager {
     inner: Arc<Mutex<HashMap<String, WorkerHandle>>>,
     next_connection_id: Arc<AtomicU64>,
+    sampling_patches: Arc<StdMutex<HashMap<String, SamplingPatch>>>,
+    sampling_file: Arc<StdMutex<Option<PathBuf>>>,
 }
 
 impl ConnectionManager {
@@ -129,7 +230,7 @@ impl ConnectionManager {
     ///
     /// A replaced connection is cancelled first: its read loop must not keep
     /// delivering frames or updating status under the same device id.
-    async fn register(&self, device_id: String, mut handle: WorkerHandle) -> u64 {
+    pub async fn register(&self, device_id: String, mut handle: WorkerHandle) -> u64 {
         let connection_id = self.next_connection_id.fetch_add(1, Ordering::Relaxed);
         handle.connection_id = connection_id;
         let mut inner = self.inner.lock().await;
@@ -147,7 +248,7 @@ impl ConnectionManager {
     /// Remove a worker only when `connection_id` is still the live
     /// connection. A connection that was replaced by a reconnect returns
     /// `false` and leaves the successor in place.
-    async fn unregister_current(&self, device_id: &str, connection_id: u64) -> bool {
+    pub async fn unregister_current(&self, device_id: &str, connection_id: u64) -> bool {
         let mut inner = self.inner.lock().await;
         let is_current = inner
             .get(device_id)
@@ -184,6 +285,106 @@ impl ConnectionManager {
             .is_some_and(|w| w.supports_embeddings)
     }
 
+    /// Default sampling parameters for a device: phone-reported `Hello`
+    /// defaults overlaid with the router's console-configured device patch.
+    pub async fn default_sampling(&self, device_id: &str) -> Option<v1::SamplingParams> {
+        let reported = self
+            .inner
+            .lock()
+            .await
+            .get(device_id)
+            .and_then(|w| w.default_sampling);
+        let patch = self
+            .sampling_patches
+            .lock()
+            .ok()
+            .and_then(|map| map.get(device_id).cloned())
+            .unwrap_or_default();
+        merge_sampling(reported, &patch)
+    }
+
+    /// Default sampling parameters of all connected workers that reported them.
+    pub async fn default_samplings(&self) -> HashMap<String, v1::SamplingParams> {
+        let patches = self.sampling_patches();
+        self.inner
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, w)| {
+                let patch = patches.get(id).cloned().unwrap_or_default();
+                merge_sampling(w.default_sampling, &patch).map(|merged| (id.clone(), merged))
+            })
+            .collect()
+    }
+
+    /// Load persisted device sampling patches from `path` at startup.
+    pub fn load_sampling_patches(&self, path: PathBuf) {
+        let map: HashMap<String, SamplingPatch> = match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|err| {
+                tracing::warn!(%err, path = %path.display(), "ignoring corrupt device-sampling.json");
+                HashMap::new()
+            }),
+            Err(_) => HashMap::new(),
+        };
+        if let Ok(mut guard) = self.sampling_patches.lock() {
+            *guard = map;
+        }
+        if let Ok(mut slot) = self.sampling_file.lock() {
+            *slot = Some(path);
+        }
+    }
+
+    /// Raw router-configured patch for a device (only fields set in the UI).
+    pub fn sampling_patch(&self, device_id: &str) -> SamplingPatch {
+        self.sampling_patches
+            .lock()
+            .ok()
+            .and_then(|map| map.get(device_id).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn sampling_patches(&self) -> HashMap<String, SamplingPatch> {
+        self.sampling_patches
+            .lock()
+            .map(|map| map.clone())
+            .unwrap_or_default()
+    }
+
+    /// Save a device's router-configured sampling patch (all-None clears it)
+    /// and atomically persist it to disk when a store path is configured.
+    pub async fn set_sampling_patch(
+        &self,
+        device_id: &str,
+        patch: SamplingPatch,
+    ) -> Result<(), String> {
+        patch.validate()?;
+        let next_map = {
+            let mut map = self
+                .sampling_patches
+                .lock()
+                .map_err(|_| "sampling map lock poisoned".to_owned())?;
+            if patch.is_empty() {
+                map.remove(device_id);
+            } else {
+                map.insert(device_id.to_owned(), patch);
+            }
+            map.clone()
+        };
+        let path = self.sampling_file.lock().ok().and_then(|slot| slot.clone());
+        if let Some(path) = path {
+            let text = serde_json::to_string_pretty(&next_map)
+                .map_err(|err| format!("serialize device sampling: {err}"))?;
+            let tmp = path.with_extension("json.tmp");
+            tokio::fs::write(&tmp, text)
+                .await
+                .map_err(|err| format!("save device sampling failed: {err}"))?;
+            tokio::fs::rename(&tmp, &path)
+                .await
+                .map_err(|err| format!("save device sampling failed: {err}"))?;
+        }
+        Ok(())
+    }
+
     /// Status snapshot of every connected worker.
     pub async fn list(&self) -> Vec<DeviceStatus> {
         self.inner
@@ -209,6 +410,8 @@ impl ConnectionManager {
             worker.status.runtime_state = if model.is_some() {
                 v1::RuntimeState::Ready as i32
             } else {
+                worker.status.engine_params = None;
+                worker.status.n_ctx = 0;
                 v1::RuntimeState::Unloaded as i32
             };
             worker.last_seen = Instant::now();
@@ -366,7 +569,7 @@ impl Generation {
 #[cfg(test)]
 impl Generation {
     /// A generation preloaded with `frames`, for tests without a worker.
-    pub fn test(frames: Vec<WorkerMessage>) -> Self {
+    pub(crate) fn test(frames: Vec<WorkerMessage>) -> Self {
         let (_tx, rx) = mpsc::channel(8);
         let (worker_tx, _worker_rx) = mpsc::channel(8);
         Self {
@@ -407,7 +610,7 @@ impl Drop for Generation {
 }
 
 /// Whether a worker frame ends its logical request.
-pub fn is_terminal(message: &WorkerMessage) -> bool {
+fn is_terminal(message: &WorkerMessage) -> bool {
     use v1::{RuntimeState, SwitchPhase, SyncPhase, worker_message::Body};
     match &message.body {
         Some(Body::GenEvent(event)) => matches!(
@@ -443,260 +646,6 @@ pub enum LinkError {
 // ============================================================================
 // Phone-initiated model pulls
 // ============================================================================
-
-/// Router-side repository access for `ModelWanted` / `RepoListRequest`.
-#[derive(Debug, Clone)]
-pub struct ModelPull {
-    pub repo: Arc<ModelRepository>,
-    pub downloads: DownloadManager,
-    /// Host to fall back to when the requesting device's address is unknown.
-    pub advertise_host: String,
-    /// Port of the router HTTP server (the model file server).
-    pub port: u16,
-}
-
-impl ModelPull {
-    /// Base URL of the file server as seen from `peer`.
-    ///
-    /// The address that routes to the device is used instead of the advertised
-    /// host, so a download URL is always reachable from the device that asked
-    /// for it (e.g. the Wi-Fi address, not a WSL/VPN adapter's).
-    fn base_url_for(&self, peer: Option<SocketAddr>) -> String {
-        let host = peer
-            .and_then(local_ip_towards)
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|| self.advertise_host.clone());
-        format!("http://{host}:{}", self.port)
-    }
-}
-
-/// Local IP the OS would use to reach `peer` (no packet is sent).
-fn local_ip_towards(peer: SocketAddr) -> Option<IpAddr> {
-    let bind: SocketAddr = if peer.is_ipv4() {
-        "0.0.0.0:0".parse().ok()?
-    } else {
-        "[::]:0".parse().ok()?
-    };
-    let socket = std::net::UdpSocket::bind(bind).ok()?;
-    socket.connect(peer).ok()?;
-    Some(socket.local_addr().ok()?.ip())
-}
-
-/// Manifest sources as the phone sees them: lowercase kind, sorted by
-/// priority (the order the PC downloader tries them in).
-fn repo_sources(manifest: &ModelManifest) -> Vec<v1::ModelSource> {
-    let mut sources: Vec<_> = manifest.sources.iter().collect();
-    sources.sort_by_key(|source| source.priority);
-    sources
-        .into_iter()
-        .map(|source| v1::ModelSource {
-            kind: match source.kind {
-                SourceKind::Lan => "lan",
-                SourceKind::Hf => "hf",
-                SourceKind::Local => "local",
-            }
-            .to_owned(),
-            url: source.url.clone(),
-            priority: source.priority,
-        })
-        .collect()
-}
-
-/// Push the current repository listing to one worker.
-async fn send_repo_models(
-    connections: &ConnectionManager,
-    device_id: &str,
-    pull: &ModelPull,
-    error: &str,
-) {
-    let installed = connections
-        .status(device_id)
-        .await
-        .map(|status| status.installed_models)
-        .unwrap_or_default();
-    let models = pull
-        .repo
-        .list()
-        .into_iter()
-        .map(|manifest| {
-            let job = pull.downloads.get(&manifest.id);
-            RepoModel {
-                id: manifest.id.clone(),
-                display_name: manifest.display_name.clone(),
-                quant: manifest.quant.clone().unwrap_or_default(),
-                size_bytes: manifest.size_bytes,
-                n_ctx_max: manifest.n_ctx_max,
-                n_ctx_default: manifest.n_ctx_default.unwrap_or(0),
-                downloaded: pull.repo.is_downloaded(&manifest),
-                installed: installed.iter().any(|id| id == &manifest.id),
-                download_state: job
-                    .as_ref()
-                    .map(|job| job.state.as_str().to_owned())
-                    .unwrap_or_default(),
-                download_error: job.and_then(|job| job.error).unwrap_or_default(),
-                sources: repo_sources(&manifest),
-            }
-        })
-        .collect();
-    let models = RepoModels {
-        models,
-        error: error.to_owned(),
-    };
-    if !connections
-        .send_session(device_id, router_message::Body::RepoModels(models))
-        .await
-    {
-        tracing::debug!(%device_id, "cannot push the repository listing to the worker");
-    }
-}
-
-/// A phone asked for a model: sync it now, or download it on the PC first.
-async fn handle_model_wanted(
-    connections: &ConnectionManager,
-    device_id: &str,
-    model_id: &str,
-    pull: ModelPull,
-    registry: Arc<StdMutex<DeviceRegistry>>,
-) {
-    let Some(manifest) = pull.repo.get(model_id) else {
-        send_repo_models(
-            connections,
-            device_id,
-            &pull,
-            &format!("model {model_id:?} not found"),
-        )
-        .await;
-        return;
-    };
-
-    if pull.repo.is_downloaded(&manifest) {
-        push_sync(connections, device_id, manifest, &pull, &registry).await;
-        return;
-    }
-
-    // Not on the PC yet: start the repository download, then sync the file to
-    // the phone as soon as it is complete.
-    if !pull.downloads.is_active(&manifest.id) {
-        match pull.downloads.start(manifest.clone()) {
-            Ok(_)
-            | Err(DownloadError::AlreadyActive(_))
-            | Err(DownloadError::AlreadyPresent(_)) => {}
-            Err(err) => {
-                send_repo_models(connections, device_id, &pull, &err.to_string()).await;
-                return;
-            }
-        }
-    }
-    send_repo_models(connections, device_id, &pull, "").await;
-
-    let connections = connections.clone();
-    let device_id = device_id.to_owned();
-    tokio::spawn(async move {
-        let deadline = Instant::now() + PC_DOWNLOAD_WAIT;
-        loop {
-            if pull.repo.is_downloaded(&manifest) {
-                break;
-            }
-            if matches!(
-                pull.downloads.get(&manifest.id).map(|job| job.state),
-                Some(DownloadState::Failed | DownloadState::Cancelled)
-            ) {
-                send_repo_models(&connections, &device_id, &pull, "the PC download failed").await;
-                return;
-            }
-            if Instant::now() >= deadline {
-                send_repo_models(
-                    &connections,
-                    &device_id,
-                    &pull,
-                    "timed out waiting for the PC download",
-                )
-                .await;
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        send_repo_models(&connections, &device_id, &pull, "").await;
-        push_sync(&connections, &device_id, manifest, &pull, &registry).await;
-    });
-}
-
-/// Send one `SyncRequest` to the worker and drain its progress frames.
-async fn push_sync(
-    connections: &ConnectionManager,
-    device_id: &str,
-    manifest: ModelManifest,
-    pull: &ModelPull,
-    registry: &StdMutex<DeviceRegistry>,
-) {
-    let (token, peer) = {
-        let registry = registry.lock().expect("registry poisoned");
-        match registry.get(device_id) {
-            Some(device) => (
-                Some(device.token.clone()),
-                device
-                    .last_addr
-                    .as_deref()
-                    .and_then(|addr| addr.parse().ok()),
-            ),
-            None => (None, None),
-        }
-    };
-    let Some(token) = token else {
-        send_repo_models(
-            connections,
-            device_id,
-            pull,
-            &format!("device {device_id:?} is not paired"),
-        )
-        .await;
-        return;
-    };
-
-    let request = SyncRequest {
-        model: Some(ModelInfo {
-            id: manifest.id.clone(),
-            display_name: manifest.display_name.clone(),
-            file: manifest.file.clone(),
-            size_bytes: manifest.size_bytes,
-            sha256: manifest.sha256.clone(),
-            quant: manifest.quant.clone().unwrap_or_default(),
-            n_ctx_max: manifest.n_ctx_max,
-            min_ram_mb: manifest.min_ram_mb.unwrap_or(0),
-            min_free_disk_mb: manifest.min_free_disk_mb.unwrap_or(0),
-        }),
-        wifi_only: false,
-        charging_only: false,
-        download_url: format!(
-            "{}/models/{}/{}",
-            pull.base_url_for(peer),
-            manifest.id,
-            manifest.file
-        ),
-        download_token: token,
-        mirror_urls: crate::control::models::repo::mirror_urls(&manifest),
-    };
-
-    match connections
-        .dispatch(
-            device_id,
-            RequestKind::Sync,
-            router_message::Body::Sync(request),
-        )
-        .await
-    {
-        Ok(mut generation) => {
-            // The generation must stay alive until the transfer ends: dropping
-            // it sends Stop and cancels the sync.
-            tokio::spawn(async move { while generation.next().await.is_some() {} });
-        }
-        Err(err) => {
-            send_repo_models(connections, device_id, pull, &err.to_string()).await;
-        }
-    }
-}
-
-// ============================================================================
 // gRPC service
 // ============================================================================
 
@@ -727,7 +676,7 @@ enum Auth {
 
 /// Device identity a worker reports in `Hello.caps`.
 #[derive(Debug, Default, Clone)]
-struct ReportedDevice {
+pub struct ReportedDevice {
     platform: Option<String>,
     model: Option<String>,
     os_version: Option<String>,
@@ -736,7 +685,7 @@ struct ReportedDevice {
 }
 
 impl ReportedDevice {
-    fn from_hello(hello: &Hello) -> Self {
+    pub fn from_hello(hello: &Hello) -> Self {
         let caps = hello.caps.as_ref();
         let field = |value: Option<&String>| value.filter(|v| !v.is_empty()).cloned();
         Self {
@@ -749,7 +698,7 @@ impl ReportedDevice {
     }
 
     /// Fill an entry, keeping older values when the peer did not report them.
-    fn apply_to(&self, entry: &mut DeviceEntry) {
+    pub fn apply_to(&self, entry: &mut DeviceEntry) {
         if let Some(platform) = &self.platform {
             entry.platform = Some(platform.clone());
         }
@@ -1059,7 +1008,12 @@ fn map_pairing_error(err: PairingError) -> Status {
     match err {
         PairingError::VersionMismatch { .. } => Status::failed_precondition(err.to_string()),
         PairingError::Unauthorized => Status::unauthenticated("invalid credential"),
-        other => Status::permission_denied(other.to_string()),
+        PairingError::PairingExpired => Status::unauthenticated("pairing secret expired"),
+        PairingError::FingerprintMismatch => Status::permission_denied(err.to_string()),
+        internal @ (PairingError::Io(_) | PairingError::Json(_)) => {
+            tracing::error!(%internal, "pairing state store failed");
+            Status::internal("pairing service unavailable")
+        }
     }
 }
 
@@ -1068,7 +1022,7 @@ fn map_pairing_error(err: PairingError) -> Status {
 pub struct ReplayCache {
     ttl: Duration,
     capacity: usize,
-    seen: HashMap<String, VecDeque<(Vec<u8>, Instant)>>,
+    pub seen: HashMap<String, VecDeque<(Vec<u8>, Instant)>>,
 }
 
 impl Default for ReplayCache {
@@ -1177,6 +1131,7 @@ impl Router for WorkerLink {
         let device_id = hello.device_id;
         let caps = hello.caps.unwrap_or_default();
         let supports_embeddings = caps.supports_embeddings;
+        let default_sampling = caps.default_sampling;
         // Seed the connection table and the scheduler from the handshake:
         // a request arriving before the worker's first DeviceStatus must
         // already see its installed models instead of "no worker".
@@ -1201,6 +1156,7 @@ impl Router for WorkerLink {
                     tx,
                     status,
                     supports_embeddings,
+                    default_sampling,
                     last_seen: Instant::now(),
                     pending: HashMap::new(),
                     connection_id: 0,
@@ -1298,7 +1254,7 @@ async fn read_loop(
 }
 
 /// Feed a worker status snapshot into the scheduler pool.
-pub fn apply_status(scheduler: &mut Scheduler, status: &DeviceStatus) {
+fn apply_status(scheduler: &mut Scheduler, status: &DeviceStatus) {
     let mut info = scheduler
         .worker(&status.device_id)
         .cloned()
@@ -1329,7 +1285,21 @@ fn random_nonce() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bicycle_protocol::v1::{Capabilities, FinishReason, GenEvent, GenFinished, Token};
+    use super::{ReportedDevice, WorkerHandle};
+    use crate::control::nodes::registry::DeviceEntry;
+    use bicycle_protocol::v1::Capabilities;
+    use bicycle_protocol::v1::FinishReason;
+    use bicycle_protocol::v1::GenEvent;
+    use bicycle_protocol::v1::GenFinished;
+    use bicycle_protocol::v1::Token;
+    use bicycle_protocol::v1::{DeviceStatus, Hello, WorkerMessage, gen_event, worker_message};
+    use std::{
+        collections::HashMap,
+        net::SocketAddr,
+        time::{Duration, Instant},
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn terminal_frames() {
@@ -1359,35 +1329,6 @@ mod tests {
             }),
         );
         assert!(!is_terminal(&token));
-    }
-
-    #[test]
-    fn local_ip_towards_loopback_is_loopback() {
-        let ip = super::local_ip_towards("127.0.0.1:9".parse().unwrap()).unwrap();
-        assert!(ip.is_loopback());
-    }
-
-    #[test]
-    fn repo_sources_are_sorted_and_named() {
-        let manifest: ModelManifest = serde_json::from_value(serde_json::json!({
-            "id": "m1",
-            "display_name": "Model 1",
-            "file": "m1.gguf",
-            "size_bytes": 10,
-            "sha256": "0".repeat(64),
-            "n_ctx_max": 4096,
-            "sources": [
-                { "kind": "hf", "url": "https://example.com/m1.gguf", "priority": 2 },
-                { "kind": "lan", "url": "http://pc.local:8080/m1.gguf", "priority": 0 },
-                { "kind": "local", "url": "D:/models/m1.gguf", "priority": 1 }
-            ]
-        }))
-        .unwrap();
-        let sources = repo_sources(&manifest);
-        let kinds: Vec<_> = sources.iter().map(|source| source.kind.as_str()).collect();
-        assert_eq!(kinds, ["lan", "local", "hf"]);
-        assert_eq!(sources[0].url, "http://pc.local:8080/m1.gguf");
-        assert_eq!(sources[0].priority, 0);
     }
 
     #[test]
@@ -1484,6 +1425,7 @@ mod tests {
             tx,
             status: DeviceStatus::default(),
             supports_embeddings: false,
+            default_sampling: None,
             last_seen: Instant::now(),
             pending: HashMap::new(),
             connection_id: 0,
@@ -1514,6 +1456,7 @@ mod tests {
             tx,
             status: DeviceStatus::default(),
             supports_embeddings: false,
+            default_sampling: None,
             last_seen: Instant::now(),
             pending: HashMap::new(),
             connection_id: 0,
@@ -1571,5 +1514,71 @@ mod tests {
         assert_ne!(failure_key("phone", Some(a)), failure_key("phone", Some(b)));
         assert_eq!(failure_key("phone", Some(a)), failure_key("phone", Some(a)));
         assert_eq!(failure_key("phone", None), "phone");
+    }
+}
+
+#[cfg(test)]
+mod sampling_patch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn device_sampling_patch_persists_merges_and_validates() {
+        let dir = std::env::temp_dir().join(format!(
+            "bicycle-sampling-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("device-sampling.json");
+
+        let mgr = ConnectionManager::default();
+        mgr.load_sampling_patches(path.clone());
+        assert!(mgr.default_sampling("dev-1").await.is_none());
+
+        mgr.set_sampling_patch(
+            "dev-1",
+            SamplingPatch {
+                temperature: Some(0.3),
+                max_tokens: Some(1024),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let merged = mgr.default_sampling("dev-1").await.unwrap();
+        assert!((merged.temperature - 0.3).abs() < 1e-6);
+        assert_eq!(merged.max_tokens, 1024);
+        assert!(mgr.sampling_patch("dev-1").top_p.is_none());
+
+        // A fresh manager loading the same file sees the persisted patch.
+        let reloaded = ConnectionManager::default();
+        reloaded.load_sampling_patches(path);
+        assert_eq!(
+            reloaded.sampling_patch("dev-1"),
+            mgr.sampling_patch("dev-1")
+        );
+
+        assert!(
+            mgr.set_sampling_patch(
+                "dev-1",
+                SamplingPatch {
+                    temperature: Some(9.0),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+        );
+        // Clearing removes the patch from disk and memory.
+        mgr.set_sampling_patch("dev-1", SamplingPatch::default())
+            .await
+            .unwrap();
+        let cleared = ConnectionManager::default();
+        cleared.load_sampling_patches(dir.join("device-sampling.json"));
+        assert!(cleared.sampling_patch("dev-1").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

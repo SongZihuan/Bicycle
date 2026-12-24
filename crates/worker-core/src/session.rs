@@ -3,21 +3,17 @@
 
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+    path::PathBuf,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::Duration,
 };
 
 use bicycle_protocol::{
-    config::{KvType, LoadConfig},
+    config::{KvType, LoadConfig, SamplingParams},
     session::DedupeWindow,
-    state::DiskState,
     v1::{
-        Backend, Capabilities, DeviceStatus, ErrorCode, Heartbeat, Hello, RepoModels,
-        RouterMessage, RuntimeState, WorkerMessage, router_client::RouterClient, router_message,
+        Backend, Capabilities, DeviceStatus, Heartbeat, Hello, RepoModels, RouterMessage,
+        SyncPhase, SyncProgress, WorkerMessage, router_client::RouterClient, router_message,
         worker_message,
     },
     version::PROTOCOL_VERSION,
@@ -27,11 +23,17 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::Streaming;
 
+pub use crate::{
+    model_admin::{DeleteModelError, ModelAdmin, delete_model_from_disk},
+    status::DeviceStatusHandle,
+};
+
 use crate::{
     engine::Engine,
     runner::{DispatchError, RunnerHandle},
+    status::StatusReporter,
     store::ModelStore,
-    sync::{ProgressSink, run_sync},
+    sync::{ProgressSink, SyncContext, emit_progress_frame, run_sync},
 };
 
 /// Handshake must finish within this window.
@@ -81,7 +83,7 @@ pub struct DeviceFacts {
 impl DeviceFacts {
     /// Whether the change is worth a frame: big enough to matter, or a
     /// threshold used by the router's scheduler was crossed.
-    fn differs_significantly(&self, next: &Self) -> bool {
+    pub fn differs_significantly(&self, next: &Self) -> bool {
         self.battery_percent.abs_diff(next.battery_percent) >= 2
             || (self.temp_c - next.temp_c).abs() >= 1.0
             || self.ram_free_bytes.abs_diff(next.ram_free_bytes) >= 128 << 20
@@ -93,7 +95,7 @@ impl DeviceFacts {
 
     /// Threshold crossings change scheduling eligibility, so they are pushed
     /// immediately instead of waiting out the telemetry throttle.
-    fn crosses_health_threshold(&self, next: &Self) -> bool {
+    pub fn crosses_health_threshold(&self, next: &Self) -> bool {
         (self.battery_percent >= LOW_BATTERY_PERCENT)
             != (next.battery_percent >= LOW_BATTERY_PERCENT)
             || (self.temp_c > HOT_TEMP_C) != (next.temp_c > HOT_TEMP_C)
@@ -132,7 +134,7 @@ impl LinkStatus {
     }
 
     /// Handshake finished: the link is up and past errors are stale.
-    fn connected(&self) {
+    pub fn connected(&self) {
         let mut state = self.0.lock().expect("link status poisoned");
         state.online = true;
         state.last_error.clear();
@@ -141,14 +143,14 @@ impl LinkStatus {
     }
 
     /// The stream ended; the next attempt is counted only when it fails.
-    fn disconnected(&self) {
+    pub fn disconnected(&self) {
         let mut state = self.0.lock().expect("link status poisoned");
         state.online = false;
         state.retry_at_unix_ms = 0;
     }
 
     /// One connect/reconnect attempt failed.
-    fn failed(&self, error: &str) {
+    pub fn failed(&self, error: &str) {
         let mut state = self.0.lock().expect("link status poisoned");
         state.online = false;
         state.failed_attempts = state.failed_attempts.saturating_add(1);
@@ -156,7 +158,7 @@ impl LinkStatus {
     }
 
     /// The backoff sleep started: the UI can count down to the next attempt.
-    fn retry_scheduled(&self, delay: Duration) {
+    pub fn retry_scheduled(&self, delay: Duration) {
         let mut state = self.0.lock().expect("link status poisoned");
         state.retry_at_unix_ms = now_ms().saturating_add(delay.as_millis() as u64);
     }
@@ -244,6 +246,9 @@ pub struct SessionConfig {
     /// precedence over the model store's last-active model when reported to
     /// the router in `Hello.caps.default_model`.
     pub default_model: String,
+    /// Default sampling parameters reported proactively to the router in
+    /// `Hello.caps.default_sampling` on every connect/reconnect.
+    pub default_sampling: SamplingParams,
     /// Reconnect with exponential backoff when the session drops
     /// (phones should; one-shot desktop tests usually do not).
     pub reconnect: bool,
@@ -284,6 +289,7 @@ impl SessionConfig {
             device_token_file: None,
             quota_bytes: 20 << 30,
             default_model: String::new(),
+            default_sampling: SamplingParams::default(),
             reconnect: false,
             battery_percent: 100,
             temp_c: 30.0,
@@ -296,254 +302,23 @@ impl SessionConfig {
 pub enum SessionError {
     #[error("invalid endpoint: {0}")]
     Config(String),
+    #[error("invalid endpoint: {0}")]
+    Endpoint(#[source] tonic::transport::Error),
+    #[error("invalid TLS configuration: {0}")]
+    Tls(#[source] bicycle_protocol::tls::TlsError),
     #[error("transport: {0}")]
     Transport(#[from] tonic::transport::Error),
     #[error("grpc: {0}")]
     Status(#[from] tonic::Status),
     #[error("handshake failed: {0}")]
     Handshake(String),
+    #[error("protocol mismatch: router={router_version}, worker={worker_version}")]
+    ProtocolMismatch {
+        router_version: u32,
+        worker_version: u32,
+    },
     #[error("router closed the session")]
     Disconnected,
-}
-
-/// Why a model deletion was refused or failed.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum DeleteModelError {
-    #[error("invalid model id")]
-    InvalidId,
-    #[error("unload the model before deleting it")]
-    Active,
-    #[error("the model is still syncing")]
-    Syncing,
-    #[error("this worker has no model store; delete is not available")]
-    NoStore,
-    #[error("delete model files: {0}")]
-    Io(String),
-}
-
-impl DeleteModelError {
-    /// Wire error code for the router-issued `DeleteModelRequest` path.
-    pub fn code(&self) -> ErrorCode {
-        match self {
-            Self::InvalidId | Self::NoStore => ErrorCode::Protocol,
-            Self::Active => ErrorCode::ModelSwitching,
-            Self::Syncing => ErrorCode::SyncFailed,
-            Self::Io(_) => ErrorCode::Internal,
-        }
-    }
-
-    pub fn retryable(&self) -> bool {
-        matches!(self, Self::Syncing | Self::Io(_))
-    }
-}
-
-/// Builds `DeviceStatus` from shared live state and pushes it when it has
-/// news: lifecycle transitions, significant telemetry changes or explicit
-/// requests. Unchanged snapshots are never sent twice.
-#[derive(Clone)]
-struct StatusReporter {
-    device_id: String,
-    backend: Backend,
-    facts: Arc<Mutex<DeviceFacts>>,
-    installed: Arc<Mutex<Vec<String>>>,
-    runner: RunnerHandle,
-    commands: mpsc::Sender<WorkerMessage>,
-    /// Whether a router is connected; status queued while offline is stale
-    /// and the reconnect snapshot covers it instead.
-    link: LinkStatus,
-    /// Last snapshot actually queued, to drop duplicates.
-    last_sent: Arc<Mutex<Option<DeviceStatus>>>,
-    /// When the last frame was queued, for the telemetry throttle.
-    last_push: Arc<Mutex<Option<Instant>>>,
-    /// A significant change was throttled and still owes the router a frame.
-    pending: Arc<AtomicBool>,
-}
-
-impl StatusReporter {
-    fn device_status(&self) -> DeviceStatus {
-        let facts = *self.facts.lock().expect("device facts poisoned");
-        let runner = self.runner.status();
-        let runtime_state = match runner.lifecycle {
-            crate::lifecycle::Lifecycle::Unloaded => RuntimeState::Unloaded,
-            crate::lifecycle::Lifecycle::Loading => RuntimeState::Loading,
-            crate::lifecycle::Lifecycle::Ready => RuntimeState::Ready,
-            crate::lifecycle::Lifecycle::Unloading => RuntimeState::Unloading,
-            crate::lifecycle::Lifecycle::Failed => RuntimeState::Failed,
-        };
-        DeviceStatus {
-            device_id: self.device_id.clone(),
-            active_model: runner.active_model.unwrap_or_default(),
-            installed_models: self
-                .installed
-                .lock()
-                .expect("installed models poisoned")
-                .clone(),
-            battery_percent: facts.battery_percent,
-            temp_c: facts.temp_c,
-            disk_free_bytes: facts.disk_free_bytes,
-            ram_free_bytes: facts.ram_free_bytes,
-            queue_depth: self.runner.queue_depth(),
-            tokens_per_sec: runner.tokens_per_sec,
-            backend: self.backend as i32,
-            runtime_state: runtime_state as i32,
-            ..DeviceStatus::default()
-        }
-    }
-
-    fn facts(&self) -> DeviceFacts {
-        *self.facts.lock().expect("device facts poisoned")
-    }
-
-    /// Queue a status frame when it carries news. `force` skips the throttle
-    /// (lifecycle transitions, explicit requests); the unchanged-snapshot
-    /// check always applies.
-    fn publish(&self, force: bool) {
-        if !self.link.is_online() {
-            return;
-        }
-        let status = self.device_status();
-        if self
-            .last_sent
-            .lock()
-            .expect("status dedupe poisoned")
-            .as_ref()
-            == Some(&status)
-        {
-            self.pending.store(false, Ordering::Relaxed);
-            return;
-        }
-        if !force
-            && self
-                .last_push
-                .lock()
-                .expect("status throttle poisoned")
-                .is_some_and(|at| at.elapsed() < STATUS_MIN_INTERVAL)
-        {
-            self.pending.store(true, Ordering::Relaxed);
-            return;
-        }
-        let frame = WorkerMessage::session(worker_message::Body::Status(status.clone()));
-        if self.commands.try_send(frame).is_err() {
-            return;
-        }
-        *self.last_sent.lock().expect("status dedupe poisoned") = Some(status);
-        *self.last_push.lock().expect("status throttle poisoned") = Some(Instant::now());
-        self.pending.store(false, Ordering::Relaxed);
-    }
-
-    /// Adopt fresh platform facts and push when they matter.
-    fn update_facts(&self, next: DeviceFacts) {
-        let (significant, urgent) = {
-            let mut facts = self.facts.lock().expect("device facts poisoned");
-            let previous = *facts;
-            *facts = next;
-            (
-                previous.differs_significantly(&next),
-                previous.crosses_health_threshold(&next),
-            )
-        };
-        if significant {
-            self.pending.store(true, Ordering::Relaxed);
-        }
-        // A throttled change retries on the next tick, even when the tick
-        // itself carries nothing new.
-        if urgent {
-            self.publish(true);
-        } else if self.pending.load(Ordering::Relaxed) {
-            self.publish(false);
-        }
-    }
-
-    /// Forget what the router already knows: after a reconnect it has no
-    /// state from the previous connection.
-    fn reset(&self) {
-        *self.last_sent.lock().expect("status dedupe poisoned") = None;
-        *self.last_push.lock().expect("status throttle poisoned") = None;
-        self.pending.store(false, Ordering::Relaxed);
-    }
-}
-
-/// Platform-facing handle for live device facts.
-///
-/// Android calls [`Self::update_facts`] from its service ticker; frames go to
-/// the router only when the values changed enough to matter.
-#[derive(Clone)]
-pub struct DeviceStatusHandle(StatusReporter);
-
-impl DeviceStatusHandle {
-    pub fn update_facts(&self, facts: DeviceFacts) {
-        self.0.update_facts(facts);
-    }
-
-    /// Force a snapshot even without a significant change (e.g. after the
-    /// app decides the router should see current numbers).
-    pub fn publish(&self) {
-        self.0.publish(true);
-    }
-}
-
-/// Local model management for the platform UI, independent of the router
-/// link (deleting works while reconnecting or offline).
-#[derive(Clone)]
-pub struct ModelAdmin {
-    store: Option<Arc<Mutex<ModelStore>>>,
-    installed: Arc<Mutex<Vec<String>>>,
-    syncing: Arc<Mutex<Option<String>>>,
-    runner: RunnerHandle,
-    status: StatusReporter,
-}
-
-impl ModelAdmin {
-    /// Delete one model's files and store record, refusing while it is loaded
-    /// or a sync of it is in flight.
-    ///
-    /// Does not notify the router; call [`Self::publish_status`] afterwards so
-    /// a connected router learns the new installed list.
-    pub async fn delete_model(&self, model_id: &str) -> Result<(), DeleteModelError> {
-        let store = self.store.as_ref().ok_or(DeleteModelError::NoStore)?;
-        if !bicycle_protocol::manifest::is_valid_id(model_id) {
-            return Err(DeleteModelError::InvalidId);
-        }
-        // The store record may still say Present between spawning a sync and
-        // its first write: the in-memory marker is the authoritative one.
-        if self.runner.status().active_model.as_deref() == Some(model_id) {
-            return Err(DeleteModelError::Active);
-        }
-        let syncing = self.syncing.lock().expect("syncing model poisoned").clone();
-        if syncing.as_deref() == Some(model_id)
-            || store
-                .lock()
-                .expect("model store poisoned")
-                .get(model_id)
-                .is_some_and(|record| record.state == DiskState::Syncing)
-        {
-            return Err(DeleteModelError::Syncing);
-        }
-        let root = store
-            .lock()
-            .expect("model store poisoned")
-            .root()
-            .to_path_buf();
-        remove_model_dir(&root, model_id).await?;
-        {
-            let mut store = store.lock().expect("model store poisoned");
-            store.remove(model_id);
-            if let Err(err) = store.save() {
-                tracing::warn!(%err, "failed to save model store after delete");
-            }
-        }
-        self.installed
-            .lock()
-            .expect("installed models poisoned")
-            .retain(|id| id != model_id);
-        Ok(())
-    }
-
-    /// Queue a refreshed `DeviceStatus` frame for the router. Frames queued
-    /// while offline are delivered after the next successful handshake.
-    pub fn publish_status(&self) {
-        self.status.publish(true);
-    }
 }
 
 /// Platform-side handle that can pause the in-flight model sync.
@@ -553,8 +328,8 @@ impl ModelAdmin {
 /// instead of starting over.
 #[derive(Clone)]
 pub struct SyncController {
-    cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
-    syncing: Arc<Mutex<Option<String>>>,
+    pub cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    pub syncing: Arc<Mutex<Option<String>>>,
 }
 
 impl SyncController {
@@ -570,44 +345,42 @@ impl SyncController {
     }
 }
 
-/// Delete a model directly from a model directory when no worker session is
-/// running (so there is no active model or in-flight sync to guard against).
-///
-/// Opens `state.json` itself, removes the model's directory and record, and
-/// saves the store. A stale `Syncing` record left by a killed process is
-/// allowed to be removed here.
-pub async fn delete_model_from_disk(
-    model_dir: PathBuf,
-    model_id: &str,
-) -> Result<(), DeleteModelError> {
-    if !bicycle_protocol::manifest::is_valid_id(model_id) {
-        return Err(DeleteModelError::InvalidId);
-    }
-    if model_dir.as_os_str().is_empty() {
-        return Err(DeleteModelError::NoStore);
-    }
-    let mut store = ModelStore::open(model_dir.clone(), 0)
-        .map_err(|err| DeleteModelError::Io(err.to_string()))?;
-    remove_model_dir(&model_dir, model_id).await?;
-    store.remove(model_id);
-    if let Err(err) = store.save() {
-        tracing::warn!(%err, "failed to save model store after offline delete");
-    }
-    Ok(())
-}
-
-async fn remove_model_dir(root: &Path, model_id: &str) -> Result<(), DeleteModelError> {
-    match tokio::fs::remove_dir_all(root.join(model_id)).await {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(DeleteModelError::Io(err.to_string())),
-    }
-}
-
 /// One worker session over a single `Connect` stream.
+/// Cloneable handle for an embedder to update a worker's advertised installed
+/// model list while the session is running (e.g. after a local PC model
+/// download finishes). Pushes a status frame immediately when the list changes.
+#[derive(Clone)]
+pub struct InstalledModelsHandle {
+    installed: Arc<Mutex<Vec<String>>>,
+    reporter: StatusReporter,
+}
+
+impl InstalledModelsHandle {
+    /// Replace the advertised installed model list (deduplicated, sorted).
+    pub fn set(&self, mut models: Vec<String>) {
+        models.sort();
+        models.dedup();
+        {
+            let mut current = self.installed.lock().expect("installed models poisoned");
+            if *current == models {
+                return;
+            }
+            *current = models;
+        }
+        self.reporter.publish(true);
+    }
+
+    pub fn current(&self) -> Vec<String> {
+        self.installed
+            .lock()
+            .expect("installed models poisoned")
+            .clone()
+    }
+}
+
 pub struct Session {
-    config: SessionConfig,
-    runner: RunnerHandle,
+    pub config: SessionConfig,
+    pub runner: RunnerHandle,
     /// Phone model store, shared with sync tasks; `None` disables sync.
     store: Option<Arc<Mutex<ModelStore>>>,
     /// Models installed on the phone (config value plus completed syncs).
@@ -616,16 +389,19 @@ pub struct Session {
     dedupe: DedupeWindow,
     /// Cancellation tokens of in-flight syncs, keyed by request id.
     sync_cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Spawned sync task handles, tracked so a session stop or reconnect waits
+    /// for `.part` writers to exit instead of leaving them behind.
+    sync_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// Model id of the sync task in flight; only one sync runs at a time
     /// (one `.part` writer per model file, per the protocol design).
-    syncing: Arc<Mutex<Option<String>>>,
+    pub syncing: Arc<Mutex<Option<String>>>,
     /// Whether the gRPC session is currently established.
-    link: LinkStatus,
+    pub link: LinkStatus,
     /// Latest repository listing received from the router.
     repo_models: RepoModelsState,
     /// Frames queued by the platform UI (repository listing, `ModelWanted`).
     commands_tx: mpsc::Sender<WorkerMessage>,
-    commands_rx: mpsc::Receiver<WorkerMessage>,
+    pub commands_rx: mpsc::Receiver<WorkerMessage>,
     /// Runner snapshots that changed and still need a `DeviceStatus` frame.
     status_events: mpsc::Receiver<bool>,
     /// Live status snapshot builder shared with [`ModelAdmin`].
@@ -701,6 +477,7 @@ impl Session {
             installed,
             dedupe: DedupeWindow::new(DEDUPE_CAPACITY, DEDUPE_TTL),
             sync_cancels: Arc::new(Mutex::new(HashMap::new())),
+            sync_tasks: Arc::new(Mutex::new(Vec::new())),
             syncing,
             link,
             repo_models: RepoModelsState::default(),
@@ -754,6 +531,15 @@ impl Session {
     /// connection (1s..30s backoff) instead of returning after a drop. A
     /// clean stream close counts as a drop: the router restarting must not
     /// leave the phone idle until the service is restarted by hand.
+    /// Handle to refresh `installed_models` from outside (kept in sync with
+    /// `DeviceStatus` snapshots sent to the router).
+    pub fn installed_models_handle(&self) -> InstalledModelsHandle {
+        InstalledModelsHandle {
+            installed: Arc::clone(&self.installed),
+            reporter: self.status.clone(),
+        }
+    }
+
     pub async fn run(mut self) -> Result<(), SessionError> {
         let mut backoff = RECONNECT_MIN;
         loop {
@@ -830,7 +616,8 @@ impl Session {
         let result = self.dispatch_loop(&mut inbound, &out_tx).await;
         self.link.disconnected();
         // The router can no longer cancel these: stop the downloads instead
-        // of leaving orphan tasks writing into `.part` files.
+        // of leaving orphan tasks writing into `.part` files, and wait for
+        // them to release their files before reconnecting.
         for cancel in self
             .sync_cancels
             .lock()
@@ -839,6 +626,7 @@ impl Session {
         {
             cancel.cancel();
         }
+        self.drain_sync_tasks().await;
         heartbeat.abort();
         result
     }
@@ -848,7 +636,7 @@ impl Session {
     async fn connect_channel(&self) -> Result<tonic::transport::Channel, SessionError> {
         let Some(fingerprint) = &self.config.tls_fingerprint else {
             let endpoint = tonic::transport::Endpoint::from_shared(self.config.endpoint.clone())
-                .map_err(|err| SessionError::Config(err.to_string()))?
+                .map_err(SessionError::Endpoint)?
                 .connect_timeout(CONNECT_TIMEOUT)
                 .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
                 .keep_alive_timeout(KEEPALIVE_TIMEOUT);
@@ -856,14 +644,14 @@ impl Session {
         };
 
         let (host, port) = split_endpoint(&self.config.endpoint)?;
-        let tls = bicycle_protocol::tls::pinned_client_config(fingerprint)
-            .map_err(|err| SessionError::Config(err.to_string()))?;
+        let tls =
+            bicycle_protocol::tls::pinned_client_config(fingerprint).map_err(SessionError::Tls)?;
         let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
         // The URI scheme stays `http`: the connector below performs the TLS
         // handshake itself, and tonic rejects `https` URIs unless its own TLS
         // layer is configured.
         let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{host}:{port}"))
-            .map_err(|err| SessionError::Config(err.to_string()))?
+            .map_err(SessionError::Endpoint)?
             .connect_timeout(CONNECT_TIMEOUT)
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_timeout(KEEPALIVE_TIMEOUT);
@@ -892,18 +680,17 @@ impl Session {
     ) -> Result<(u32, Option<String>), SessionError> {
         let ack = tokio::time::timeout(HELLO_TIMEOUT, inbound.message())
             .await
-            .map_err(|_| SessionError::Handshake("hello timeout".into()))?
-            .map_err(|err| SessionError::Handshake(err.to_string()))?
+            .map_err(|_| SessionError::Handshake("hello timeout".into()))??
             .ok_or_else(|| SessionError::Handshake("router closed the stream".into()))?;
 
         let Some(router_message::Body::HelloAck(ack)) = ack.body else {
             return Err(SessionError::Handshake("expected hello ack".into()));
         };
         if ack.protocol_version != PROTOCOL_VERSION {
-            return Err(SessionError::Handshake(format!(
-                "protocol mismatch: router={}, worker={PROTOCOL_VERSION}",
-                ack.protocol_version
-            )));
+            return Err(SessionError::ProtocolMismatch {
+                router_version: ack.protocol_version,
+                worker_version: PROTOCOL_VERSION,
+            });
         }
         tracing::info!(router = %ack.router_name, "connected to router");
         let issued = (!ack.issued_device_token.is_empty()).then_some(ack.issued_device_token);
@@ -913,7 +700,7 @@ impl Session {
     /// Adopt the token minted on first contact: persist it for the next start
     /// and use it for reconnects in this process. The pairing secret is spent
     /// once the router issues a token, so it must not be sent again.
-    fn adopt_issued_token(&mut self, token: &str) {
+    pub fn adopt_issued_token(&mut self, token: &str) {
         self.config.device_token = token.to_owned();
         self.config.pairing_secret.clear();
         self.persist_device_token(token);
@@ -925,8 +712,10 @@ impl Session {
         let Some(path) = &self.config.device_token_file else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(parent) = path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!(%err, dir = %parent.display(), "failed to create device token directory");
         }
         match std::fs::write(path, token) {
             Ok(()) => tracing::info!(path = %path.display(), "device token saved"),
@@ -1078,28 +867,44 @@ impl Session {
                         self.remember_default_model(&model_id);
                     }
                 }
-                Some(router_message::Body::Sync(request)) => match &self.store {
-                    Some(store) => {
-                        let model_id = request
-                            .model
-                            .as_ref()
-                            .map(|model| model.id.clone())
-                            .unwrap_or_default();
-                        let busy = self
-                            .syncing
-                            .lock()
-                            .expect("syncing model poisoned")
-                            .is_some();
-                        if busy {
-                            send_error(
+                Some(router_message::Body::Sync(request)) => {
+                    let model_id = request
+                        .model
+                        .as_ref()
+                        .map(|model| model.id.clone())
+                        .unwrap_or_default();
+                    let size = request.model.as_ref().map(|m| m.size_bytes).unwrap_or(0);
+                    let url = request.download_url.clone();
+                    let running = self.syncing.lock().expect("syncing model poisoned").clone();
+                    match (running, &self.store) {
+                        (Some(running_model), _) => {
+                            let message = format!(
+                                "a model sync is already running on this device ({running_model})"
+                            );
+                            reject_sync(
+                                &self.config.sync_progress,
                                 out_tx,
                                 &request_id,
-                                bicycle_protocol::v1::ErrorCode::SyncFailed,
-                                "a model sync is already running",
-                                true,
+                                &model_id,
+                                size,
+                                &url,
+                                message,
                             )
                             .await;
-                        } else {
+                        }
+                        (None, None) => {
+                            reject_sync(
+                                &self.config.sync_progress,
+                                out_tx,
+                                &request_id,
+                                &model_id,
+                                size,
+                                &url,
+                                "this worker has no model store; sync is not available".into(),
+                            )
+                            .await;
+                        }
+                        (None, Some(store)) => {
                             *self.syncing.lock().expect("syncing model poisoned") =
                                 Some(model_id.clone());
                             let cancel = CancellationToken::new();
@@ -1107,27 +912,19 @@ impl Session {
                                 .lock()
                                 .expect("sync cancels poisoned")
                                 .insert(request_id.clone(), cancel.clone());
-                            let store = store.clone();
-                            let installed = self.installed.clone();
+                            let sync_ctx = SyncContext {
+                                store: store.clone(),
+                                installed: self.installed.clone(),
+                                out_tx: out_tx.clone(),
+                                progress_sink: self.config.sync_progress.clone(),
+                            };
                             let cancels = self.sync_cancels.clone();
                             let syncing = self.syncing.clone();
-                            let out_tx = out_tx.clone();
-                            let progress_sink = self.config.sync_progress.clone();
                             let base_status = self.device_status();
                             let reporter = status.clone();
                             let id = request_id.clone();
-                            tokio::spawn(async move {
-                                run_sync(
-                                    id.clone(),
-                                    request,
-                                    store,
-                                    installed,
-                                    cancel,
-                                    out_tx,
-                                    progress_sink,
-                                    base_status,
-                                )
-                                .await;
+                            let handle = tokio::spawn(async move {
+                                run_sync(id.clone(), request, sync_ctx, cancel, base_status).await;
                                 cancels.lock().expect("sync cancels poisoned").remove(&id);
                                 *syncing.lock().expect("syncing model poisoned") = None;
                                 // The sync changed installed models or disk
@@ -1135,19 +932,15 @@ impl Session {
                                 // captured before the download.
                                 reporter.publish(true);
                             });
+                            {
+                                let mut tasks =
+                                    self.sync_tasks.lock().expect("sync tasks poisoned");
+                                tasks.retain(|handle| !handle.is_finished());
+                                tasks.push(handle);
+                            }
                         }
                     }
-                    None => {
-                        send_error(
-                            out_tx,
-                            &request_id,
-                            bicycle_protocol::v1::ErrorCode::Protocol,
-                            "this worker has no model store; sync is not available",
-                            false,
-                        )
-                        .await;
-                    }
-                },
+                }
                 Some(router_message::Body::DeleteModel(request)) => {
                     match self.model_admin.delete_model(&request.model_id).await {
                         Ok(()) => status.publish(true),
@@ -1219,7 +1012,7 @@ impl Session {
     /// Persist a load/switch target as the phone's default model, so the next
     /// `Hello` can report it even while nothing is loaded. The store also
     /// keeps it from being evicted by the LRU quota.
-    fn remember_default_model(&self, model_id: &str) {
+    pub fn remember_default_model(&self, model_id: &str) {
         let Some(store) = &self.store else { return };
         let mut store = store.lock().expect("model store poisoned");
         let installed = store
@@ -1228,8 +1021,10 @@ impl Session {
         if !installed || store.active_model() == Some(model_id) {
             return;
         }
-        if store.set_active(Some(model_id)).is_ok() {
-            let _ = store.save();
+        if store.set_active(Some(model_id)).is_ok()
+            && let Err(err) = store.save()
+        {
+            tracing::warn!(%err, "cannot save model store default model");
         }
     }
 
@@ -1237,7 +1032,7 @@ impl Session {
     ///
     /// Sent in `Hello` on every (re)connect, so the router always sees the
     /// current model list and device identity without extra requests.
-    fn capabilities(&self) -> Capabilities {
+    pub fn capabilities(&self) -> Capabilities {
         let device = &self.config.device;
         let facts = self.status.facts();
         Capabilities {
@@ -1259,12 +1054,87 @@ impl Session {
             cpu_abi: device.cpu_abi.clone(),
             default_model: self.default_model(),
             supports_embeddings: self.runner.supports_embed(),
+            default_sampling: Some({
+                let s = &self.config.default_sampling;
+                bicycle_protocol::v1::SamplingParams {
+                    temperature: s.temperature,
+                    top_p: s.top_p,
+                    top_k: s.top_k,
+                    repeat_penalty: s.repeat_penalty,
+                    seed: s.seed.unwrap_or(0),
+                    max_tokens: s.max_tokens,
+                }
+            }),
         }
     }
 
-    fn device_status(&self) -> DeviceStatus {
+    pub fn device_status(&self) -> DeviceStatus {
         self.status.device_status()
     }
+
+    /// Cancelled sync tasks finish `fail_sync` bookkeeping and release `.part`
+    /// handles; wait (bounded) for them before a reconnect starts new ones.
+    async fn drain_sync_tasks(&self) {
+        let handles = {
+            let mut tasks = self.sync_tasks.lock().expect("sync tasks poisoned");
+            std::mem::take(&mut *tasks)
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Covers `task.abort()` from the platform worker handle, where the
+        // code after `dispatch_loop` never runs: without this, detached
+        // `run_sync` tasks keep writing into `.part` files for a new handle.
+        for cancel in self
+            .sync_cancels
+            .lock()
+            .expect("sync cancels poisoned")
+            .values()
+        {
+            cancel.cancel();
+        }
+    }
+}
+
+/// Reject a `SyncRequest` with a terminal `SyncProgress` (rather than only an
+/// opaque `Error`), so both the router and local UI listeners see the failure.
+#[allow(clippy::too_many_arguments)]
+async fn reject_sync(
+    sink: &ProgressSink,
+    out_tx: &mpsc::Sender<WorkerMessage>,
+    request_id: &str,
+    model_id: &str,
+    size: u64,
+    url: &str,
+    message: String,
+) {
+    tracing::warn!(model = %model_id, error = %message, "rejected SyncRequest");
+    emit_progress_frame(
+        sink,
+        out_tx,
+        request_id,
+        SyncProgress {
+            model_id: model_id.to_owned(),
+            received_bytes: 0,
+            total_bytes: size,
+            phase: SyncPhase::Failed as i32,
+            error: message,
+            evicted_models: Vec::new(),
+            url: url.to_owned(),
+        },
+    )
+    .await;
 }
 
 async fn send_dispatch_error(
@@ -1319,7 +1189,7 @@ async fn heartbeat_loop(out_tx: mpsc::Sender<WorkerMessage>, device_id: String, 
 /// Unique client nonce for the handshake. Random (not time based): the
 /// router rejects a nonce it has seen in the last ten minutes, so a clock
 /// jump backwards must not lock the phone out of reconnecting.
-fn nonce() -> Vec<u8> {
+pub fn nonce() -> Vec<u8> {
     let mut nonce = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce);
     nonce.to_vec()
@@ -1330,7 +1200,10 @@ fn nonce() -> Vec<u8> {
 /// UI and hammer the router.
 fn is_permanent(err: &SessionError) -> bool {
     match err {
-        SessionError::Config(_) => true,
+        SessionError::Config(_)
+        | SessionError::Endpoint(_)
+        | SessionError::Tls(_)
+        | SessionError::ProtocolMismatch { .. } => true,
         SessionError::Status(status) => matches!(
             status.code(),
             tonic::Code::Unauthenticated
@@ -1405,7 +1278,23 @@ fn load_config(options: Option<bicycle_protocol::v1::LoadOptions>) -> LoadConfig
 
 #[cfg(test)]
 mod tests {
+    use super::is_permanent;
+    use super::jittered;
     use super::*;
+    use crate::store::ModelStore;
+    use bicycle_protocol::v1::ErrorCode;
+    use bicycle_protocol::{
+        v1::{Backend, DeviceStatus, WorkerMessage, worker_message},
+        version::PROTOCOL_VERSION,
+    };
+    use std::{
+        collections::HashMap,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
     fn facts(battery_percent: u32, temp_c: f32) -> DeviceFacts {
         DeviceFacts {
@@ -1539,6 +1428,14 @@ mod tests {
         assert!(is_permanent(&SessionError::Status(
             tonic::Status::failed_precondition("protocol version mismatch"),
         )));
+        // The same status received during the handshake must also be permanent.
+        assert!(is_permanent(&SessionError::Status(
+            tonic::Status::unauthenticated("bad token during hello"),
+        )));
+        assert!(is_permanent(&SessionError::ProtocolMismatch {
+            router_version: 99,
+            worker_version: PROTOCOL_VERSION,
+        }));
         // Transient failures keep retrying.
         assert!(!is_permanent(&SessionError::Status(
             tonic::Status::unavailable("router restarting"),
@@ -1566,6 +1463,8 @@ mod tests {
             std::env::temp_dir().join(format!("bicycle-default-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = ModelStore::open(dir.clone(), 1 << 30).unwrap();
+        std::fs::create_dir_all(dir.join("m1")).unwrap();
+        std::fs::write(dir.join("m1/model.gguf"), b"0123456789").unwrap();
         store.begin_sync("m1", 10, 1).unwrap();
         store.finish_sync("m1", 1).unwrap();
         if let Some(id) = active {
@@ -1582,6 +1481,44 @@ mod tests {
         config.model_dir = dir.clone();
         let session = Session::new(config, Box::new(crate::engine::MockEngine::default()));
         assert_eq!(session.capabilities().default_model, "m1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn capabilities_report_default_sampling_proactively() {
+        let dir = store_with_model("sampling", None);
+        let mut config = SessionConfig::new("http://127.0.0.1:1", "phone-1", "", "Pixel");
+        config.model_dir = dir.clone();
+        config.default_sampling = SamplingParams {
+            temperature: 0.85,
+            top_p: 0.9,
+            top_k: 32,
+            repeat_penalty: 1.05,
+            max_tokens: 2048,
+            seed: Some(42),
+        };
+        let session = Session::new(config, Box::new(crate::engine::MockEngine::default()));
+        let reported = session.capabilities().default_sampling.unwrap();
+        assert_eq!(reported.temperature, 0.85);
+        assert_eq!(reported.top_p, 0.9);
+        assert_eq!(reported.top_k, 32);
+        assert_eq!(reported.repeat_penalty, 1.05);
+        assert_eq!(reported.max_tokens, 2048);
+        assert_eq!(reported.seed, 42);
+
+        // None seed maps to proto 0 (fresh random seed per request).
+        let mut default_config = SessionConfig::new("http://127.0.0.1:1", "phone-1", "", "Pixel");
+        default_config.model_dir = dir.clone();
+        let default_session = Session::new(
+            default_config,
+            Box::new(crate::engine::MockEngine::default()),
+        );
+        let default_reported = default_session.capabilities().default_sampling.unwrap();
+        assert_eq!(default_reported.seed, 0);
+        assert_eq!(
+            default_reported.temperature,
+            bicycle_protocol::config::SamplingParams::default().temperature
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1675,14 +1612,6 @@ mod tests {
     }
 
     #[test]
-    fn client_nonces_are_unique() {
-        let a = nonce();
-        let b = nonce();
-        assert_eq!(a.len(), 16);
-        assert_ne!(a, b);
-    }
-
-    #[test]
     fn capabilities_carry_device_profile_and_limits() {
         let mut config = SessionConfig::new("http://127.0.0.1:1", "phone-1", "", "Pixel 8");
         config.device = DeviceProfile {
@@ -1719,8 +1648,7 @@ mod tests {
     #[tokio::test]
     async fn local_delete_removes_files_record_and_installed_entry() {
         let dir = store_with_model("local-delete", None);
-        std::fs::create_dir_all(dir.join("m1")).unwrap();
-        std::fs::write(dir.join("m1").join("model.gguf"), b"weights").unwrap();
+        assert!(dir.join("m1").join("model.gguf").is_file());
         let mut config = SessionConfig::new("http://127.0.0.1:1", "phone-1", "", "Pixel");
         config.model_dir = dir.clone();
         let mut session = Session::new(config, Box::new(crate::engine::MockEngine::default()));

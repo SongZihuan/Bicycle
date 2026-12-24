@@ -7,7 +7,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bicycle_protocol::{config::LoadConfig, v1::FinishReason};
+use bicycle_protocol::{
+    config::{KvType, LoadConfig},
+    v1::{FinishReason, InferenceParams},
+};
 use bicycle_worker_core::engine::{
     Engine, EngineError, EngineToken, GenStart, GenStats, GenerateInput,
 };
@@ -53,6 +56,41 @@ fn jni_err(err: jni::errors::Error) -> EngineError {
     EngineError::Other(format!("llm bridge: {err}"))
 }
 
+/// Router `LoadConfig` overrides forwarded to `LlmBridge.load`, using the same
+/// keys as `EnginePrefs.optionsJson` (`Engine::load` passes only non-zero or
+/// explicitly set options; app tuning fills the rest).
+fn override_options_json(config: &LoadConfig) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    if config.n_threads > 0 {
+        map.insert("n_threads".into(), config.n_threads.into());
+    }
+    if config.n_gpu_layers > 0 {
+        map.insert("n_gpu_layers".into(), config.n_gpu_layers.into());
+    }
+    let kv_type = match config.kv_type {
+        KvType::Unspecified => None,
+        KvType::F16 => Some("f16"),
+        KvType::Q8_0 => Some("q8_0"),
+        KvType::Q4_0 => Some("q4_0"),
+    };
+    if let Some(kv_type) = kv_type {
+        map.insert("kv_type".into(), kv_type.into());
+    }
+    let load_mode = if config.use_mlock && config.use_mmap {
+        Some("mmap_mlock")
+    } else if config.use_mlock {
+        Some("mlock")
+    } else if config.use_mmap {
+        Some("mmap")
+    } else {
+        None
+    };
+    if let Some(load_mode) = load_mode {
+        map.insert("load_mode".into(), load_mode.into());
+    }
+    serde_json::Value::Object(map)
+}
+
 /// Call a bridge method, clearing a pending Java exception so later JNI calls
 /// on this thread keep working.
 fn call<'local>(
@@ -94,17 +132,40 @@ impl Engine for RemoteEngine {
         let mut env = self.env()?;
         let model = env.new_string(model_id).map_err(jni_err)?;
         let model: &JObject = &model;
+        let overrides = override_options_json(config).to_string();
+        let overrides = env.new_string(overrides).map_err(jni_err)?;
+        let overrides: &JObject = &overrides;
         call(
             &mut env,
             &self.bridge,
             "load",
-            "(Ljava/lang/String;I)V",
-            &[JValue::Object(model), JValue::Int(config.n_ctx as i32)],
+            "(Ljava/lang/String;ILjava/lang/String;)V",
+            &[
+                JValue::Object(model),
+                JValue::Int(config.n_ctx as i32),
+                JValue::Object(overrides),
+            ],
         )?
         .v()
         .map_err(jni_err)?;
         self.active = Some(model_id.to_owned());
         Ok(())
+    }
+
+    fn resolved_params(&self) -> Option<InferenceParams> {
+        let mut env = self.env().ok()?;
+        let value = call(
+            &mut env,
+            &self.bridge,
+            "currentEngineConfig",
+            "()Ljava/lang/String;",
+            &[],
+        )
+        .ok()?;
+        let obj = value.l().ok()?;
+        let text: JString = obj.into();
+        let json: String = env.get_string(&text).ok()?.into();
+        crate::parse_inference_params(&json)
     }
 
     fn warmup(&mut self) -> Result<(), EngineError> {
@@ -240,5 +301,35 @@ impl Engine for RemoteEngine {
 
     fn active_model(&self) -> Option<&str> {
         self.active.as_deref()
+    }
+
+    fn sync_external_model(&mut self, active_model: Option<String>) {
+        self.active = active_model;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn override_json_only_sets_explicit_router_options() {
+        let empty = override_options_json(&LoadConfig::no_overrides());
+        assert_eq!(empty, serde_json::json!({}));
+
+        let custom = override_options_json(&LoadConfig {
+            n_ctx: 4096,
+            n_threads: 4,
+            n_gpu_layers: 0,
+            kv_type: KvType::Q4_0,
+            use_mmap: true,
+            use_mlock: true,
+        });
+        assert_eq!(custom["n_threads"], 4);
+        assert_eq!(custom["kv_type"], "q4_0");
+        assert_eq!(custom["load_mode"], "mmap_mlock");
+        assert!(custom.get("n_gpu_layers").is_none());
+        // n_ctx travels as its own positional argument to LlmBridge.load.
+        assert!(custom.get("n_ctx").is_none());
     }
 }

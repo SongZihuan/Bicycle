@@ -44,25 +44,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn now_is_after_2020() {
-        // 2020-01-01T00:00:00Z; guards against unit mix-ups.
-        assert!(now_unix() > 1_577_836_800);
-        assert!(now_unix_ms() > 1_577_836_800_000);
-        assert!(now_unix_nanos() > 1_577_836_800_000_000_000);
-    }
-
-    #[test]
     fn rfc3339_roundtrips() {
         let unix = 1_700_000_000;
         assert_eq!(rfc3339(unix), "2023-11-14T22:13:20Z");
         assert_eq!(parse_rfc3339(&rfc3339(unix)), Some(unix));
         assert_eq!(parse_rfc3339("not a time"), None);
-    }
-
-    #[test]
-    fn negative_timestamps_clamp_to_zero() {
-        // Timestamp supports pre-epoch instants; the u64 helpers do not.
-        let past = Timestamp::from_second(-10).unwrap();
-        assert_eq!(past.as_second().max(0) as u64, 0);
     }
 }

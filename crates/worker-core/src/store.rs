@@ -53,17 +53,56 @@ pub struct ModelStore {
 
 impl ModelStore {
     /// Open the store under `root`, loading `state.json` if present.
+    ///
+    /// Records still marked `syncing` belong to a process that is gone (this
+    /// store runs one sync at a time): they are reconciled to `failed` and
+    /// their `.part` bytes recomputed so quota and deletion behave correctly.
     pub fn open(root: PathBuf, quota_bytes: u64) -> Result<Self, StoreError> {
-        let state = match std::fs::read_to_string(root.join(STATE_FILE)) {
-            Ok(text) => serde_json::from_str(&text)?,
+        let state_path = root.join(STATE_FILE);
+        let mut state = match std::fs::read_to_string(&state_path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(state) => state,
+                Err(err) => {
+                    // A truncated write must not permanently disable sync:
+                    // keep the broken file aside and rebuild from disk.
+                    let backup = root.join("state.json.corrupt");
+                    let _ = std::fs::rename(&state_path, &backup);
+                    tracing::warn!(%err, path = %backup.display(), "corrupt model store state backed up");
+                    Self::recover_from_disk(&root)
+                }
+            },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => StoreState::default(),
             Err(err) => return Err(StoreError::Io(err)),
         };
-        Ok(Self {
+        for record in state.models.values_mut() {
+            if record.state != DiskState::Present {
+                record.state = DiskState::Failed;
+            } else if !Self::has_gguf_of_size(&root.join(&record.id), record.size_bytes) {
+                // Overlapping writers or partial renames can leave a wrong-size
+                // `.gguf` on disk; do not advertise a corrupt model as present.
+                tracing::warn!(id = %record.id, "model marked present does not match size on disk; marking failed");
+                record.state = DiskState::Failed;
+                record.sha256_verified = false;
+            }
+        }
+        if state.active_model.as_deref().is_some_and(|active| {
+            state
+                .models
+                .get(active)
+                .is_none_or(|m| m.state != DiskState::Present)
+        }) {
+            state.active_model = None;
+        }
+        let mut store = Self {
             root,
             quota_bytes,
             state,
-        })
+        };
+        let ids: Vec<String> = store.state.models.keys().cloned().collect();
+        for id in ids {
+            store.refresh_partial(&id);
+        }
+        Ok(store)
     }
 
     pub fn root(&self) -> &Path {
@@ -177,6 +216,59 @@ impl ModelStore {
             record.partial_bytes = bytes;
         }
         bytes
+    }
+
+    fn has_gguf_of_size(dir: &Path, expected: u64) -> bool {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "gguf"))
+            .filter_map(|entry| entry.metadata().ok())
+            .any(|meta| meta.len() == expected)
+    }
+
+    /// Rebuild `Present` records from model directories carrying a `.verified`
+    /// marker (used only when `state.json` is unreadable).
+    fn recover_from_disk(root: &Path) -> StoreState {
+        let mut state = StoreState::default();
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let id = entry.file_name().to_string_lossy().into_owned();
+                let Ok(marker) = std::fs::read_to_string(entry.path().join(".verified")) else {
+                    continue;
+                };
+                if marker.trim().len() != 64 {
+                    continue;
+                }
+                let size_bytes = std::fs::read_dir(entry.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|file| file.path().extension().is_some_and(|ext| ext == "gguf"))
+                    .filter_map(|file| file.metadata().ok())
+                    .map(|meta| meta.len())
+                    .max()
+                    .unwrap_or(0);
+                if size_bytes > 0 {
+                    state.models.insert(
+                        id.clone(),
+                        ModelRecord {
+                            id,
+                            size_bytes,
+                            state: DiskState::Present,
+                            last_used: 0,
+                            sha256_verified: true,
+                            partial_bytes: 0,
+                        },
+                    );
+                }
+            }
+        }
+        state
     }
 
     /// Set (or clear) the active model. It must be present on disk.
@@ -296,9 +388,10 @@ pub enum StoreError {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use super::*;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -374,6 +467,8 @@ mod tests {
         let dir = temp_dir("persist");
         {
             let mut store = ModelStore::open(dir.clone(), 100).unwrap();
+            std::fs::create_dir_all(dir.join("m1")).unwrap();
+            std::fs::write(dir.join("m1/m.gguf"), vec![0u8; 10]).unwrap();
             preset(&mut store, "m1", 10, 5);
             store.set_active(Some("m1")).unwrap();
             store.save().unwrap();
@@ -428,6 +523,72 @@ mod tests {
         store.set_active(Some("m1")).unwrap();
         assert!(store.remove("m1").is_some());
         assert_eq!(store.active_model(), None);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reopen_reconciles_stale_syncing_records_and_partial_bytes() {
+        let dir = temp_dir("stale-syncing");
+        let mut store = ModelStore::open(dir.clone(), 1_000).unwrap();
+        store.begin_sync("m1", 100, 1).unwrap();
+        std::fs::create_dir_all(dir.join("m1")).unwrap();
+        std::fs::write(dir.join("m1/m.gguf.part"), vec![0u8; 40]).unwrap();
+        store.save().unwrap();
+        drop(store);
+
+        let reopened = ModelStore::open(dir.clone(), 1_000).unwrap();
+        let record = reopened.get("m1").expect("m1 record kept");
+        assert_eq!(record.state, DiskState::Failed);
+        assert_eq!(record.partial_bytes, 40);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn present_record_with_wrong_size_file_is_reconciled_on_open() {
+        let dir = temp_dir("wrong-size-present");
+        {
+            let mut store = ModelStore::open(dir.clone(), 1_000).unwrap();
+            std::fs::create_dir_all(dir.join("m1")).unwrap();
+            std::fs::write(dir.join("m1/m.gguf"), vec![0u8; 911]).unwrap();
+            store.state.models.insert(
+                "m1".into(),
+                ModelRecord {
+                    id: "m1".into(),
+                    size_bytes: 639,
+                    state: DiskState::Present,
+                    last_used: 1,
+                    sha256_verified: true,
+                    partial_bytes: 0,
+                },
+            );
+            store.set_active(Some("m1")).unwrap();
+            store.save().unwrap();
+        }
+        let reopened = ModelStore::open(dir.clone(), 1_000).unwrap();
+        let record = reopened.get("m1").unwrap();
+        assert_eq!(record.state, DiskState::Failed);
+        assert!(!record.sha256_verified);
+        assert_eq!(reopened.active_model(), None);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_state_json_recovers_verified_models_from_disk() {
+        let dir = temp_dir("corrupt-json");
+        let model_dir = dir.join("good");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("model.gguf"), vec![1u8; 24]).unwrap();
+        std::fs::write(model_dir.join(".verified"), "a".repeat(64)).unwrap();
+        std::fs::write(dir.join("state.json"), b"{not valid json").unwrap();
+
+        let store = ModelStore::open(dir.clone(), 1_000).unwrap();
+        let record = store.get("good").expect("recovered from .verified marker");
+        assert_eq!(record.state, DiskState::Present);
+        assert_eq!(record.size_bytes, 24);
+        assert!(dir.join("state.json.corrupt").is_file());
 
         std::fs::remove_dir_all(dir).unwrap();
     }

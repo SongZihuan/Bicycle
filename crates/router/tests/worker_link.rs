@@ -12,8 +12,9 @@ use bicycle_protocol::v1::{
     router_message, worker_message,
 };
 use bicycle_router::{
-    config::PairingApproval, control::pairing::PairingManager, control::registry::DeviceRegistry,
-    control::scheduler::Scheduler, control::worker_link::WorkerLink,
+    config::PairingApproval, control::access::pairing::PairingManager,
+    control::nodes::registry::DeviceRegistry, control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::WorkerLink,
 };
 use tokio::sync::Mutex;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -116,6 +117,14 @@ async fn handshake_status_heartbeat_disconnect() {
             backend: Backend::Cpu as i32,
             ram_free_bytes: 1 << 30,
             installed_models: vec!["qwen".into()],
+            default_sampling: Some(bicycle_protocol::v1::SamplingParams {
+                temperature: 0.65,
+                top_p: 0.92,
+                top_k: 25,
+                repeat_penalty: 1.15,
+                seed: 0,
+                max_tokens: 4096,
+            }),
             ..Capabilities::default()
         }),
     })))
@@ -146,6 +155,19 @@ async fn handshake_status_heartbeat_disconnect() {
         Some("Android 14 (SDK 34)")
     );
     assert_eq!(registered.app_version.as_deref(), Some("0.1.0 (1)"));
+
+    // Default sampling arrives in the same Hello, before any DeviceStatus.
+    let reported_sampling = connections
+        .default_sampling("phone-1")
+        .await
+        .expect("handshake stores reported default sampling");
+    assert_eq!(reported_sampling.temperature, 0.65);
+    assert_eq!(reported_sampling.top_k, 25);
+    assert_eq!(reported_sampling.max_tokens, 4096);
+    assert_eq!(
+        connections.default_samplings().await.get("phone-1"),
+        Some(&reported_sampling)
+    );
 
     // The handshake already made the installed models routable: a request can
     // arrive before the worker's first DeviceStatus.

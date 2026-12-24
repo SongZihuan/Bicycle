@@ -404,13 +404,6 @@ fun TuningScreen(
                         selected = engineDraft.kvType == EnginePrefs.KV_F16,
                         onClick = { engineDraft = engineDraft.copy(kvType = EnginePrefs.KV_F16) },
                     )
-                    OptionChoiceCard(
-                        title = "Q4_0 · 极致省内存",
-                        badge = null,
-                        detail = "大幅压缩长对话 KV 占用，能容纳更大上下文，推理细节略有折损。",
-                        selected = engineDraft.kvType == EnginePrefs.KV_Q4_0,
-                        onClick = { engineDraft = engineDraft.copy(kvType = EnginePrefs.KV_Q4_0) },
-                    )
 
                     HorizontalDivider(color = BicycleThemeTokens.colors.cardBorder)
 

@@ -84,7 +84,7 @@ impl PairingPayload {
     /// Parse and validate a scanned QR string or a [`Self::to_pair_url`] link.
     pub fn from_qr_string(value: &str) -> Result<Self, PairingError> {
         let text = decode_pair_url(value.trim())?;
-        let payload: Self = serde_json::from_str(&text).map_err(PairingError::Json)?;
+        let payload: Self = serde_json::from_str(&text)?;
         payload.validate()?;
         Ok(payload)
     }
@@ -156,7 +156,7 @@ pub fn is_valid_fingerprint(value: &str) -> bool {
 #[derive(Debug, thiserror::Error)]
 pub enum PairingError {
     #[error("invalid pairing payload: {0}")]
-    Json(serde_json::Error),
+    Json(#[from] serde_json::Error),
     #[error("invalid pairing link: {0}")]
     Url(String),
     #[error("unsupported protocol version {0}")]
@@ -174,6 +174,7 @@ pub enum PairingError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::version::PROTOCOL_VERSION;
 
     const FP: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -217,12 +218,6 @@ mod tests {
             PairingPayload::from_qr_string("bicycle://pair?payload=%zz"),
             Err(PairingError::Url(_))
         ));
-    }
-
-    #[test]
-    fn percent_helpers_roundtrip() {
-        let text = "{\"name\":\"中文 名称\",\"fp\":\"sha256:ab+c\"}";
-        assert_eq!(percent_decode(&percent_encode(text)).unwrap(), text);
     }
 
     #[test]

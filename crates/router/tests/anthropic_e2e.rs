@@ -1,27 +1,30 @@
 //! Full-stack loopback test: worker session + worker link + axum Anthropic
 //! Messages API.
 
+mod common;
+
+use common::{install_repo_model, wait_for};
 use std::{
     path::PathBuf,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::{ConnectionManager, WorkerLink},
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::{ConnectionManager, WorkerLink},
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use bicycle_worker_core::{
     engine::MockEngine,
@@ -47,53 +50,6 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-async fn wait_for(mut check: impl AsyncFnMut() -> bool) {
-    for _ in 0..300 {
-        if check().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("condition not met within 3s");
-}
-
-/// Write a valid model manifest into the repository.
-fn install_repo_model(repo_root: &PathBuf) {
-    let dir = repo_root.join("models").join(MODEL);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("mock.gguf"), b"GGUF").unwrap();
-    let manifest = ModelManifest {
-        id: MODEL.into(),
-        display_name: "Mock Model".into(),
-        family: None,
-        params_b: None,
-        quant: None,
-        file: "mock.gguf".into(),
-        size_bytes: 4,
-        sha256: "0".repeat(64),
-        n_ctx_max: 4096,
-        n_ctx_default: None,
-        chat_template: None,
-        mmproj: None,
-        min_ram_mb: None,
-        min_free_disk_mb: None,
-        llama_cpp_min_build: None,
-        license: None,
-        logo: None,
-        sources: vec![ModelSource {
-            kind: SourceKind::Local,
-            url: "local".into(),
-            priority: 0,
-        }],
-    };
-    manifest.validate().unwrap();
-    std::fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_string(&manifest).unwrap(),
-    )
-    .unwrap();
-}
-
 async fn post_messages(app: &axum::Router, body: Value) -> (StatusCode, String) {
     let request = Request::builder()
         .method("POST")
@@ -117,7 +73,7 @@ async fn post_messages(app: &axum::Router, body: Value) -> (StatusCode, String) 
 async fn anthropic_messages_end_to_end() {
     let dir = temp_dir("messages");
     let repo_root = dir.join("repo");
-    install_repo_model(&repo_root);
+    install_repo_model(&repo_root, MODEL);
 
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
     let pairing_secret = pairing.pairing_secret().0;
@@ -173,15 +129,9 @@ async fn anthropic_messages_end_to_end() {
         workers: connections.clone(),
         scheduler: scheduler.clone(),
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: sessions.clone(),
-        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
+        kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });
@@ -260,7 +210,7 @@ async fn anthropic_messages_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.trim_end().ends_with("data: [DONE]"), "{body}");
+    assert!(!body.contains("[DONE]"), "{body}");
 
     let mut events: Vec<(String, Value)> = Vec::new();
     let mut lines = body.lines();
@@ -269,9 +219,6 @@ async fn anthropic_messages_end_to_end() {
             continue;
         };
         let data = lines.next().unwrap().strip_prefix("data: ").unwrap();
-        if data == "[DONE]" {
-            continue;
-        }
         events.push((name.to_owned(), serde_json::from_str(data).unwrap()));
     }
 

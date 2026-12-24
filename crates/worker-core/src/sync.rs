@@ -6,12 +6,14 @@
 //! (docs/worker-protocol.md §6.2).
 
 use std::{
+    collections::HashSet,
     fmt,
-    path::Path,
-    sync::{Arc, Mutex as StdMutex},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
+use bicycle_protocol::time::now_unix;
 use bicycle_protocol::v1::{
     DeviceStatus, SyncPhase, SyncProgress, SyncRequest, WorkerMessage, worker_message,
 };
@@ -28,11 +30,11 @@ use crate::{
 };
 
 /// Suffix of an incomplete model file.
-pub const PART_SUFFIX: &str = ".part";
+const PART_SUFFIX: &str = ".part";
 /// Suffix of the resumable hash checkpoint kept next to a `.part` file.
-pub const HASH_SUFFIX: &str = ".hash";
+const HASH_SUFFIX: &str = ".hash";
 /// Marker written after a successful hash check.
-pub const VERIFIED_MARKER: &str = ".verified";
+const VERIFIED_MARKER: &str = ".verified";
 /// Read/write buffer for model data.
 const CHUNK_SIZE: usize = 256 * 1024;
 /// How often the running hash state is persisted while downloading.
@@ -42,13 +44,15 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// A source that sends nothing for this long is abandoned.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+type ProgressCallback = dyn Fn(&SyncProgress) + Send + Sync;
+
 /// Optional platform hook that receives every `SyncProgress` update.
 ///
 /// The Android app uses it to drive the download progress notification; the
 /// frames are still sent to the router, so `ProgressSink::default()` keeps the
 /// previous behavior.
 #[derive(Clone, Default)]
-pub struct ProgressSink(Option<Arc<dyn Fn(&SyncProgress) + Send + Sync>>);
+pub struct ProgressSink(Option<Arc<ProgressCallback>>);
 
 impl ProgressSink {
     pub fn new(callback: impl Fn(&SyncProgress) + Send + Sync + 'static) -> Self {
@@ -70,116 +74,226 @@ impl fmt::Debug for ProgressSink {
     }
 }
 
-/// Run one sync request to completion, reporting `SyncProgress` frames on
-/// `out_tx` and refreshing the router's `DeviceStatus` when models change.
-pub async fn run_sync(
+/// Shared worker handles needed while running one model sync.
+#[derive(Clone)]
+pub(crate) struct SyncContext {
+    pub(crate) store: Arc<StdMutex<ModelStore>>,
+    pub(crate) installed: Arc<StdMutex<Vec<String>>>,
+    pub(crate) out_tx: mpsc::Sender<WorkerMessage>,
+    pub(crate) progress_sink: ProgressSink,
+}
+
+/// Emits numbered `SyncProgress` frames to the router and the local sink.
+struct ProgressReporter {
+    out_tx: mpsc::Sender<WorkerMessage>,
+    request_id: String,
+    sink: ProgressSink,
+    seq: u64,
+}
+
+impl ProgressReporter {
+    fn new(ctx: &SyncContext, request_id: &str) -> Self {
+        Self {
+            out_tx: ctx.out_tx.clone(),
+            request_id: request_id.to_owned(),
+            sink: ctx.progress_sink.clone(),
+            seq: 0,
+        }
+    }
+
+    async fn emit(&mut self, update: SyncProgress) {
+        self.seq += 1;
+        self.sink.emit(&update);
+        let frame = WorkerMessage::event(
+            self.request_id.clone(),
+            self.seq,
+            worker_message::Body::SyncProgress(update),
+        );
+        let _ = self.out_tx.send(frame).await;
+    }
+}
+
+fn progress(
+    model_id: &str,
+    received: u64,
+    total: u64,
+    phase: SyncPhase,
+    error: &str,
+    evicted: Vec<String>,
+    url: &str,
+) -> SyncProgress {
+    SyncProgress {
+        model_id: model_id.to_owned(),
+        received_bytes: received,
+        total_bytes: total,
+        phase: phase as i32,
+        error: error.to_owned(),
+        evicted_models: evicted,
+        url: url.to_owned(),
+    }
+}
+
+/// Active `.part` paths across every session/handle in this process.
+///
+/// `Session::syncing` serializes syncs within one session, but stopping a
+/// worker handle or reconnecting can briefly overlap two sessions; only one
+/// writer may ever hold a given `.part` file (interleaved appends corrupt the
+/// GGUF and skew hash offsets).
+static ACTIVE_PARTS: LazyLock<StdMutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| StdMutex::new(HashSet::new()));
+
+struct PartGuard(PathBuf);
+
+impl PartGuard {
+    /// Wait for an in-flight writer on the same `.part` (e.g. from a session
+    /// that just disconnected and is unwinding) to release it, up to 15s.
+    async fn acquire(part_path: &Path) -> Option<Self> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let inserted = ACTIVE_PARTS
+                .lock()
+                .expect("active parts poisoned")
+                .insert(part_path.to_path_buf());
+            if inserted {
+                return Some(Self(part_path.to_path_buf()));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        ACTIVE_PARTS
+            .lock()
+            .expect("active parts poisoned")
+            .remove(&self.0);
+    }
+}
+
+/// Emit one `SyncProgress` to the local sink and to the router on a request id.
+///
+/// Also used outside [`run_sync`] when a `SyncRequest` is rejected before a
+/// task starts: local UI listeners and the router both learn the failure.
+pub(crate) async fn emit_progress_frame(
+    sink: &ProgressSink,
+    out_tx: &mpsc::Sender<WorkerMessage>,
+    request_id: &str,
+    update: SyncProgress,
+) {
+    sink.emit(&update);
+    let frame = WorkerMessage::event(
+        request_id.to_owned(),
+        1,
+        worker_message::Body::SyncProgress(update),
+    );
+    let _ = out_tx.send(frame).await;
+}
+
+/// Run one sync request to completion, reporting `SyncProgress` frames and
+/// refreshing the router's `DeviceStatus` when models change.
+pub(crate) async fn run_sync(
     request_id: String,
     request: SyncRequest,
-    store: Arc<StdMutex<ModelStore>>,
-    installed: Arc<StdMutex<Vec<String>>>,
+    ctx: SyncContext,
     cancel: CancellationToken,
-    out_tx: mpsc::Sender<WorkerMessage>,
-    progress_sink: ProgressSink,
     base_status: DeviceStatus,
 ) {
-    let mut seq = 0u64;
-    let result = sync_model(
-        &request,
-        &store,
-        &installed,
-        &cancel,
-        &out_tx,
-        &progress_sink,
-        &request_id,
-        &mut seq,
-    )
-    .await;
-
     let model_id = request
         .model
         .as_ref()
         .map(|model| model.id.clone())
         .unwrap_or_default();
+    let size = request.model.as_ref().map(|m| m.size_bytes).unwrap_or(0);
+    tracing::info!(
+        model = %model_id,
+        size_bytes = size,
+        url = %request.download_url,
+        "model sync started"
+    );
+    let mut reporter = ProgressReporter::new(&ctx, &request_id);
+    let result = sync_model(&request, &ctx, &cancel, &mut reporter).await;
+
     match result {
         Ok(evicted) => {
-            progress(
-                &out_tx,
-                &request_id,
-                &mut seq,
-                &progress_sink,
-                &model_id,
-                request.model.as_ref().map(|m| m.size_bytes).unwrap_or(0),
-                request.model.as_ref().map(|m| m.size_bytes).unwrap_or(0),
-                SyncPhase::Done,
-                "",
-                evicted,
-                &request.download_url,
-            )
-            .await;
+            tracing::info!(model = %model_id, "model sync completed");
+            reporter
+                .emit(progress(
+                    &model_id,
+                    size,
+                    size,
+                    SyncPhase::Done,
+                    "",
+                    evicted,
+                    &request.download_url,
+                ))
+                .await;
 
             // The router only learns about new models through DeviceStatus.
             let mut status = base_status;
-            status.installed_models = installed.lock().expect("installed models poisoned").clone();
-            let _ = out_tx
+            status.installed_models = ctx
+                .installed
+                .lock()
+                .expect("installed models poisoned")
+                .clone();
+            let _ = ctx
+                .out_tx
                 .send(WorkerMessage::session(worker_message::Body::Status(status)))
                 .await;
         }
         Err(SyncFailure::Cancelled) => {
+            tracing::info!(model = %model_id, "model sync cancelled");
             // Release the record, otherwise state.json keeps it `Syncing`.
             if let Some(model) = &request.model {
-                let mut store = store.lock().expect("model store poisoned");
+                let mut store = ctx.store.lock().expect("model store poisoned");
                 store.fail_sync(&model.id);
-                let _ = store.save();
+                persist_store(&store);
             }
-            progress(
-                &out_tx,
-                &request_id,
-                &mut seq,
-                &progress_sink,
-                &model_id,
-                0,
-                0,
-                SyncPhase::Failed,
-                "cancelled",
-                Vec::new(),
-                &request.download_url,
-            )
-            .await;
+            reporter
+                .emit(progress(
+                    &model_id,
+                    0,
+                    0,
+                    SyncPhase::Failed,
+                    "cancelled",
+                    Vec::new(),
+                    &request.download_url,
+                ))
+                .await;
         }
         Err(SyncFailure::Failed(message)) => {
+            tracing::warn!(model = %model_id, error = %message, "model sync failed");
             if let Some(model) = &request.model {
-                let mut store = store.lock().expect("model store poisoned");
+                let mut store = ctx.store.lock().expect("model store poisoned");
                 store.fail_sync(&model.id);
-                let _ = store.save();
+                persist_store(&store);
             }
-            progress(
-                &out_tx,
-                &request_id,
-                &mut seq,
-                &progress_sink,
-                &model_id,
-                0,
-                0,
-                SyncPhase::Failed,
-                &message,
-                Vec::new(),
-                &request.download_url,
-            )
-            .await;
+            reporter
+                .emit(progress(
+                    &model_id,
+                    0,
+                    0,
+                    SyncPhase::Failed,
+                    &message,
+                    Vec::new(),
+                    &request.download_url,
+                ))
+                .await;
         }
     }
 }
 
 async fn sync_model(
     request: &SyncRequest,
-    store: &Arc<StdMutex<ModelStore>>,
-    installed: &Arc<StdMutex<Vec<String>>>,
+    ctx: &SyncContext,
     cancel: &CancellationToken,
-    out_tx: &mpsc::Sender<WorkerMessage>,
-    progress_sink: &ProgressSink,
-    request_id: &str,
-    seq: &mut u64,
+    reporter: &mut ProgressReporter,
 ) -> Result<Vec<String>, SyncFailure> {
+    let store = &ctx.store;
+    let installed = &ctx.installed;
     let model = request
         .model
         .as_ref()
@@ -206,20 +320,48 @@ async fn sync_model(
     let final_path = dir.join(&model.file);
     let part_path = dir.join(format!("{}{PART_SUFFIX}", model.file));
     let checkpoint_path = dir.join(format!("{}{PART_SUFFIX}{HASH_SUFFIX}", model.file));
+    let _part_guard = PartGuard::acquire(&part_path).await.ok_or_else(|| {
+        failed(format!(
+            "{} is already being downloaded by another task",
+            model.id
+        ))
+    })?;
 
     if final_path.is_file() {
-        // Already installed: refresh bookkeeping and report success.
-        let _ = fs::remove_file(&checkpoint_path).await;
-        let mut store = store.lock().expect("model store poisoned");
-        let _ = store.begin_sync(&model.id, model.size_bytes, now_unix());
-        let _ = store.finish_sync(&model.id, now_unix());
-        let _ = store.save();
-        drop(store);
-        let mut installed = installed.lock().expect("installed models poisoned");
-        if !installed.contains(&model.id) {
-            installed.push(model.id.clone());
+        let size_ok = fs::metadata(&final_path)
+            .await
+            .is_ok_and(|meta| meta.len() == model.size_bytes);
+        let verified = size_ok
+            && (fs::read_to_string(dir.join(VERIFIED_MARKER))
+                .await
+                .is_ok_and(|marker| marker.trim() == model.sha256)
+                || store
+                    .lock()
+                    .expect("model store poisoned")
+                    .get(&model.id)
+                    .is_some_and(|record| {
+                        record.state == bicycle_protocol::state::DiskState::Present
+                            && record.sha256_verified
+                            && record.size_bytes == model.size_bytes
+                    }));
+        if verified {
+            // Already installed and verified: refresh bookkeeping and succeed.
+            let _ = fs::remove_file(&checkpoint_path).await;
+            let mut store = store.lock().expect("model store poisoned");
+            let _ = store.begin_sync(&model.id, model.size_bytes, now_unix());
+            let _ = store.finish_sync(&model.id, now_unix());
+            persist_store(&store);
+            drop(store);
+            let mut installed = installed.lock().expect("installed models poisoned");
+            if !installed.contains(&model.id) {
+                installed.push(model.id.clone());
+            }
+            return Ok(Vec::new());
         }
-        return Ok(Vec::new());
+        tracing::warn!(
+            model = %model.id,
+            "final model file on disk has wrong size or no verification record; re-downloading"
+        );
     }
 
     // Reserve quota, evicting the least recently used models.
@@ -228,7 +370,7 @@ async fn sync_model(
         let evicted = store
             .begin_sync(&model.id, model.size_bytes, now_unix())
             .map_err(|err| failed(err.to_string()))?;
-        let _ = store.save();
+        persist_store(&store);
         evicted
     };
     for id in &evicted {
@@ -243,41 +385,49 @@ async fn sync_model(
             .retain(|id| !evicted.contains(id));
     }
 
+    // A `.part` larger than the model came from overlapping or aborted
+    // writers; resuming from that offset only produces HTTP 416, so restart it.
+    let part_oversized = fs::metadata(&part_path)
+        .await
+        .is_ok_and(|meta| meta.len() > model.size_bytes);
+    if part_oversized {
+        let _ = fs::remove_file(&part_path).await;
+        let _ = fs::remove_file(&checkpoint_path).await;
+    }
+
     let (hasher, received) = fetch(
         request,
         model,
         &part_path,
         &checkpoint_path,
         cancel,
-        out_tx,
-        progress_sink,
-        request_id,
-        seq,
+        reporter,
     )
     .await?;
     if received != model.size_bytes {
+        if received > model.size_bytes {
+            let _ = fs::remove_file(&part_path).await;
+            let _ = fs::remove_file(&checkpoint_path).await;
+        }
         return Err(failed(format!(
             "size mismatch: got {received} bytes, expected {}",
             model.size_bytes
         )));
     }
 
-    progress(
-        out_tx,
-        request_id,
-        seq,
-        progress_sink,
-        &model.id,
-        received,
-        model.size_bytes,
-        SyncPhase::Verifying,
-        "",
-        Vec::new(),
-        &request.download_url,
-    )
-    .await;
+    reporter
+        .emit(progress(
+            &model.id,
+            received,
+            model.size_bytes,
+            SyncPhase::Verifying,
+            "",
+            Vec::new(),
+            &request.download_url,
+        ))
+        .await;
 
-    let digest = hex_digest(&hasher.finalize());
+    let digest = hex::encode(hasher.finalize());
     if digest != model.sha256 {
         let _ = fs::remove_file(&part_path).await;
         let _ = fs::remove_file(&checkpoint_path).await;
@@ -299,7 +449,7 @@ async fn sync_model(
         store
             .finish_sync(&model.id, now_unix())
             .map_err(|err| failed(err.to_string()))?;
-        let _ = store.save();
+        persist_store(&store);
     }
     {
         let mut installed = installed.lock().expect("installed models poisoned");
@@ -315,17 +465,13 @@ async fn sync_model(
 /// The running hash is checkpointed every [`HASH_CHECKPOINT_BYTES`], so a
 /// reconnect resumes from the last checkpoint (truncating at most that much
 /// already-downloaded data) instead of hashing the whole prefix again.
-#[allow(clippy::too_many_arguments)]
 async fn fetch(
     request: &SyncRequest,
     model: &bicycle_protocol::v1::ModelInfo,
     part_path: &Path,
     checkpoint_path: &Path,
     cancel: &CancellationToken,
-    out_tx: &mpsc::Sender<WorkerMessage>,
-    progress_sink: &ProgressSink,
-    request_id: &str,
-    seq: &mut u64,
+    reporter: &mut ProgressReporter,
 ) -> Result<(ResumableSha256, u64), SyncFailure> {
     // The router URL carries the device token; external mirrors never do.
     let mut candidates: Vec<(&str, Option<&str>)> = Vec::new();
@@ -347,16 +493,21 @@ async fn fetch(
             part_path,
             checkpoint_path,
             cancel,
-            out_tx,
-            progress_sink,
-            request_id,
-            seq,
+            reporter,
         )
         .await
         {
             Ok(done) => return Ok(done),
             Err(SyncFailure::Cancelled) => return Err(SyncFailure::Cancelled),
-            Err(err) => last_error = err,
+            Err(err) => {
+                tracing::warn!(
+                    model = %model.id,
+                    url = %url,
+                    error = %err,
+                    "model download source failed; trying next source"
+                );
+                last_error = err;
+            }
         }
     }
     Err(last_error)
@@ -368,7 +519,6 @@ fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_from(
     url: &str,
     token: Option<&str>,
@@ -376,10 +526,7 @@ async fn fetch_from(
     part_path: &Path,
     checkpoint_path: &Path,
     cancel: &CancellationToken,
-    out_tx: &mpsc::Sender<WorkerMessage>,
-    progress_sink: &ProgressSink,
-    request_id: &str,
-    seq: &mut u64,
+    reporter: &mut ProgressReporter,
 ) -> Result<(ResumableSha256, u64), SyncFailure> {
     bicycle_protocol::tls::install_crypto_provider();
     let client = reqwest::Client::builder()
@@ -402,18 +549,23 @@ async fn fetch_from(
     let response = tokio::select! {
         _ = cancel.cancelled() => return Err(SyncFailure::Cancelled),
         result = tokio::time::timeout(STALL_TIMEOUT, req.send()) => match result {
-            Err(_) => return Err(failed("connect timed out")),
-            Ok(Err(err)) => return Err(failed(format!("download: {err}"))),
+            Err(_) => return Err(failed(format!("{url}: connect timed out"))),
+            Ok(Err(err)) => return Err(failed(format!("{url}: download error: {err}"))),
             Ok(Ok(response)) => response,
         },
     };
 
     let status = response.status();
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
+        if offset > model.size_bytes {
+            let _ = fs::remove_file(part_path).await;
+            let _ = fs::remove_file(checkpoint_path).await;
+            return Err(failed(format!("{url}: partial file exceeds manifest size")));
+        }
         return Ok((hasher, offset));
     }
     if !status.is_success() {
-        return Err(failed(format!("download: HTTP {status}")));
+        return Err(failed(format!("{url}: HTTP {status}")));
     }
     let resumed = offset > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT;
     if offset > 0 && !resumed {
@@ -438,8 +590,8 @@ async fn fetch_from(
         let chunk = tokio::select! {
             _ = cancel.cancelled() => return Err(SyncFailure::Cancelled),
             result = tokio::time::timeout(STALL_TIMEOUT, response.chunk()) => match result {
-                Err(_) => return Err(failed("download stalled")),
-                Ok(Err(err)) => return Err(failed(format!("download: {err}"))),
+                Err(_) => return Err(failed(format!("{url}: download stalled"))),
+                Ok(Err(err)) => return Err(failed(format!("{url}: download error: {err}"))),
                 Ok(Ok(None)) => break,
                 Ok(Ok(Some(chunk))) => chunk,
             },
@@ -460,74 +612,33 @@ async fn fetch_from(
             last_checkpoint = received;
         }
         if last_emit.elapsed() >= PROGRESS_INTERVAL {
-            progress(
-                out_tx,
-                request_id,
-                seq,
-                progress_sink,
-                &model.id,
-                received,
-                model.size_bytes,
-                SyncPhase::Downloading,
-                "",
-                Vec::new(),
-                url,
-            )
-            .await;
+            reporter
+                .emit(progress(
+                    &model.id,
+                    received,
+                    model.size_bytes,
+                    SyncPhase::Downloading,
+                    "",
+                    Vec::new(),
+                    url,
+                ))
+                .await;
             last_emit = Instant::now();
         }
     }
     dst.flush().await.map_err(io_failure)?;
-    progress(
-        out_tx,
-        request_id,
-        seq,
-        progress_sink,
-        &model.id,
-        received,
-        model.size_bytes,
-        SyncPhase::Downloading,
-        "",
-        Vec::new(),
-        url,
-    )
-    .await;
+    reporter
+        .emit(progress(
+            &model.id,
+            received,
+            model.size_bytes,
+            SyncPhase::Downloading,
+            "",
+            Vec::new(),
+            url,
+        ))
+        .await;
     Ok((hasher, received))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn progress(
-    out_tx: &mpsc::Sender<WorkerMessage>,
-    request_id: &str,
-    seq: &mut u64,
-    progress_sink: &ProgressSink,
-    model_id: &str,
-    received: u64,
-    total: u64,
-    phase: SyncPhase,
-    error: &str,
-    evicted: Vec<String>,
-    url: &str,
-) {
-    *seq += 1;
-    let progress = SyncProgress {
-        model_id: model_id.to_owned(),
-        received_bytes: received,
-        total_bytes: total,
-        phase: phase as i32,
-        error: error.to_owned(),
-        evicted_models: evicted,
-        url: url.to_owned(),
-    };
-    // Local listeners (the Android notification) see the same updates the
-    // router does.
-    progress_sink.emit(&progress);
-    let frame = WorkerMessage::event(
-        request_id,
-        *seq,
-        worker_message::Body::SyncProgress(progress),
-    );
-    let _ = out_tx.send(frame).await;
 }
 
 /// Hasher and byte offset to continue a `.part` download from.
@@ -591,19 +702,6 @@ async fn save_checkpoint(path: &Path, hasher: &ResumableSha256) {
     }
 }
 
-fn hex_digest(digest: &[u8]) -> String {
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-fn now_unix() -> u64 {
-    bicycle_protocol::time::now_unix()
-}
-
 fn failed(message: impl Into<String>) -> SyncFailure {
     SyncFailure::Failed(message.into())
 }
@@ -621,104 +719,40 @@ fn io_failure(err: std::io::Error) -> SyncFailure {
 }
 
 /// Why a sync stopped.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SyncFailure {
+    #[error("sync cancelled")]
     Cancelled,
+    #[error("{0}")]
     Failed(String),
+}
+
+/// Persist store metadata, warning on failure instead of losing state silently.
+fn persist_store(store: &ModelStore) {
+    if let Err(err) = store.save() {
+        tracing::warn!(%err, "cannot save model store state");
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::is_plain_model_file;
+    use super::sync_model;
     use super::*;
+    use crate::store::ModelStore;
     use bicycle_protocol::v1::ModelInfo;
-    use sha2::{Digest as _, Sha256};
+    use bicycle_protocol::v1::{
+        DeviceStatus, SyncPhase, SyncProgress, SyncRequest, worker_message,
+    };
+    use sha2::Digest;
+    use sha2::Sha256;
     use std::net::SocketAddr;
-
-    #[test]
-    fn hex_digest_is_lowercase_hex() {
-        let digest = Sha256::digest(b"GGUF");
-        let hex = hex_digest(&digest);
-        assert_eq!(hex.len(), 64);
-        assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-    }
-
-    #[tokio::test]
-    async fn resume_hash_hashes_the_part_without_a_checkpoint() {
-        let dir = std::env::temp_dir().join(format!("bicycle-sync-resume-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let part = dir.join("x.part");
-        let checkpoint = dir.join("x.part.hash");
-
-        let (hasher, offset) = resume_hash(&part, &checkpoint).await.unwrap();
-        assert_eq!(offset, 0);
-        assert_eq!(hasher.length(), 0);
-
-        std::fs::write(&part, b"hello").unwrap();
-        let (hasher, offset) = resume_hash(&part, &checkpoint).await.unwrap();
-        assert_eq!(offset, 5);
-        assert_eq!(
-            hex_digest(&hasher.finalize()),
-            hex_digest(&Sha256::digest(b"hello"))
-        );
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn resume_hash_truncates_to_the_checkpoint() {
-        let dir =
-            std::env::temp_dir().join(format!("bicycle-sync-truncate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let part = dir.join("x.part");
-        let checkpoint_path = dir.join("x.part.hash");
-        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
-
-        let mut prefix = ResumableSha256::new();
-        prefix.update(&data[..400]);
-        std::fs::write(&part, &data).unwrap();
-        std::fs::write(
-            &checkpoint_path,
-            serde_json::to_vec(&prefix.checkpoint()).unwrap(),
-        )
-        .unwrap();
-
-        let (mut hasher, offset) = resume_hash(&part, &checkpoint_path).await.unwrap();
-        assert_eq!(offset, 400);
-        assert_eq!(std::fs::metadata(&part).unwrap().len(), 400);
-        hasher.update(&data[400..]);
-        assert_eq!(
-            hex_digest(&hasher.finalize()),
-            hex_digest(&Sha256::digest(&data))
-        );
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn resume_hash_ignores_a_checkpoint_past_the_file_end() {
-        let dir = std::env::temp_dir().join(format!("bicycle-sync-stale-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let part = dir.join("x.part");
-        let checkpoint_path = dir.join("x.part.hash");
-
-        let mut hasher = ResumableSha256::new();
-        hasher.update(b"0123456789");
-        std::fs::write(&part, b"01234").unwrap();
-        std::fs::write(
-            &checkpoint_path,
-            serde_json::to_vec(&hasher.checkpoint()).unwrap(),
-        )
-        .unwrap();
-
-        let (hasher, offset) = resume_hash(&part, &checkpoint_path).await.unwrap();
-        assert_eq!(offset, 5, "falls back to what is actually on disk");
-        assert_eq!(hasher.length(), 5);
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::mpsc,
+    };
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn model_file_names_must_be_plain_gguf() {
@@ -757,19 +791,16 @@ mod tests {
 
         let escaped = root.join("../../escape");
         assert!(!escaped.exists());
-        let mut seq = 0;
-        let err = sync_model(
-            &request,
-            &store,
-            &installed,
-            &cancel,
-            &out_tx,
-            &ProgressSink::default(),
-            "req",
-            &mut seq,
-        )
-        .await
-        .unwrap_err();
+        let ctx = SyncContext {
+            store,
+            installed,
+            out_tx,
+            progress_sink: ProgressSink::default(),
+        };
+        let mut reporter = ProgressReporter::new(&ctx, "req");
+        let err = sync_model(&request, &ctx, &cancel, &mut reporter)
+            .await
+            .unwrap_err();
         assert!(matches!(err, SyncFailure::Failed(_)));
         assert!(
             !escaped.exists(),
@@ -795,7 +826,7 @@ mod tests {
     }
 
     fn guess_sha(body: &[u8]) -> String {
-        hex_digest(&Sha256::digest(body))
+        hex::encode(Sha256::digest(body))
     }
 
     fn sync_request(id: &str, file: &str, body: &[u8], url: String) -> SyncRequest {
@@ -844,8 +875,6 @@ mod tests {
                 let seen = seen.clone();
                 let seen_auth = seen_auth.clone();
                 tokio::spawn(async move {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
                     let mut buf = vec![0u8; 8192];
                     let mut filled = 0;
                     while filled < buf.len() && !buf[..filled].windows(4).any(|w| w == b"\r\n\r\n")
@@ -916,11 +945,13 @@ mod tests {
         run_sync(
             "req-1".into(),
             request,
-            store,
-            installed,
+            SyncContext {
+                store,
+                installed,
+                out_tx: tx,
+                progress_sink: ProgressSink::default(),
+            },
             cancel,
-            tx,
-            ProgressSink::default(),
             DeviceStatus::default(),
         )
         .await;

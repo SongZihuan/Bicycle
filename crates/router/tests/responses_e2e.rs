@@ -1,29 +1,32 @@
 //! Full-stack loopback tests: OpenAI Responses API and legacy completions.
 
+mod common;
+
+use common::{ScriptedEngine, install_repo_model, wait_for};
 use std::{
     path::PathBuf,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::{ConnectionManager, WorkerLink},
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::{ConnectionManager, WorkerLink},
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use bicycle_worker_core::{
-    engine::MockEngine,
+    engine::{Engine, MockEngine},
     session::{Session, SessionConfig},
 };
 use serde_json::{Value, json};
@@ -44,53 +47,6 @@ fn temp_dir(name: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-async fn wait_for(mut check: impl AsyncFnMut() -> bool) {
-    for _ in 0..300 {
-        if check().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("condition not met within 3s");
-}
-
-/// Write a valid model manifest into the repository.
-fn install_repo_model(repo_root: &PathBuf) {
-    let dir = repo_root.join("models").join(MODEL);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("mock.gguf"), b"GGUF").unwrap();
-    let manifest = ModelManifest {
-        id: MODEL.into(),
-        display_name: "Mock Model".into(),
-        family: None,
-        params_b: None,
-        quant: None,
-        file: "mock.gguf".into(),
-        size_bytes: 4,
-        sha256: "0".repeat(64),
-        n_ctx_max: 4096,
-        n_ctx_default: None,
-        chat_template: None,
-        mmproj: None,
-        min_ram_mb: None,
-        min_free_disk_mb: None,
-        llama_cpp_min_build: None,
-        license: None,
-        logo: None,
-        sources: vec![ModelSource {
-            kind: SourceKind::Local,
-            url: "local".into(),
-            priority: 0,
-        }],
-    };
-    manifest.validate().unwrap();
-    std::fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_string(&manifest).unwrap(),
-    )
-    .unwrap();
 }
 
 async fn post_to(app: &axum::Router, uri: &str, body: Value) -> (StatusCode, String) {
@@ -118,9 +74,13 @@ struct Fixture {
 }
 
 async fn fixture(name: &str) -> Fixture {
+    fixture_with_engine(name, Box::new(MockEngine::default())).await
+}
+
+async fn fixture_with_engine(name: &str, engine: Box<dyn Engine>) -> Fixture {
     let dir = temp_dir(name);
     let repo_root = dir.join("repo");
-    install_repo_model(&repo_root);
+    install_repo_model(&repo_root, MODEL);
 
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
     let pairing_secret = pairing.pairing_secret().0;
@@ -144,7 +104,7 @@ async fn fixture(name: &str) -> Fixture {
     let mut session_config = SessionConfig::new(format!("http://{addr}"), "phone-1", "", "Pixel");
     session_config.pairing_secret = pairing_secret;
     session_config.installed_models = vec![MODEL.into()];
-    let session = Session::new(session_config, Box::new(MockEngine::default()));
+    let session = Session::new(session_config, engine);
     let worker = tokio::spawn(session.run());
 
     wait_for(|| async { connections.is_online("phone-1").await }).await;
@@ -176,15 +136,9 @@ async fn fixture(name: &str) -> Fixture {
         workers: connections.clone(),
         scheduler: scheduler.clone(),
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions,
-        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
+        kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });
@@ -212,14 +166,14 @@ async fn responses_api_end_to_end() {
     let error: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(error["error"]["code"], "model_not_found");
 
-    // Tools are rejected explicitly.
+    // Non-function tools are rejected explicitly.
     let (status, body) = post_to(
         app,
         "/v1/responses",
         json!({
             "model": MODEL,
             "input": "hi",
-            "tools": [{ "type": "function", "function": { "name": "x" } }]
+            "tools": [{ "type": "web_search" }]
         }),
     )
     .await;
@@ -252,7 +206,8 @@ async fn responses_api_end_to_end() {
     );
     assert_eq!(response["usage"]["output_tokens"], 4);
 
-    // Non-streaming: input as message items, stop sequences truncate.
+    // Non-streaming: input as message items. `stop` is not part of the
+    // Responses SDK request schema and is ignored, matching OpenAI.
     let (status, body) = post_to(
         app,
         "/v1/responses",
@@ -267,7 +222,10 @@ async fn responses_api_end_to_end() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let response: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(response["output"][0]["content"][0]["text"], "Hello from ");
+    assert_eq!(
+        response["output"][0]["content"][0]["text"],
+        "Hello from mock!"
+    );
     assert_eq!(response["usage"]["output_tokens"], 4);
 
     // Streaming: the event sequence follows the Responses API.
@@ -301,6 +259,7 @@ async fn responses_api_end_to_end() {
     assert_eq!(names.first(), Some(&"response.created"), "{names:?}");
     assert_eq!(names.last(), Some(&"response.completed"), "{names:?}");
     for expected in [
+        "response.output_item.added",
         "response.output_item.done",
         "response.content_part.added",
         "response.output_text.delta",
@@ -309,6 +268,44 @@ async fn responses_api_end_to_end() {
     ] {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| **n == "response.output_item.done")
+            .count(),
+        1,
+        "exactly one output_item.done: {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .position(|n| *n == "response.output_item.added")
+            .unwrap()
+            < names
+                .iter()
+                .position(|n| *n == "response.output_text.delta")
+                .unwrap(),
+        "output_item.added must precede text deltas: {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .position(|n| *n == "response.output_item.done")
+            .unwrap()
+            > names
+                .iter()
+                .position(|n| *n == "response.output_text.done")
+                .unwrap(),
+        "output_item.done must follow output_text.done: {names:?}"
+    );
+    let seqs: Vec<u64> = events
+        .iter()
+        .map(|(_, e)| e["sequence_number"].as_u64().unwrap())
+        .collect();
+    assert!(
+        seqs.windows(2).all(|w| w[0] < w[1]),
+        "monotonic sequence_number: {seqs:?}"
+    );
 
     let mut text = String::new();
     for (name, event) in &events {
@@ -419,6 +416,151 @@ async fn unsupported_endpoints_return_structured_501() {
         let error: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(error["error"]["code"], "not_supported", "{uri}: {body}");
     }
+
+    teardown(fixture);
+}
+
+fn parse_sse(body: &str) -> Vec<(String, Value)> {
+    let mut events = Vec::new();
+    let mut lines = body.lines();
+    while let Some(line) = lines.next() {
+        let Some(name) = line.strip_prefix("event: ") else {
+            continue;
+        };
+        let data = lines.next().unwrap().strip_prefix("data: ").unwrap();
+        if data == "[DONE]" {
+            continue;
+        }
+        events.push((name.to_owned(), serde_json::from_str(data).unwrap()));
+    }
+    events
+}
+
+#[tokio::test]
+async fn responses_function_tools_and_json_format_work_end_to_end() {
+    let engine = ScriptedEngine::new(&[
+        r#"{"action":"tool","name":"get_weather","arguments":{"city":"Beijing"}}"#,
+        r#"{"action":"final","content":"Sunny, 25°C"}"#,
+        r#"{"action":"tool","name":"get_weather","arguments":{"city":"Beijing"}}"#,
+        r#"{"city":"Beijing","temp":25}"#,
+    ]);
+    let fixture = fixture_with_engine("tools", Box::new(engine)).await;
+    let app = &fixture.app;
+    let tools = json!([{
+        "type": "function",
+        "name": "get_weather",
+        "description": "Look up weather",
+        "parameters": { "type": "object", "properties": { "city": { "type": "string" } } }
+    }]);
+
+    // Non-streaming tool call becomes a `function_call` output item.
+    let (status, body) = post_to(
+        app,
+        "/v1/responses",
+        json!({ "model": MODEL, "input": "weather in Beijing?", "tools": tools }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["output"][0]["type"], "function_call");
+    assert_eq!(response["output"][0]["name"], "get_weather");
+    assert_eq!(
+        serde_json::from_str::<Value>(response["output"][0]["arguments"].as_str().unwrap())
+            .unwrap(),
+        json!({"city": "Beijing"})
+    );
+    assert!(
+        response["output"][0]["call_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("call_")
+    );
+    let call_id = response["output"][0]["call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Replaying `function_call` + `function_call_output` items produces text.
+    let (status, body) = post_to(
+        app,
+        "/v1/responses",
+        json!({
+            "model": MODEL,
+            "input": [
+                {"type": "message", "role": "user", "content": "weather in Beijing?"},
+                {"type": "function_call", "call_id": call_id, "name": "get_weather", "arguments": "{\"city\":\"Beijing\"}"},
+                {"type": "function_call_output", "call_id": call_id, "output": "Sunny"}
+            ],
+            "tools": tools
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["output"][0]["type"], "message");
+    assert_eq!(response["output"][0]["content"][0]["text"], "Sunny, 25°C");
+
+    // Streaming with tools emits function_call events and closes cleanly.
+    let (status, body) = post_to(
+        app,
+        "/v1/responses",
+        json!({
+            "model": MODEL,
+            "input": "weather in Beijing?",
+            "tools": tools,
+            "tool_choice": {"type": "function", "name": "get_weather"},
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.trim_end().ends_with("data: [DONE]"), "{body}");
+    let events = parse_sse(&body);
+    let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names.first(), Some(&"response.created"), "{names:?}");
+    assert!(
+        names.contains(&"response.function_call_arguments.delta"),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"response.function_call_arguments.done"),
+        "{names:?}"
+    );
+    assert_eq!(names.last(), Some(&"response.completed"), "{names:?}");
+    assert_eq!(
+        events.last().unwrap().1["response"]["output"][0]["type"],
+        "function_call"
+    );
+
+    // `text.format` json_object applies without tools.
+    let (status, body) = post_to(
+        app,
+        "/v1/responses",
+        json!({
+            "model": MODEL,
+            "input": "Return JSON",
+            "text": {"format": {"type": "json_object"}}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let text = response["output"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(serde_json::from_str::<Value>(text).is_ok(), "{text}");
+
+    // Unknown input item kinds still produce a clear 400.
+    let (status, body) = post_to(
+        app,
+        "/v1/responses",
+        json!({
+            "model": MODEL,
+            "input": [{"type": "reasoning", "summary": []}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     teardown(fixture);
 }

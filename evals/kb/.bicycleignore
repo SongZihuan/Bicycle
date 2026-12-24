@@ -1,0 +1,30 @@
+# Bicycle 工作区文件过滤规则（gitignore 风格，自动忽略匹配项）
+# 每行一条：目录以 / 结尾（如 node_modules/），文件通配用 * / ?，! 开头表示不忽略。
+# 命中规则的路径不会被列目录/目录树展示，也不允许 AI 工具读取或写入。
+# 修改后对后续新打开的工作区（或重建的会话上下文）立即生效。
+
+.git/
+.svn/
+.hg/
+node_modules/
+bower_components/
+target/
+build/
+dist/
+.next/
+.nuxt/
+.cache/
+.turbo/
+.parcel-cache/
+coverage/
+Pods/
+DerivedData/
+.gradle/
+.dart_tool/
+.venv/
+venv/
+__pycache__/
+site-packages/
+vendor/
+*.min.js
+*.map

@@ -102,6 +102,8 @@ pub struct SwitchTransitionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bicycle_protocol::v1::BusyPolicy;
+    use bicycle_protocol::v1::SwitchPhase;
 
     #[test]
     fn busy_policy_defaults_to_drain() {

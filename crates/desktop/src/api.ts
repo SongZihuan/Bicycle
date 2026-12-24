@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import type {
+  AgentInput,
+  AgentProfile,
   ApiKeyView,
   ChatMessage,
   ControlOutcome,
@@ -26,6 +28,7 @@ import type {
   SwitchOutcome,
   SyncView,
   UpdateApiKeyRequest,
+  WorkspaceBrowse,
   WorkspaceDir,
   WorkspaceFileContent,
   WorkspaceListing,
@@ -202,6 +205,12 @@ export const deleteWorkerModel = (deviceId: string, modelId: string) =>
     { method: "POST", body: JSON.stringify({ model_id: modelId }) },
   );
 
+export const setWorkerSampling = (deviceId: string, settings: GenerationSettings) =>
+  controlFetch<{ saved: boolean }>(
+    `/control/workers/${encodeURIComponent(deviceId)}/sampling`,
+    { method: "PUT", body: JSON.stringify(settings) },
+  );
+
 // ------------------------------------------------------------------ devices
 
 export const renameDevice = (deviceId: string, name: string) =>
@@ -280,10 +289,20 @@ export const fetchSessions = (limit = 50, cursor?: string | null, q?: string) =>
   return controlFetch<SessionPage>(`/control/sessions?${params}`);
 };
 
-export const createSession = (modelId: string, title?: string, workspace?: string) =>
+export const createSession = (
+  modelId: string,
+  title?: string,
+  workspace?: string,
+  agentId?: string,
+) =>
   controlFetch<SessionSummary>("/control/sessions", {
     method: "POST",
-    body: JSON.stringify({ model_id: modelId, title, workspace }),
+    body: JSON.stringify({
+      model_id: modelId,
+      title,
+      workspace,
+      agent_id: agentId || undefined,
+    }),
   });
 
 export const fetchSession = (id: string, before?: number | null, limit = 100) => {
@@ -296,11 +315,42 @@ export const fetchSession = (id: string, before?: number | null, limit = 100) =>
 
 export const updateSession = (
   id: string,
-  body: { title?: string; model_id?: string; workspace?: string },
+  body: { title?: string; model_id?: string; workspace?: string; agent_id?: string },
 ) =>
   controlFetch<SessionSummary>(`/control/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(body),
+  });
+
+/** Explicitly stop the running turn of a session on the router. */
+export const stopSessionMessage = (id: string) =>
+  controlFetch<{ stopped: boolean }>(
+    `/control/sessions/${encodeURIComponent(id)}/stop`,
+    { method: "POST" },
+  );
+
+// ---------------------------------------------------------------- agents
+
+export const fetchAgents = () => controlFetch<AgentProfile[]>("/control/agents");
+
+export const fetchAgent = (id: string) =>
+  controlFetch<AgentProfile>(`/control/agents/${encodeURIComponent(id)}`);
+
+export const createAgent = (body: AgentInput) =>
+  controlFetch<AgentProfile>("/control/agents", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+export const updateAgent = (id: string, body: AgentInput) =>
+  controlFetch<AgentProfile>(`/control/agents/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+
+export const deleteAgent = (id: string) =>
+  controlFetch<{ deleted: string }>(`/control/agents/${encodeURIComponent(id)}`, {
+    method: "DELETE",
   });
 
 export const deleteSession = (id: string) =>
@@ -310,8 +360,10 @@ export const deleteSession = (id: string) =>
 
 /**
  * Stream one turn of a stored session. `onEvent` receives placement, tokens,
- * usage and persistence ids; aborting the signal stops the generation (the
- * router forwards a Stop to the worker).
+ * usage and persistence ids. Aborting `signal` only closes this client's
+ * stream: the router keeps running the turn to completion and persists the
+ * full reply (re-fetch the session to pick it up). Use `stopSessionMessage`
+ * to explicitly cancel the turn on the router.
  */
 export async function streamSessionMessage(
   sessionId: string,
@@ -505,6 +557,17 @@ export const createWorkspaceDir = (path: string) =>
     method: "POST",
     body: JSON.stringify({ path }),
   });
+
+export const addWorkspaceRoot = (path: string) =>
+  controlFetch<{ root: string; directories: WorkspaceDir[] }>(
+    "/control/workspace/roots",
+    { method: "POST", body: JSON.stringify({ path }) },
+  );
+
+export const browseWorkspaceDirs = (path: string) =>
+  controlFetch<WorkspaceBrowse>(
+    `/control/workspace/browse?${new URLSearchParams({ path })}`,
+  );
 
 export const fetchKbChunks = (documentId: string, limit = 200, offset = 0) =>
   controlFetch<KbChunk[]>(

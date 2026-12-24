@@ -1,176 +1,163 @@
-//! Wire compatibility against the `async-anthropic` client crate.
-//!
-//! We hand-write the server types; these tests prove that the JSON we emit
-//! deserializes cleanly with `async-anthropic`, and that requests built with
-//! `async-anthropic` types deserialize into ours. The crate's
-//! `MessagesStreamEvent` is a faithful per-event SSE model, so the streaming
-//! direction is covered event by event.
+//! Wire compatibility between `bicycle_protocol::anthropic` and the official
+//! `anthropic` SDK (`Message`, `MessageStreamEvent`, `MessageCreateParams`).
 
-use async_anthropic::{
-    errors::StreamError,
-    types::{
-        ContentBlockDelta as SdkContentBlockDelta, CreateMessagesRequest, CreateMessagesResponse,
-        MessageContent as SdkMessageContent, MessageDelta as SdkMessageDelta,
-        MessageRole as SdkMessageRole, MessagesStreamEvent, Text as SdkText,
-    },
+use anthropic::types::messages::{
+    ContentBlock, ContentBlockParam, Message, MessageCreateParams, MessageParam,
+    MessageStreamEvent, StopReason,
 };
 use bicycle_protocol::anthropic::{
-    ContentBlockDelta, ContentBlockStart, ErrorResponse, MessageDelta, MessagesRequest,
-    MessagesResponse, OutputUsage, ResponseBlock, StreamEvent, Usage,
+    affinity, error_event_value, error_response, event_content_block_stop, event_message_delta,
+    event_message_start, event_message_stop, event_text_delta, event_text_start, message_text,
+    new_message, sampling_overrides, system_text, text_block, usage,
 };
 
-fn sample_response() -> MessagesResponse {
-    let mut response = MessagesResponse::new("msg_1", "qwen", Usage::new(10, 3));
-    response.content.push(ResponseBlock::text("你好！"));
-    response.stop_reason = Some(bicycle_protocol::anthropic::StopReason::EndTurn);
-    response
+fn sample_response() -> Message {
+    new_message(
+        "msg_1",
+        "qwen",
+        vec![text_block("你好！")],
+        Some(StopReason::EndTurn),
+        None,
+        &usage(10, 3),
+    )
 }
 
 #[test]
-fn response_parses_with_async_anthropic() {
+fn response_round_trips_through_sdk_message() {
     let json = serde_json::to_string(&sample_response()).unwrap();
-    let parsed: CreateMessagesResponse = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed.id.as_deref(), Some("msg_1"));
-    assert_eq!(parsed.model.as_deref(), Some("qwen"));
-    assert_eq!(parsed.stop_reason.as_deref(), Some("end_turn"));
-    let text = parsed.content.as_ref().unwrap()[0]
-        .as_text()
-        .expect("text block");
-    assert_eq!(text.text, "你好！");
-    let usage = parsed.usage.unwrap();
-    assert_eq!(usage.input_tokens, Some(10));
-    assert_eq!(usage.output_tokens, Some(3));
-}
-
-#[test]
-fn message_start_parses_with_async_anthropic() {
-    let event = StreamEvent::MessageStart {
-        message: sample_response(),
-    };
-    let json = serde_json::to_string(&event).unwrap();
-    let parsed: MessagesStreamEvent = serde_json::from_str(&json).unwrap();
-    let MessagesStreamEvent::MessageStart { message, usage } = parsed else {
-        panic!("expected message_start, got {parsed:?}");
-    };
-    assert_eq!(message.id, "msg_1");
-    assert_eq!(message.role, "assistant");
-    assert!(usage.is_none()); // Bicycle carries usage inside `message`
-    assert_eq!(message.usage.unwrap().input_tokens, Some(10));
-}
-
-#[test]
-fn content_block_start_parses_with_async_anthropic() {
-    let event = StreamEvent::ContentBlockStart {
-        index: 0,
-        content_block: ContentBlockStart::text(),
-    };
-    let json = serde_json::to_string(&event).unwrap();
-    let parsed: MessagesStreamEvent = serde_json::from_str(&json).unwrap();
-    let MessagesStreamEvent::ContentBlockStart {
-        index,
-        content_block,
-    } = parsed
-    else {
-        panic!("expected content_block_start, got {parsed:?}");
-    };
-    assert_eq!(index, 0);
-    assert_eq!(content_block, SdkMessageContent::Text(SdkText::from("")));
-}
-
-#[test]
-fn content_block_delta_parses_with_async_anthropic() {
-    let event = StreamEvent::ContentBlockDelta {
-        index: 0,
-        delta: ContentBlockDelta::TextDelta { text: "你".into() },
-    };
-    let json = serde_json::to_string(&event).unwrap();
-    let parsed: MessagesStreamEvent = serde_json::from_str(&json).unwrap();
-    let MessagesStreamEvent::ContentBlockDelta { index, delta } = parsed else {
-        panic!("expected content_block_delta, got {parsed:?}");
-    };
-    assert_eq!(index, 0);
-    assert_eq!(delta, SdkContentBlockDelta::TextDelta { text: "你".into() });
-}
-
-#[test]
-fn content_block_stop_parses_with_async_anthropic() {
-    let json = serde_json::to_string(&StreamEvent::ContentBlockStop { index: 0 }).unwrap();
-    let parsed: MessagesStreamEvent = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed, MessagesStreamEvent::ContentBlockStop { index: 0 });
-}
-
-#[test]
-fn message_delta_parses_with_async_anthropic() {
-    let event = StreamEvent::MessageDelta {
-        delta: MessageDelta {
-            stop_reason: Some(bicycle_protocol::anthropic::StopReason::EndTurn),
-            stop_sequence: None,
-        },
-        usage: OutputUsage::new(10, 3),
-    };
-    let json = serde_json::to_string(&event).unwrap();
-    let parsed: MessagesStreamEvent = serde_json::from_str(&json).unwrap();
-    let MessagesStreamEvent::MessageDelta { delta, usage } = parsed else {
-        panic!("expected message_delta, got {parsed:?}");
-    };
+    let parsed: Message = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.id, "msg_1");
+    assert_eq!(parsed.model.as_str(), "qwen");
+    assert_eq!(parsed.role(), "assistant");
     assert_eq!(
-        delta,
-        SdkMessageDelta {
-            stop_reason: Some("end_turn".into()),
-            stop_sequence: None,
-        }
+        parsed.stop_reason.as_ref().map(StopReason::as_str),
+        Some("end_turn")
     );
-    assert_eq!(usage.unwrap().output_tokens, Some(3));
+    match &parsed.content[0] {
+        ContentBlock::Text(text) => assert_eq!(text.text, "你好！"),
+        other => panic!("expected text block, got {other:?}"),
+    }
+    assert_eq!(parsed.usage.input_tokens, 10);
+    assert_eq!(parsed.usage.output_tokens, 3);
 }
 
 #[test]
-fn message_stop_parses_with_async_anthropic() {
-    let json = serde_json::to_string(&StreamEvent::MessageStop).unwrap();
-    let parsed: MessagesStreamEvent = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed, MessagesStreamEvent::MessageStop);
+fn stream_events_round_trip_as_sdk_events() {
+    let events = vec![
+        event_message_start(&sample_response()),
+        event_text_start(0),
+        event_text_delta(0, "你"),
+        event_content_block_stop(0),
+        event_message_delta(StopReason::EndTurn, None, 3),
+        event_message_stop(),
+    ];
+    for event in events {
+        let json = serde_json::to_string(&event).unwrap();
+        let parsed: MessageStreamEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.kind(), event.kind());
+        match (&event, &parsed) {
+            (MessageStreamEvent::MessageDelta(a), MessageStreamEvent::MessageDelta(b)) => {
+                assert_eq!(b.usage.as_ref().map(|u| u.output_tokens), Some(3));
+                assert_eq!(
+                    a.delta.stop_reason.as_ref().map(StopReason::as_str),
+                    b.delta.stop_reason.as_ref().map(StopReason::as_str)
+                );
+            }
+            (
+                MessageStreamEvent::ContentBlockDelta(a),
+                MessageStreamEvent::ContentBlockDelta(b),
+            ) => {
+                assert_eq!(a.index, b.index);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[test]
-fn error_event_body_parses_with_async_anthropic() {
-    // The SSE `error` event carries an ErrorDetail-shaped body; the SDK's
-    // StreamError is its client-side counterpart.
-    let detail = ErrorResponse::new("invalid_request_error", "bad model").error;
-    let json = serde_json::to_string(&detail).unwrap();
-    let parsed: StreamError = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed.error_type, "invalid_request_error");
-    assert_eq!(parsed.message, "bad model");
+fn error_shapes_match_anthropic_wire() {
+    let err = error_response("invalid_request_error", "bad model");
+    let value: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&err).unwrap()).unwrap();
+    assert_eq!(value["type"], "error");
+    assert_eq!(value["error"]["type"], "invalid_request_error");
+    assert_eq!(value["error"]["message"], "bad model");
+
+    let sse = error_event_value("api_error", "boom");
+    let detail: anthropic::types::shared::ErrorObject =
+        serde_json::from_value(sse["error"].clone()).unwrap();
+    assert_eq!(detail.kind(), "api_error");
+    assert_eq!(detail.message(), Some("boom"));
 }
 
 #[test]
-fn sdk_request_deserializes_into_ours() {
-    // A request in the exact shape async-anthropic clients emit.
-    let request = CreateMessagesRequest {
-        messages: vec![async_anthropic::types::Message {
-            role: SdkMessageRole::User,
-            content: "你好".into(),
-        }],
-        model: "qwen".into(),
-        max_tokens: 256,
-        metadata: None,
-        stop_sequences: Some(vec!["END".into()]),
-        stream: true,
-        temperature: Some(0.2),
-        tool_choice: None,
-        tools: None,
-        top_k: None,
-        top_p: None,
-        system: Some("You are helpful.".into()),
-        thinking: None,
-        service_tier: None,
-    };
-    let json = serde_json::to_string(&request).unwrap();
-    let parsed: MessagesRequest = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed.model, "qwen");
-    assert_eq!(parsed.messages.len(), 1);
-    assert_eq!(parsed.messages[0].text(), "你好");
-    assert_eq!(parsed.max_tokens, Some(256));
-    assert_eq!(parsed.temperature, Some(0.2));
+fn sdk_built_request_deserializes_into_ours() {
+    let params = MessageCreateParams::new(
+        "qwen",
+        vec![
+            MessageParam::user("你好"),
+            MessageParam::assistant("你好！"),
+        ],
+        256,
+    )
+    .system("You are helpful.")
+    .stop_sequences(["END".to_owned()]);
+    let mut json = serde_json::to_value(&params).unwrap();
+    json["stream"] = serde_json::Value::Bool(true);
+    json["temperature"] = serde_json::json!(0.2);
+    json["metadata"] = serde_json::json!({"user_id": "s-9"});
+
+    let parsed: MessageCreateParams = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed.model.as_str(), "qwen");
+    assert_eq!(parsed.messages.len(), 2);
+    assert_eq!(message_text(&parsed.messages[0]), "你好");
+    assert_eq!(parsed.max_tokens, 256);
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap()["temperature"],
+        serde_json::json!(0.2)
+    );
+    let overrides = sampling_overrides(&parsed).unwrap();
+    assert_eq!(overrides.temperature, Some(0.2));
+    assert_eq!(overrides.top_p, None);
+    assert_eq!(overrides.top_k, None);
     assert_eq!(parsed.stop_sequences.as_deref().unwrap(), ["END"]);
-    assert!(parsed.is_streaming());
-    assert_eq!(parsed.system.as_ref().unwrap().text(), "You are helpful.");
+    assert_eq!(
+        system_text(parsed.system.as_ref().unwrap()),
+        "You are helpful."
+    );
+    assert_eq!(affinity(&parsed), Some("s-9"));
+}
+
+#[test]
+fn sampling_overrides_reject_non_numeric_values() {
+    let parsed: MessageCreateParams = serde_json::from_value(serde_json::json!({
+        "model": "qwen",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}],
+        "top_k": "many"
+    }))
+    .unwrap();
+    assert!(sampling_overrides(&parsed).is_err());
+}
+
+#[test]
+fn block_params_keep_images_and_tools() {
+    let req: MessageCreateParams = serde_json::from_value(serde_json::json!({
+        "model": "qwen",
+        "max_tokens": 64,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                {"type": "text", "text": "看图"}
+            ]
+        }]
+    }))
+    .unwrap();
+    assert_eq!(message_text(&req.messages[0]), "看图");
+    assert!(matches!(
+        req.messages[0].content(),
+        Some(c) if matches!(&*c, anthropic::types::messages::MessageContentParam::Blocks(blocks)
+            if blocks.len() == 2 && matches!(blocks[0], ContentBlockParam::Image(_)))
+    ));
 }

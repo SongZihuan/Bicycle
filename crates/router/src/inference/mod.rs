@@ -4,8 +4,12 @@
 pub mod chat;
 pub mod embeddings;
 pub mod grammar;
+pub mod kb;
+pub mod metrics;
 pub mod routing;
+pub mod tool_stream;
 pub mod tools;
+pub mod upstream;
 
 use std::sync::Arc;
 
@@ -13,7 +17,10 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
     config::RouterConfig,
-    control::{scheduler::Scheduler, worker_link::ConnectionManager},
+    control::{
+        models::repo::ModelRepository, nodes::scheduler::Scheduler,
+        nodes::worker_link::ConnectionManager,
+    },
 };
 
 /// Dependencies needed to place and run model generations and embeddings.
@@ -23,4 +30,5 @@ pub struct InferenceContext {
     pub config: Arc<RouterConfig>,
     pub workers: ConnectionManager,
     pub scheduler: Arc<AsyncMutex<Scheduler>>,
+    pub repo: Arc<ModelRepository>,
 }

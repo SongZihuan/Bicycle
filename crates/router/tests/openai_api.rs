@@ -12,15 +12,16 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::ConnectionManager,
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::ConnectionManager,
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -78,15 +79,9 @@ async fn state(dir: &Path) -> AppState {
         workers: ConnectionManager::new(),
         scheduler: Arc::new(tokio::sync::Mutex::new(Scheduler::default())),
         pairing: Arc::new(PairingManager::load_or_create(dir, "Test-PC").unwrap()),
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
+        kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     }
@@ -153,6 +148,38 @@ async fn v1_requires_api_key() {
 }
 
 #[tokio::test]
+async fn v1_accepts_typed_bearer_and_fallback_key_headers() {
+    let dir = temp_dir("auth-headers");
+    let mut app_state = state(&dir).await;
+    Arc::get_mut(&mut app_state.config).unwrap().api.key = Some("sk-test".into());
+    let app = build_router(app_state);
+
+    let get_with = |headers: &[(&str, &str)]| {
+        let mut builder = Request::builder().method("GET").uri("/v1/models?all=true");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(Body::empty()).unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+
+    // Bearer scheme is case-insensitive.
+    assert_eq!(
+        get_with(&[("authorization", "bearer sk-test")]).await,
+        StatusCode::OK
+    );
+    // Non-Bearer Authorization does not block the `api-key` / `x-api-key` fallback.
+    assert_eq!(
+        get_with(&[("authorization", "Basic abc"), ("api-key", "sk-test")]).await,
+        StatusCode::OK
+    );
+    assert_eq!(get_with(&[("x-api-key", "sk-test")]).await, StatusCode::OK);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn v1_falls_back_to_auth_token() {
     let dir = temp_dir("fallback");
     let mut app_state = state(&dir).await;
@@ -202,6 +229,70 @@ async fn v1_models_lists_only_usable_models_by_default() {
 }
 
 #[tokio::test]
+async fn v1_models_register_only_loaded_worker_models() {
+    use bicycle_protocol::v1::DeviceStatus;
+    use bicycle_router::control::nodes::worker_link::WorkerHandle;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = temp_dir("models-loaded-only");
+    write_model(&dir.join("repo"), "installed-not-loaded");
+    let state = state(&dir).await;
+    let workers = state.workers.clone();
+    let app = build_router(state);
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    workers
+        .register(
+            "phone-1".into(),
+            WorkerHandle {
+                tx,
+                status: DeviceStatus {
+                    device_id: "phone-1".into(),
+                    active_model: "mock-model".into(),
+                    installed_models: vec!["mock-model".into(), "installed-not-loaded".into()],
+                    ..DeviceStatus::default()
+                },
+                supports_embeddings: false,
+                default_sampling: None,
+                last_seen: std::time::Instant::now(),
+                pending: std::collections::HashMap::new(),
+                connection_id: 0,
+                cancel: CancellationToken::new(),
+            },
+        )
+        .await;
+
+    // Only the loaded model is registered; the installed-but-unloaded one is not.
+    let (status, body) = call(&app, "GET", "/v1/models", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"][0]["id"], "mock-model");
+
+    let (status, _) = call(&app, "GET", "/v1/models/mock-model", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(&app, "GET", "/v1/models/installed-not-loaded", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "model_not_found");
+
+    // Switching the loaded model on the device updates the list.
+    workers
+        .set_active_model("phone-1", Some("installed-not-loaded"))
+        .await;
+    let (_, body) = call(&app, "GET", "/v1/models", None, None).await;
+    assert_eq!(body["data"][0]["id"], "installed-not-loaded");
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+
+    // Unloading removes it from the list, while ?all=true still shows the repo.
+    workers.set_active_model("phone-1", None).await;
+    let (_, body) = call(&app, "GET", "/v1/models", None, None).await;
+    assert!(body["data"].as_array().unwrap().is_empty());
+    let (_, body) = call(&app, "GET", "/v1/models?all=true", None, None).await;
+    assert_eq!(body["data"].as_array().unwrap().len(), 2);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn v1_validates_parameters_and_model() {
     let dir = temp_dir("validate");
     let app = build_router(state(&dir).await);
@@ -227,7 +318,14 @@ async fn v1_validates_parameters_and_model() {
     }))
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["param"], "tools");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("tools"),
+        "{body}"
+    );
 
     // JSON mode is accepted; without a worker it fails at placement.
     let (status, body) = chat(json!({

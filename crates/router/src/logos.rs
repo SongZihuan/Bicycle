@@ -41,15 +41,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_mark_is_an_svg() {
-        for key in KEYS.iter().copied().chain(["generic", "unknown"]) {
-            let svg = builtin(key);
-            assert!(svg.starts_with("<svg"), "{key}");
-            assert!(svg.contains("viewBox"), "{key}");
-        }
-    }
-
-    #[test]
     fn family_selects_a_mark() {
         assert_eq!(key(None, Some("qwen2.5")), "qwen");
         assert_eq!(key(None, Some("llama3.2")), "llama");

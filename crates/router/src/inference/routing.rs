@@ -17,10 +17,7 @@ use bicycle_protocol::v1::{ChatMessage, GenerateRequest, SamplingParams};
 use crate::inference::InferenceContext;
 use crate::{
     config::RoutingConfig,
-    inference::{
-        chat::{self, PumpEvent},
-        tools::{Envelope, ToolChoice, ToolSpec, parse_envelope},
-    },
+    inference::chat::{self, PumpEvent},
 };
 /// Sentinel model id that opts a request into routing.
 pub const AUTO_MODEL: &str = "auto";
@@ -36,7 +33,7 @@ pub const INTENTS: [&str; 6] = [
 ];
 
 /// One-line meaning of an intent, used in the classifier prompt.
-pub fn intent_description(intent: &str) -> &'static str {
+fn intent_description(intent: &str) -> &'static str {
     match intent {
         "small_talk" => "寒暄、闲聊、不需要查资料",
         "kb_question" => "询问文档、制度或知识库中的事实",
@@ -60,6 +57,10 @@ pub struct RoutingDecision {
     pub classifier: &'static str,
     /// Time spent labeling, milliseconds.
     pub classifier_ms: f64,
+    /// Stronger LLM configured to take over if the primary model fails
+    /// output verification (SLM cascade mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalation_model: Option<String>,
 }
 
 /// Resolve the model for a request.
@@ -68,31 +69,59 @@ pub struct RoutingDecision {
 /// labeled and mapped through the rules; an error means routing was disabled,
 /// no rule matched and no `default_model` is configured, or the request could
 /// not be labeled. Callers turn that into a structured 400.
+/// Why `"auto"` model routing failed.
+#[derive(Debug, thiserror::Error)]
+pub enum RoutingError {
+    #[error("model {AUTO_MODEL:?} needs [routing] enabled = true")]
+    Disabled,
+    #[error("no routing rule matches intent {intent:?} and no default_model is set")]
+    NoRuleMatch { intent: String },
+}
+
 pub async fn resolve(
     ctx: &InferenceContext,
     user_text: &str,
     requested_model: &str,
-) -> Result<Option<RoutingDecision>, String> {
+) -> Result<Option<RoutingDecision>, RoutingError> {
     if requested_model != AUTO_MODEL {
         return Ok(None);
     }
     let config = &ctx.config.routing;
     if !config.enabled {
-        return Err(format!(
-            "model {AUTO_MODEL:?} needs [routing] enabled = true"
-        ));
+        return Err(RoutingError::Disabled);
     }
     let started = std::time::Instant::now();
+    if config.cascade_enabled() {
+        // SLM-first cascade: execution starts on slm_model regardless of
+        // intent, so running a separate SLM intent-classification generation
+        // would only add TTFT latency. Label intent with the zero-cost
+        // heuristic for observability and escalate on verification failure.
+        let device = config
+            .rules
+            .iter()
+            .find(|rule| rule.intent == heuristic_intent(user_text) && rule.model == config.slm_model)
+            .and_then(|rule| rule.device.clone());
+        return Ok(Some(RoutingDecision {
+            intent: heuristic_intent(user_text),
+            model: config.slm_model.clone(),
+            device,
+            classifier: "heuristic",
+            classifier_ms: started.elapsed().as_secs_f64() * 1000.0,
+            escalation_model: Some(config.escalation_model.clone()),
+        }));
+    }
     let (intent, classifier) = classify(ctx, user_text).await;
-    let (model, device) = choose_route(config, &intent).ok_or_else(|| {
-        format!("no routing rule matches intent {intent:?} and no default_model is set")
-    })?;
+    let (model, device) =
+        choose_route(config, &intent).ok_or_else(|| RoutingError::NoRuleMatch {
+            intent: intent.clone(),
+        })?;
     Ok(Some(RoutingDecision {
         intent,
         model: model.to_owned(),
         device: device.map(str::to_owned),
         classifier,
         classifier_ms: started.elapsed().as_secs_f64() * 1000.0,
+        escalation_model: None,
     }))
 }
 
@@ -154,68 +183,10 @@ async fn classify_with_slm(ctx: &InferenceContext, text: &str) -> Option<String>
     parse_intent(&output)
 }
 
-/// Let the tool-selector model pick the first tool of an `auto_execute_tools`
-/// request, so the executor model starts with the tool result in context.
-///
-/// Returns the raw envelope text and the parsed envelope; `None` means the
-/// selector is disabled or failed and the executor should decide itself.
-pub async fn select_tool(
-    ctx: &InferenceContext,
-    session_id: &str,
-    messages: &[ChatMessage],
-    specs: &[ToolSpec],
-) -> Option<(String, Envelope)> {
-    let config = &ctx.config.routing;
-    let model = if config.tool_selector_model.trim().is_empty() {
-        config.classifier_model.trim()
-    } else {
-        config.tool_selector_model.trim()
-    };
-    if model.is_empty() || specs.is_empty() {
-        return None;
-    }
-    let output = run_short_generation(
-        ctx,
-        "route-tool-selector",
-        model,
-        recent_messages(messages),
-        SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 1,
-            repeat_penalty: 1.0,
-            seed: 0,
-            max_tokens: config.tool_selector_max_tokens.clamp(16, 512),
-        },
-        crate::inference::grammar::tool_envelope_grammar(specs, &ToolChoice::Auto),
-        Duration::from_secs(config.tool_selector_timeout_secs.max(1)),
-    )
-    .await?;
-    let envelope = parse_envelope(&output)?;
-    tracing::debug!(
-        target: "bicycle::routing",
-        session = session_id,
-        "tool selector finished"
-    );
-    Some((output, envelope))
-}
-
-/// Keep the leading message (the tool protocol prompt) plus the last few
-/// turns: tool selection must stay a short, low-latency prompt.
-fn recent_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
-    let skip = messages.len().saturating_sub(4);
-    messages
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index == 0 || *index >= skip)
-        .map(|(_, message)| message.clone())
-        .collect()
-}
-
 /// One short constrained generation; `None` on any failure.
 ///
-/// Shared by intent classification and tool selection: both are small-model
-/// calls whose failure must never fail the request.
+/// Used by intent classification: it is a small-model call whose failure must
+/// never fail the request.
 async fn run_short_generation(
     ctx: &InferenceContext,
     session_id: &str,
@@ -293,7 +264,7 @@ fn parse_intent(text: &str) -> Option<String> {
 ///
 /// Order matters: length first (a long prompt is a long-context task whatever
 /// it says), then code, then file/tool verbs, then knowledge-base terms.
-pub fn heuristic_intent(text: &str) -> String {
+fn heuristic_intent(text: &str) -> String {
     let text = text.trim();
     if text.is_empty() {
         return "other".to_owned();
@@ -370,7 +341,12 @@ fn truncate_chars(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::choose_route;
+    use super::classifier_prompt;
+    use super::intent_grammar;
+    use super::parse_intent;
     use super::*;
+    use crate::config::RoutingConfig;
 
     fn config() -> RoutingConfig {
         RoutingConfig {
@@ -434,23 +410,5 @@ mod tests {
         for intent in INTENTS {
             assert!(prompt.contains(intent), "{prompt}");
         }
-    }
-
-    #[test]
-    fn tool_selection_keeps_the_protocol_and_the_recent_turns() {
-        let messages: Vec<ChatMessage> = (0..8)
-            .map(|index| ChatMessage {
-                role: if index == 0 { "system" } else { "user" }.to_owned(),
-                content: format!("m{index}"),
-            })
-            .collect();
-        let recent = recent_messages(&messages);
-        assert_eq!(
-            recent
-                .iter()
-                .map(|m| m.content.as_str())
-                .collect::<Vec<_>>(),
-            vec!["m0", "m4", "m5", "m6", "m7"]
-        );
     }
 }

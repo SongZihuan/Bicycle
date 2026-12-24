@@ -81,7 +81,6 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.bicycle.app.core.ThemeMode
 import dev.bicycle.app.state.AppLog
-import dev.bicycle.app.state.SyncTaskState
 import dev.bicycle.app.state.SyncTasks
 import dev.bicycle.app.state.WorkerState
 import dev.bicycle.app.ui.components.BicycleAppBadge
@@ -124,7 +123,7 @@ enum class Destination(
         route = "models",
         label = "模型",
         topTitle = "本机模型",
-        topSubtitle = "已安装 GGUF 与存储配额",
+        topSubtitle = "运行状态、启动预载与本机存储",
         selectedIcon = Icons.Filled.Memory,
         unselectedIcon = Icons.Outlined.Memory,
     ),
@@ -132,7 +131,7 @@ enum class Destination(
         route = "repo",
         label = "仓库",
         topTitle = "模型仓库",
-        topSubtitle = "路由与云端目录 JSON 数据",
+        topSubtitle = "浏览目录并同步模型到本机",
         selectedIcon = Icons.Filled.Storefront,
         unselectedIcon = Icons.Outlined.Storefront,
     ),
@@ -296,7 +295,7 @@ fun BicycleApp(
                     },
                     actions = {
                         if (currentTab != null) {
-                            val showTasks = currentTab == Destination.Repository
+                            val showTasks = currentTab == Destination.Repository || currentTab == Destination.Models
                             RouterStatusCapsule(
                                 onClick = { navController.navigate(ROUTE_CONNECT) },
                                 modifier = Modifier.padding(end = if (showTasks) 2.dp else 12.dp),
@@ -345,10 +344,8 @@ fun BicycleApp(
                                                             )
                                                         }
                                                     }
-                                                    destination == Destination.Models && syncingNow -> {
-                                                        Badge(
-                                                            containerColor = MaterialTheme.colorScheme.primary,
-                                                        )
+                                                    destination == Destination.Repository && syncingNow -> {
+                                                        Badge(containerColor = MaterialTheme.colorScheme.primary)
                                                     }
                                                 }
                                             },
@@ -465,7 +462,7 @@ fun BicycleApp(
 @Composable
 private fun SyncTasksAction(onClick: () -> Unit, modifier: Modifier = Modifier) {
     val tasks by SyncTasks.tasks.collectAsStateWithLifecycle()
-    val activeCount = tasks.count { it.active || it.state == SyncTaskState.Queued }
+    val activeCount = tasks.count { it.waiting }
     IconButton(onClick = onClick, modifier = modifier) {
         BadgedBox(
             badge = {

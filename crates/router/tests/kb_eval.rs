@@ -14,25 +14,28 @@
 //!   --chat-model qwen2.5-7b-instruct-q4_k_m --embedding-model bge-small-zh \
 //!   --label baseline --gate
 //! ```
+mod common;
+
+use common::{install_repo_model, wait_for};
 
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig, RoutingConfig},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::{ConnectionManager, WorkerLink},
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::{ConnectionManager, WorkerLink},
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use bicycle_worker_core::{
     engine::MockEngine,
@@ -62,52 +65,6 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-async fn wait_for(mut check: impl AsyncFnMut() -> bool) {
-    for _ in 0..300 {
-        if check().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("condition not met within 3s");
-}
-
-fn install_repo_model(repo_root: &Path) {
-    let dir = repo_root.join("models").join(MODEL);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("mock.gguf"), b"GGUF").unwrap();
-    let manifest = ModelManifest {
-        id: MODEL.into(),
-        display_name: "Mock Model".into(),
-        family: None,
-        params_b: None,
-        quant: None,
-        file: "mock.gguf".into(),
-        size_bytes: 4,
-        sha256: "0".repeat(64),
-        n_ctx_max: 4096,
-        n_ctx_default: None,
-        chat_template: None,
-        mmproj: None,
-        min_ram_mb: None,
-        min_free_disk_mb: None,
-        llama_cpp_min_build: None,
-        license: None,
-        logo: None,
-        sources: vec![ModelSource {
-            kind: SourceKind::Local,
-            url: "local".into(),
-            priority: 0,
-        }],
-    };
-    manifest.validate().unwrap();
-    std::fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_string(&manifest).unwrap(),
-    )
-    .unwrap();
-}
-
 struct Fixture {
     base_url: String,
     control_token: String,
@@ -126,7 +83,7 @@ impl Fixture {
 async fn mock_fixture(name: &str) -> Fixture {
     let dir = temp_dir(name);
     let repo_root = dir.join("repo");
-    install_repo_model(&repo_root);
+    install_repo_model(&repo_root, MODEL);
 
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
     let control_token = pairing.identity().token.clone();
@@ -190,17 +147,11 @@ async fn mock_fixture(name: &str) -> Fixture {
         workers: connections,
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
         runtimes: Default::default(),
         downloads,
-        kb: Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        kb: Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
     });
 
     let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1300,6 +1251,23 @@ async fn run(args: Args) -> Result<(), String> {
         if !case.execute {
             continue;
         }
+        // Tool execution moved out of the router with the standalone
+        // `bicycle-llm` agent; keep the case visible as skipped instead of
+        // asking the removed `/control/audit` endpoint.
+        cases.push(CaseResult {
+            id: case.id.clone(),
+            kind: "tool",
+            checks: BTreeMap::new(),
+            detail: vec!["router no longer executes tools; run bicycle-llm".into()],
+            latency_ms: 0.0,
+            model: None,
+            skipped: Some("agent execution moved to bicycle-llm".into()),
+            ttft_ms: None,
+            tokens_per_sec: None,
+        });
+        continue;
+
+        #[allow(unreachable_code)]
         let mut checks = BTreeMap::new();
         let mut detail = Vec::new();
         let tools = case

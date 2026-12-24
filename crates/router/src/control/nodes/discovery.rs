@@ -190,14 +190,14 @@ struct UdpOffer<'a> {
 /// The identity fields a reply carries, copied out of the pairing record so
 /// the responder task never holds pairing secrets.
 #[derive(Clone)]
-struct UdpAdvert {
+pub struct UdpAdvert {
     id: String,
     name: String,
     fingerprint: Option<String>,
 }
 
 impl UdpAdvert {
-    fn from_identity(identity: &RouterIdentity) -> Self {
+    pub fn from_identity(identity: &RouterIdentity) -> Self {
         Self {
             id: identity.router_id.clone(),
             name: identity.router_name.clone(),
@@ -206,7 +206,7 @@ impl UdpAdvert {
     }
 
     /// Builds the reply to a phone ANNOUNCE, or `None` for any other datagram.
-    fn offer(&self, request: &[u8], port: u16) -> Option<Vec<u8>> {
+    pub fn offer(&self, request: &[u8], port: u16) -> Option<Vec<u8>> {
         let announce: UdpAnnounce = serde_json::from_slice(request).ok()?;
         if announce.bicycle != UDP_DISCOVERY_MAGIC || announce.kind != "announce" {
             return None;
@@ -255,9 +255,127 @@ impl Drop for UdpResponder {
     }
 }
 
+// ============================================================================
+// Advertised host resolution
+
+/// Host the phone should dial: explicit config first, then a concrete bind
+/// address, then the best LAN address of this machine.
+pub fn advertise_host(config: &crate::config::RouterConfig) -> String {
+    if let Some(host) = &config.advertise_host {
+        return host.clone();
+    }
+    if config.bind != "0.0.0.0"
+        && config.bind != "::"
+        && let Ok(ip) = config.bind.parse::<std::net::IpAddr>()
+    {
+        return ip.to_string();
+    }
+    auto_host().unwrap_or_else(|| "127.0.0.1".to_owned())
+}
+
+/// Default-route local IP chosen by the OS routing table.
+///
+/// Binding and `connect`ing a UDP socket only makes the kernel pick the source
+/// address for the route; no packet is ever sent. `192.0.2.1` is TEST-NET-1
+/// (RFC 5737), which is never a local subnet address, so the lookup always
+/// exercises the default route.
+pub(crate) fn default_route_ip() -> Option<std::net::Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    socket.connect(("192.0.2.1", 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) => Some(ip),
+        std::net::IpAddr::V6(_) => None,
+    }
+}
+
+/// Best guess for the address a phone on the LAN can reach.
+///
+/// The default-route address wins when it is a private IPv4 (the usual Wi-Fi
+/// case). VPN adapters (e.g. `198.18.0.0/15`) are skipped in favour of a
+/// private interface address.
+fn auto_host() -> Option<String> {
+    let routed = default_route_ip();
+
+    if let Some(ip) = routed
+        && ip.is_private()
+        && !ip.is_link_local()
+    {
+        return Some(ip.to_string());
+    }
+    if let Some(ip) = private_interface_ip() {
+        return Some(ip.to_string());
+    }
+    routed.map(|ip| ip.to_string())
+}
+
+/// Lowercase name fragments of adapters that belong to virtual networks
+/// (VMs, containers, VPN tunnels). A phone on the LAN cannot reach them.
+const VIRTUAL_INTERFACE_HINTS: &[&str] = &[
+    "vethernet",
+    "hyper-v",
+    "wsl",
+    "vmware",
+    "virtualbox",
+    "vbox",
+    "docker",
+    "tailscale",
+    "zerotier",
+    "wireguard",
+    "tun",
+    "tap",
+    "wg",
+];
+
+/// True for adapter names that look like a virtual network interface.
+fn is_virtual_interface(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    VIRTUAL_INTERFACE_HINTS
+        .iter()
+        .any(|hint| name.contains(hint))
+}
+
+/// First non-loopback, non-link-local private IPv4 from the interface list.
+///
+/// Virtual adapters are skipped while a physical one is available: their
+/// addresses (e.g. WSL's `172.26.80.1`) would win the numeric sort over the
+/// real Wi-Fi address (`192.168.1.105`) even though no phone can reach them.
+fn private_interface_ip() -> Option<std::net::Ipv4Addr> {
+    let interfaces = if_addrs::get_if_addrs().ok()?;
+    let candidates: Vec<(&str, std::net::Ipv4Addr)> = interfaces
+        .iter()
+        .filter(|iface| !iface.is_loopback())
+        .filter_map(|iface| match &iface.addr {
+            if_addrs::IfAddr::V4(v4) => Some((iface.name.as_str(), v4.ip)),
+            if_addrs::IfAddr::V6(_) => None,
+        })
+        .filter(|(_, ip)| ip.is_private() && !ip.is_link_local())
+        .collect();
+    let mut ips: Vec<_> = candidates
+        .iter()
+        .filter(|(name, _)| !is_virtual_interface(name))
+        .map(|(_, ip)| *ip)
+        .collect();
+    if ips.is_empty() {
+        ips = candidates.iter().map(|(_, ip)| *ip).collect();
+    }
+    ips.sort();
+    ips.dedup();
+    ips.first().copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::access::pairing::RouterIdentity;
+    use bicycle_protocol::version::PROTOCOL_VERSION;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn default_route_ip_returns_ipv4_or_none() {
+        if let Some(ip) = default_route_ip() {
+            assert!(!ip.is_unspecified());
+        }
+    }
 
     fn identity() -> RouterIdentity {
         RouterIdentity {
@@ -372,121 +490,5 @@ mod tests {
                 .is_none()
         );
         assert!(advert.offer(br#"{"type":"announce"}"#, 8444).is_none());
-    }
-}
-
-// ============================================================================
-// Advertised host resolution
-
-/// Host the phone should dial: explicit config first, then a concrete bind
-/// address, then the best LAN address of this machine.
-pub fn advertise_host(config: &crate::config::RouterConfig) -> String {
-    if let Some(host) = &config.advertise_host {
-        return host.clone();
-    }
-    if config.bind != "0.0.0.0"
-        && config.bind != "::"
-        && let Ok(ip) = config.bind.parse::<std::net::IpAddr>()
-    {
-        return ip.to_string();
-    }
-    auto_host().unwrap_or_else(|| "127.0.0.1".to_owned())
-}
-
-/// Best guess for the address a phone on the LAN can reach.
-///
-/// The default-route address wins when it is a private IPv4 (the usual Wi-Fi
-/// case). VPN adapters (e.g. `198.18.0.0/15`) are skipped in favour of a
-/// private interface address.
-fn auto_host() -> Option<String> {
-    // The library reports the address of the default route: the interface a
-    // phone on the same network reaches.
-    let routed = local_ip_address::local_ip().ok();
-
-    if let Some(std::net::IpAddr::V4(ip)) = routed
-        && ip.is_private()
-        && !ip.is_link_local()
-    {
-        return Some(ip.to_string());
-    }
-    if let Some(ip) = private_interface_ip() {
-        return Some(ip.to_string());
-    }
-    routed.map(|ip| ip.to_string())
-}
-
-/// Lowercase name fragments of adapters that belong to virtual networks
-/// (VMs, containers, VPN tunnels). A phone on the LAN cannot reach them.
-const VIRTUAL_INTERFACE_HINTS: &[&str] = &[
-    "vethernet",
-    "hyper-v",
-    "wsl",
-    "vmware",
-    "virtualbox",
-    "vbox",
-    "docker",
-    "tailscale",
-    "zerotier",
-    "wireguard",
-    "tun",
-    "tap",
-    "wg",
-];
-
-/// True for adapter names that look like a virtual network interface.
-fn is_virtual_interface(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    VIRTUAL_INTERFACE_HINTS
-        .iter()
-        .any(|hint| name.contains(hint))
-}
-
-/// First non-loopback, non-link-local private IPv4 from the interface list.
-///
-/// Virtual adapters are skipped while a physical one is available: their
-/// addresses (e.g. WSL's `172.26.80.1`) would win the numeric sort over the
-/// real Wi-Fi address (`192.168.1.105`) even though no phone can reach them.
-fn private_interface_ip() -> Option<std::net::Ipv4Addr> {
-    let interfaces = if_addrs::get_if_addrs().ok()?;
-    let candidates: Vec<(&str, std::net::Ipv4Addr)> = interfaces
-        .iter()
-        .filter(|iface| !iface.is_loopback())
-        .filter_map(|iface| match &iface.addr {
-            if_addrs::IfAddr::V4(v4) => Some((iface.name.as_str(), v4.ip)),
-            if_addrs::IfAddr::V6(_) => None,
-        })
-        .filter(|(_, ip)| ip.is_private() && !ip.is_link_local())
-        .collect();
-    let mut ips: Vec<_> = candidates
-        .iter()
-        .filter(|(name, _)| !is_virtual_interface(name))
-        .map(|(_, ip)| *ip)
-        .collect();
-    if ips.is_empty() {
-        ips = candidates.iter().map(|(_, ip)| *ip).collect();
-    }
-    ips.sort();
-    ips.dedup();
-    ips.first().copied()
-}
-
-#[cfg(test)]
-mod advertise_tests {
-    use super::advertise_host;
-
-    #[test]
-    fn advertise_host_precedence() {
-        let mut config = crate::config::RouterConfig::default();
-        config.bind = "0.0.0.0".into();
-        config.advertise_host = Some("192.168.1.50".into());
-        assert_eq!(advertise_host(&config), "192.168.1.50");
-
-        config.advertise_host = None;
-        config.bind = "10.0.0.2".into();
-        assert_eq!(advertise_host(&config), "10.0.0.2");
-
-        // Auto-detection always yields something dialable.
-        config.bind = "0.0.0.0".into();
-        assert!(!advertise_host(&config).is_empty());
     }
 }

@@ -1,26 +1,23 @@
 //! Shared router state (`AppState`), injected into HTTP handlers and domain services.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
-    agent::audit::AuditLog,
-    agent::mcp::McpManager,
     config::RouterConfig,
-    control::api_keys::ApiKeyStore,
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::ConnectionManager,
-    conversations::{
-        service::ConversationContext,
-        store::{SessionRuntimes, SessionStore},
-    },
+    control::access::api_keys::ApiKeyStore,
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::ConnectionManager,
+    conversations::{service::ConversationContext, service::SessionRuntimes, store::SessionStore},
     inference::InferenceContext,
-    kb::{KbStore, service::KbContext},
 };
 
 /// Shared router state.
@@ -40,11 +37,7 @@ pub struct AppState {
     /// Durable chat history.
     pub sessions: Arc<SessionStore>,
     /// Document collections, chunks and embeddings for the RAG assistant.
-    pub kb: Arc<KbStore>,
-    /// External MCP tool servers.
-    pub mcp: Arc<McpManager>,
-    /// Durable audit trail of router-side tool executions.
-    pub audit: Arc<AuditLog>,
+    pub kb: Arc<bicycle_kb::KbStore>,
     /// One single-flight lock per session (a phone has a single KV slot).
     pub runtimes: SessionRuntimes,
     /// Model transfer queue and progress feed.
@@ -57,14 +50,26 @@ impl AppState {
         InferenceContext::from(self)
     }
 
-    /// Knowledge base service dependencies (`kb::service::*`).
-    pub fn kb_context(&self) -> KbContext {
-        KbContext::from(self)
+    /// Knowledge base service dependencies (`bicycle_kb::service::*`).
+    pub fn kb_context(&self) -> bicycle_kb::service::KbContext<crate::inference::kb::RouterKbHost> {
+        crate::inference::kb::context_from_state(self)
     }
 
     /// Conversation turn dependencies (`conversations::service::*`).
     pub fn conversation_context(&self) -> ConversationContext {
         ConversationContext::from(self)
+    }
+
+    /// Agent profile store over the shared sessions database.
+    pub fn agents(&self) -> bicycle_llm::agent::store::AgentStore {
+        bicycle_llm::agent::store::AgentStore::new(self.sessions.pool())
+    }
+
+    /// All extra workspace roots allowed besides `<data_dir>/workspace`:
+    /// `[agent] workspace_roots` from config plus directories added from the
+    /// console, canonicalized and deduplicated.
+    pub async fn workspace_roots(&self) -> Vec<PathBuf> {
+        crate::workspace::workspace_roots(&self.config, &self.sessions).await
     }
 }
 
@@ -74,6 +79,7 @@ impl From<&AppState> for InferenceContext {
             config: state.config.clone(),
             workers: state.workers.clone(),
             scheduler: state.scheduler.clone(),
+            repo: state.repo.clone(),
         }
     }
 }
@@ -84,18 +90,6 @@ impl From<&AppState> for ConversationContext {
             config: state.config.clone(),
             repo: state.repo.clone(),
             sessions: state.sessions.clone(),
-            runtimes: state.runtimes.clone(),
-            inference: InferenceContext::from(state),
-        }
-    }
-}
-
-impl From<&AppState> for KbContext {
-    fn from(state: &AppState) -> Self {
-        Self {
-            config: state.config.clone(),
-            kb: state.kb.clone(),
-            repo: state.repo.clone(),
             runtimes: state.runtimes.clone(),
             inference: InferenceContext::from(state),
         }

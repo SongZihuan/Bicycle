@@ -1,12 +1,14 @@
 //! Model manifest: metadata for one GGUF model in the PC repository.
 //!
-//! Mirrors `schemas/model-manifest.schema.json`. Always validate with
+//! The JSON Schema in `schemas/model-manifest.schema.json` is generated from
+//! these types by `schemars` (see the tests below). Always validate with
 //! [`ModelManifest::validate`] before accepting a manifest into the repo.
 
 use serde::{Deserialize, Serialize};
 
 /// Where a model file can be fetched from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum SourceKind {
     /// PC file server on the LAN.
@@ -19,8 +21,10 @@ pub enum SourceKind {
 
 /// One download source for a model file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ModelSource {
     pub kind: SourceKind,
+    #[cfg_attr(test, schemars(length(min = 1)))]
     pub url: String,
     /// Lower is tried first.
     #[serde(default)]
@@ -34,12 +38,40 @@ impl ModelSource {
     }
 }
 
+/// Pinned default text-embedding model id for PC routing and knowledge bases.
+///
+/// BGE-M3 is the short-term house choice for Chinese/multilingual retrieval:
+/// - strong Chinese + multilingual recall (catalog minilm / bge-small-en are
+///   English-centric; nomic leans English; EmbeddingGemma needs task prompt
+///   prefixes that the current pipeline does not inject);
+/// - needs no query/passage instruction prefix, so ingestion and query share
+///   the exact same plain-text encoding path;
+/// - 1024 dims, 8192 context (`n_ctx_default` 2048), ~437 MB at Q4_K_M.
+pub const DEFAULT_EMBEDDING_MODEL_ID: &str = "bge-m3-q4_k_m";
+
+/// What a model is used for: chat/text generation or text embeddings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ModelType {
+    /// Chat / text generation model (default for legacy manifests).
+    #[default]
+    Chat,
+    /// Text embedding model for vector search and retrieval.
+    Embedding,
+}
+
 /// Manifest for a single GGUF model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ModelManifest {
     /// Stable identifier, e.g. `qwen2.5-7b-instruct-q4_k_m`.
+    #[cfg_attr(test, schemars(regex(pattern = r"^[a-z0-9][a-z0-9._-]{0,127}$")))]
     pub id: String,
     pub display_name: String,
+    /// Model category (`"chat"` or `"embedding"`). Defaults to `"chat"` when omitted.
+    #[serde(default)]
+    pub model_type: ModelType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
     /// Parameter count in billions, informational.
@@ -49,11 +81,15 @@ pub struct ModelManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quant: Option<String>,
     /// File name inside the model directory; must end with `.gguf`.
+    #[cfg_attr(test, schemars(regex(pattern = r"\.gguf$")))]
     pub file: String,
+    #[cfg_attr(test, schemars(range(min = 1)))]
     pub size_bytes: u64,
     /// Lowercase hex SHA-256 of the model file.
+    #[cfg_attr(test, schemars(regex(pattern = r"^[a-f0-9]{64}$")))]
     pub sha256: String,
     /// Maximum supported context length.
+    #[cfg_attr(test, schemars(range(min = 512)))]
     pub n_ctx_max: u32,
     /// Context length used when the client does not specify one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,15 +116,26 @@ pub struct ModelManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
     /// At least one source is required.
+    #[cfg_attr(test, schemars(length(min = 1)))]
     pub sources: Vec<ModelSource>,
 }
 
 impl ModelManifest {
     /// Parse and validate a manifest from JSON.
     pub fn from_json(json: &str) -> Result<Self, ManifestError> {
-        let manifest: Self = serde_json::from_str(json).map_err(ManifestError::Json)?;
+        let manifest: Self = serde_json::from_str(json)?;
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    /// Whether this is a chat / text-generation model.
+    pub fn is_chat(&self) -> bool {
+        self.model_type == ModelType::Chat
+    }
+
+    /// Whether this is a text embedding model.
+    pub fn is_embedding(&self) -> bool {
+        self.model_type == ModelType::Embedding
     }
 
     /// Whether the model's logo is a local image file name.
@@ -109,6 +156,23 @@ impl ModelManifest {
             "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif"
         )
         .then_some(logo)
+    }
+
+    /// Resolve the context length to pass when loading this model.
+    ///
+    /// An explicit caller `requested` value wins, then `n_ctx_default` from
+    /// `catalog.json`, then the router/worker `fallback`. The result is always
+    /// capped by `n_ctx_max`.
+    pub fn resolve_n_ctx(&self, requested: Option<u32>, fallback: u32) -> u32 {
+        let ctx = requested
+            .filter(|n| *n > 0)
+            .or(self.n_ctx_default.filter(|n| *n > 0))
+            .unwrap_or(fallback);
+        if self.n_ctx_max > 0 {
+            ctx.min(self.n_ctx_max)
+        } else {
+            ctx
+        }
     }
 
     /// Validate all invariants required by the repository and workers.
@@ -184,7 +248,7 @@ pub fn is_valid_sha256(sha: &str) -> bool {
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestError {
     #[error("invalid JSON: {0}")]
-    Json(serde_json::Error),
+    Json(#[from] serde_json::Error),
     #[error("id must match [a-z0-9][a-z0-9._-]{{0,127}}, got {0:?}")]
     InvalidId(String),
     #[error("display_name must not be empty")]
@@ -217,6 +281,7 @@ mod tests {
         ModelManifest {
             id: "qwen2.5-7b-instruct-q4_k_m".into(),
             display_name: "Qwen2.5 7B Instruct (Q4_K_M)".into(),
+            model_type: ModelType::Chat,
             family: Some("qwen2.5".into()),
             params_b: Some(7.6),
             quant: Some("Q4_K_M".into()),
@@ -253,6 +318,26 @@ mod tests {
         m.validate().unwrap();
         let json = serde_json::to_string(&m).unwrap();
         assert_eq!(ModelManifest::from_json(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn model_type_defaults_to_chat_and_roundtrips_embedding() {
+        let m = sample();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(value["model_type"], "chat");
+        assert!(m.is_chat() && !m.is_embedding());
+
+        // Legacy manifests without `model_type` parse as chat.
+        value.as_object_mut().unwrap().remove("model_type");
+        let legacy = ModelManifest::from_json(&value.to_string()).unwrap();
+        assert_eq!(legacy.model_type, ModelType::Chat);
+        assert!(legacy.is_chat());
+
+        value["model_type"] = serde_json::json!("embedding");
+        let embed = ModelManifest::from_json(&value.to_string()).unwrap();
+        assert_eq!(embed.model_type, ModelType::Embedding);
+        assert!(embed.is_embedding() && !embed.is_chat());
     }
 
     #[test]
@@ -315,6 +400,26 @@ mod tests {
     }
 
     #[test]
+    fn resolve_n_ctx_prefers_request_then_default_then_fallback_capped_by_max() {
+        let m = sample(); // n_ctx_default = 8192, n_ctx_max = 32768
+        assert_eq!(m.resolve_n_ctx(Some(4096), 16384), 4096);
+        assert_eq!(m.resolve_n_ctx(None, 16384), 8192);
+        assert_eq!(m.resolve_n_ctx(Some(0), 16384), 8192);
+        assert_eq!(m.resolve_n_ctx(None, 65536), 8192); // default wins over fallback
+        assert_eq!(m.resolve_n_ctx(Some(65536), 16384), 32768); // capped by n_ctx_max
+
+        let mut no_default = m.clone();
+        no_default.n_ctx_default = None;
+        assert_eq!(no_default.resolve_n_ctx(None, 16384), 16384);
+        assert_eq!(no_default.resolve_n_ctx(None, 65536), 32768);
+
+        let mut small = m.clone();
+        small.n_ctx_max = 2048;
+        small.n_ctx_default = Some(4096);
+        assert_eq!(small.resolve_n_ctx(None, 8192), 2048);
+    }
+
+    #[test]
     fn rejects_no_sources() {
         let mut m = sample();
         m.sources.clear();
@@ -328,5 +433,45 @@ mod tests {
         assert!(!is_valid_id("-leading"));
         assert!(!is_valid_id("Upper"));
         assert!(!is_valid_id(&"a".repeat(129)));
+    }
+
+    /// The checked-in JSON Schema, generated from the types above.
+    fn manifest_schema() -> serde_json::Value {
+        let mut schema = serde_json::to_value(schemars::schema_for!(ModelManifest)).unwrap();
+        let object = schema.as_object_mut().expect("root schema is an object");
+        object.insert(
+            "$id".into(),
+            serde_json::json!("https://bicycle.local/schemas/model-manifest.schema.json"),
+        );
+        object.insert("title".into(), serde_json::json!("Bicycle Model Manifest"));
+        object.insert(
+            "description".into(),
+            serde_json::json!(
+                "Metadata for one GGUF model in the PC repository. Generated from \
+                 crates/protocol/src/manifest.rs by schemars; do not edit by hand."
+            ),
+        );
+        schema
+    }
+
+    #[test]
+    fn checked_in_schema_matches_the_types() {
+        let checked_in: serde_json::Value =
+            serde_json::from_str(include_str!("../schemas/model-manifest.schema.json")).unwrap();
+        assert_eq!(
+            checked_in,
+            manifest_schema(),
+            "schemas/model-manifest.schema.json is stale; regenerate with \
+             `cargo test -p bicycle-protocol regenerate_manifest_schema -- --ignored`"
+        );
+    }
+
+    #[test]
+    #[ignore = "regenerates crates/protocol/schemas/model-manifest.schema.json"]
+    fn regenerate_manifest_schema() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("schemas/model-manifest.schema.json");
+        let json = serde_json::to_string_pretty(&manifest_schema()).unwrap();
+        std::fs::write(path, json + "\n").unwrap();
     }
 }

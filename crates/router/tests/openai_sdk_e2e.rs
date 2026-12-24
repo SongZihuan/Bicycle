@@ -1,10 +1,13 @@
 //! End-to-end compatibility against the real `async-openai` HTTP client
 //! (generated from the official OpenAI OpenAPI spec) over loopback TCP.
 
+mod common;
+
+use common::{install_repo_model, wait_for};
 use std::{
     path::PathBuf,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_openai::{
@@ -20,17 +23,17 @@ use async_openai::{
     types::completions::CreateCompletionRequestArgs,
     types::embeddings::{CreateEmbeddingRequestArgs, EncodingFormat},
 };
-use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::{ConnectionManager, WorkerLink},
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::{ConnectionManager, WorkerLink},
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use bicycle_worker_core::{
     engine::MockEngine,
@@ -54,52 +57,6 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-async fn wait_for(mut check: impl AsyncFnMut() -> bool) {
-    for _ in 0..300 {
-        if check().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("condition not met within 3s");
-}
-
-fn install_repo_model(repo_root: &PathBuf) {
-    let dir = repo_root.join("models").join(MODEL);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("mock.gguf"), b"GGUF").unwrap();
-    let manifest = ModelManifest {
-        id: MODEL.into(),
-        display_name: "Mock Model".into(),
-        family: None,
-        params_b: None,
-        quant: None,
-        file: "mock.gguf".into(),
-        size_bytes: 4,
-        sha256: "0".repeat(64),
-        n_ctx_max: 4096,
-        n_ctx_default: None,
-        chat_template: None,
-        mmproj: None,
-        min_ram_mb: None,
-        min_free_disk_mb: None,
-        llama_cpp_min_build: None,
-        license: None,
-        logo: None,
-        sources: vec![ModelSource {
-            kind: SourceKind::Local,
-            url: "local".into(),
-            priority: 0,
-        }],
-    };
-    manifest.validate().unwrap();
-    std::fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_string(&manifest).unwrap(),
-    )
-    .unwrap();
-}
-
 struct Fixture {
     client: Client<OpenAIConfig>,
     worker: tokio::task::JoinHandle<Result<(), bicycle_worker_core::session::SessionError>>,
@@ -119,7 +76,7 @@ impl Fixture {
 async fn fixture(name: &str) -> Fixture {
     let dir = temp_dir(name);
     let repo_root = dir.join("repo");
-    install_repo_model(&repo_root);
+    install_repo_model(&repo_root, MODEL);
 
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
     let pairing_secret = pairing.pairing_secret().0;
@@ -178,15 +135,9 @@ async fn fixture(name: &str) -> Fixture {
         workers: connections.clone(),
         scheduler: scheduler.clone(),
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
+        kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });
@@ -213,11 +164,10 @@ async fn async_openai_sdk_end_to_end() -> Result<(), OpenAIError> {
     let fixture = fixture("sdk").await;
     let client = &fixture.client;
 
-    // GET /v1/models
+    // GET /v1/models: the model is installed on the worker but not loaded yet.
     let models = client.models().list().await?;
     assert_eq!(models.object, "list");
-    assert_eq!(models.data.len(), 1);
-    assert_eq!(models.data[0].id, MODEL);
+    assert!(models.data.is_empty());
 
     // POST /v1/chat/completions (non-streaming, with OpenAPI default no-ops)
     let response = client
@@ -255,6 +205,11 @@ async fn async_openai_sdk_end_to_end() -> Result<(), OpenAIError> {
     let usage = response.usage.as_ref().unwrap();
     assert_eq!(usage.completion_tokens, 4);
     assert_eq!(usage.total_tokens, usage.prompt_tokens + 4);
+
+    // The chat request loaded the model, so now it is registered in /v1/models.
+    let models = client.models().list().await?;
+    assert_eq!(models.data.len(), 1);
+    assert_eq!(models.data[0].id, MODEL);
 
     // POST /v1/chat/completions (SSE stream with include_usage)
     let mut stream = client

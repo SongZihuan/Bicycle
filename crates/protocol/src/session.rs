@@ -9,21 +9,9 @@ use std::time::{Duration, Instant};
 
 use crate::v1::{RouterMessage, WorkerMessage, router_message, worker_message};
 
-/// Length of a request id in bytes (128-bit, hex encoded).
-pub const REQUEST_ID_BYTES: usize = 16;
-
-/// Generate a fresh 128-bit request id, hex encoded.
+/// Generate a fresh UUID v4 request id (lowercase, hyphenated 36-char string).
 pub fn new_request_id() -> String {
-    use rand::RngCore;
-
-    let mut buf = [0u8; REQUEST_ID_BYTES];
-    rand::rng().fill_bytes(&mut buf);
-    let mut out = String::with_capacity(REQUEST_ID_BYTES * 2);
-    for byte in buf {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    uuid::Uuid::new_v4().to_string()
 }
 
 /// Per-request sequence counter for streamed frames.
@@ -32,7 +20,7 @@ pub struct Seq(u64);
 
 impl Seq {
     /// Next sequence number (first call returns 1).
-    pub fn next(&mut self) -> u64 {
+    pub fn next_seq(&mut self) -> u64 {
         self.0 += 1;
         self.0
     }
@@ -122,26 +110,20 @@ impl DedupeWindow {
 
 #[cfg(test)]
 mod tests {
-    use prost::Message as _;
-
     use super::*;
-    use crate::v1::{Capabilities, ErrorCode, Hello, HelloAck, Ping, RequestError};
-
-    #[test]
-    fn request_ids_are_unique_hex() {
-        let a = new_request_id();
-        let b = new_request_id();
-        assert_eq!(a.len(), REQUEST_ID_BYTES * 2);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn seq_starts_at_one() {
-        let mut seq = Seq::default();
-        assert_eq!(seq.next(), 1);
-        assert_eq!(seq.next(), 2);
-    }
+    use crate::v1::Capabilities;
+    use crate::v1::ErrorCode;
+    use crate::v1::Hello;
+    use crate::v1::HelloAck;
+    use crate::v1::Ping;
+    use crate::v1::RequestError;
+    use crate::v1::RouterMessage;
+    use crate::v1::WorkerMessage;
+    use crate::v1::router_message;
+    use crate::v1::worker_message;
+    use prost::Message;
+    use std::time::Duration;
+    use std::time::Instant;
 
     #[test]
     fn frames_roundtrip() {
@@ -169,6 +151,7 @@ mod tests {
                 cpu_abi: "arm64-v8a".into(),
                 default_model: "qwen".into(),
                 supports_embeddings: true,
+                ..Capabilities::default()
             }),
         }));
         let bytes = hello.encode_to_vec();

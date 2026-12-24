@@ -15,8 +15,10 @@ use axum::{
 };
 use bicycle_protocol::{
     openai::{
-        CompletionChoice, CompletionChunk, CompletionResponse, CompletionsRequest,
-        FinishReason as OpenAiFinish, SSE_DONE, Stop, Usage,
+        CreateCompletionRequest, FinishReason as OpenAiFinish, SSE_DONE, Stop, Usage,
+        completion_choice, completion_chunk_finish, completion_chunk_text, completion_chunk_usage,
+        completion_include_usage, completion_is_streaming, completion_response, finish_reason_name,
+        prompt_is_tokens, prompt_single,
     },
     v1::{ChatMessage, GenerateRequest, SamplingParams},
 };
@@ -26,30 +28,46 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::{
     api::{
         OpenAiJson,
-        errors::{chat_error_response, openai_error, worker_error},
-        sse::StopBuffer,
+        errors::{aggregate_error_response, chat_error_response, openai_error},
+        sse::{StopBuffer, sse_json},
     },
-    control::worker_link::Generation,
+    control::nodes::worker_link::Generation,
     conversations::store::MessageStatus,
     inference::chat::{self, PumpEvent, TurnRecorder},
+    inference::upstream,
     state::AppState,
 };
 /// `POST /v1/completions`: legacy text completion, non-streaming or SSE.
 pub async fn completions(
     State(state): State<AppState>,
-    OpenAiJson(req): OpenAiJson<CompletionsRequest>,
+    OpenAiJson(req): OpenAiJson<CreateCompletionRequest>,
 ) -> Response {
-    if state.repo.get(&req.model).is_none() {
-        return openai_error(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            format!("The model `{}` does not exist.", req.model),
-            Some("model"),
-            Some("model_not_found"),
-        );
-    }
-    let Some(prompt) = req.prompt.single() else {
-        let message = if req.prompt.is_tokens() {
+    let fallback = match upstream::resolve_target(&state.config.upstreams, &state.repo, &req.model)
+    {
+        upstream::ModelTarget::Upstream(provider) => {
+            let upstream_model = provider.upstream_model(&req.model);
+            return upstream::completions(
+                provider,
+                &req,
+                &upstream_model,
+                &req.model,
+                state.config.api.default_max_tokens,
+            )
+            .await;
+        }
+        upstream::ModelTarget::Unknown => {
+            return openai_error(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                format!("The model `{}` does not exist.", req.model),
+                Some("model"),
+                Some("model_not_found"),
+            );
+        }
+        upstream::ModelTarget::Local { fallback } => fallback,
+    };
+    let Some(prompt) = prompt_single(&req.prompt) else {
+        let message = if prompt_is_tokens(&req.prompt) {
             "Token ID prompts are not supported; send text instead."
         } else {
             "Batch prompts (`prompt` arrays with more than one entry) are not supported."
@@ -90,23 +108,34 @@ pub async fn completions(
         );
     }
 
-    let session_id = req.session_id.clone().unwrap_or_else(|| "default".into());
-    let Some(session_guard) = state.runtimes.try_lock(&session_id).await else {
-        return openai_error(
-            StatusCode::CONFLICT,
-            "invalid_request_error",
-            "Another request is already running for this session.",
-            None,
-            Some("session_busy"),
-        );
-    };
-
-    let streaming = req.is_streaming();
-    let include_usage = req.include_usage();
-    let stop = req.stop.clone();
-    let model = req.model.clone();
+    // `user` pins a persisted session; unkeyed requests are stateless.
+    let affinity = req.user.clone();
+    let explicit_session = affinity.is_some();
     let ttft = Duration::from_secs(state.config.api.ttft_timeout_secs);
     let token_timeout = Duration::from_secs(state.config.api.token_timeout_secs);
+    let session_id = affinity
+        .clone()
+        .unwrap_or_else(|| format!("http-{}", bicycle_protocol::session::new_request_id()));
+    let session_guard = match affinity.as_deref() {
+        Some(key) => match state.runtimes.lock_timeout(key, ttft + token_timeout).await {
+            Some(guard) => Some(guard),
+            None => {
+                return openai_error(
+                    StatusCode::CONFLICT,
+                    "invalid_request_error",
+                    "Another request is already running for this session.",
+                    None,
+                    Some("session_busy"),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let streaming = completion_is_streaming(&req);
+    let include_usage = completion_include_usage(&req);
+    let stop = req.stop.clone();
+    let model = req.model.clone();
 
     let worker_request = GenerateRequest {
         session_id: session_id.clone(),
@@ -131,18 +160,42 @@ pub async fn completions(
         chat_template_override: String::new(),
     };
 
-    let mut recorder = TurnRecorder::new(
-        state.sessions.clone(),
-        session_id.clone(),
-        model.clone(),
-        String::new(),
-        Some(prompt.to_owned()),
-    );
+    let recorder_user_text = Some(prompt.to_owned());
+    let mut recorder = if explicit_session {
+        TurnRecorder::new(
+            state.sessions.clone(),
+            session_id.clone(),
+            model.clone(),
+            String::new(),
+            recorder_user_text,
+        )
+    } else {
+        TurnRecorder::stateless(
+            state.sessions.clone(),
+            session_id.clone(),
+            model.clone(),
+            recorder_user_text,
+        )
+    };
 
     let dispatched =
         match chat::dispatch_chat(&state.inference(), &session_id, &worker_request).await {
             Ok(dispatched) => dispatched,
             Err(err) => {
+                if let Some(provider) = fallback
+                    && upstream::can_fallback_to_upstream(&err)
+                {
+                    drop(recorder);
+                    let upstream_model = provider.upstream_model(&req.model);
+                    return upstream::completions(
+                        provider,
+                        &req,
+                        &upstream_model,
+                        &req.model,
+                        state.config.api.default_max_tokens,
+                    )
+                    .await;
+                }
                 recorder
                     .finish(
                         "",
@@ -156,6 +209,10 @@ pub async fn completions(
             }
         };
     recorder.set_device(&dispatched.device_id);
+    if !explicit_session {
+        // Stateless requests do not retain cross-request scheduler affinity.
+        state.scheduler.lock().await.release_session(&session_id);
+    }
     let generation = dispatched.generation;
 
     let id = format!("cmpl_{}", generation.request_id);
@@ -175,13 +232,12 @@ pub async fn completions(
     } else {
         match collect(generation, stop, ttft, token_timeout, &mut recorder).await {
             Ok(completion) => {
-                let mut response = CompletionResponse::new(id, model, created);
-                response.choices.push(CompletionChoice {
-                    text: completion.text,
-                    index: 0,
-                    finish_reason: Some(completion.finish),
-                    logprobs: None,
-                });
+                let mut response = completion_response(&id, &model, created);
+                response.choices.push(completion_choice(
+                    completion.text,
+                    0,
+                    Some(completion.finish),
+                ));
                 response.usage = Some(completion.usage);
                 Json(response).into_response()
             }
@@ -205,91 +261,29 @@ async fn collect(
     token_timeout: Duration,
     recorder: &mut TurnRecorder,
 ) -> Result<Completion, Response> {
-    let mut text = String::new();
-    let mut timeout = ttft;
-
-    let (usage, finish) = loop {
-        match chat::next_event(&mut generation, timeout).await {
-            PumpEvent::Started { .. } => timeout = token_timeout,
-            PumpEvent::Token(token) => {
-                timeout = token_timeout;
-                text.push_str(&token);
-            }
-            PumpEvent::Finished { usage, finish } => break (usage, finish),
-            PumpEvent::Failed { code, message } => {
-                recorder
-                    .finish(&text, MessageStatus::Error, "error", None, Some(&message))
-                    .await;
-                return Err(worker_error(code, message));
-            }
-            PumpEvent::Timeout => {
-                recorder
-                    .finish(
-                        &text,
-                        MessageStatus::Error,
-                        "timeout",
-                        None,
-                        Some("worker_timeout"),
-                    )
-                    .await;
-                return Err(openai_error(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "timeout",
-                    "The worker did not answer in time.",
+    match chat::aggregate(&mut generation, stop.as_ref(), ttft, token_timeout).await {
+        Ok(done) => {
+            let finish_name = finish_reason_name(done.finish);
+            recorder
+                .finish(
+                    &done.text,
+                    MessageStatus::Complete,
+                    finish_name,
+                    done.usage.clone(),
                     None,
-                    Some("worker_timeout"),
-                ));
-            }
-            PumpEvent::Disconnected => {
-                recorder
-                    .finish(
-                        &text,
-                        MessageStatus::Error,
-                        "error",
-                        None,
-                        Some("worker_disconnected"),
-                    )
-                    .await;
-                return Err(openai_error(
-                    StatusCode::BAD_GATEWAY,
-                    "server_error",
-                    "The worker connection closed before the request finished.",
-                    None,
-                    Some("worker_disconnected"),
-                ));
-            }
+                )
+                .await;
+            Ok(Completion {
+                text: done.text,
+                usage: done.usage.unwrap_or_default(),
+                finish: done.finish,
+            })
         }
-    };
-
-    // A client stop sequence wins over the worker's own finish reason.
-    let finish = if let Some(stop) = &stop
-        && let Some(index) = stop.find(&text)
-    {
-        text.truncate(index);
-        OpenAiFinish::Stop
-    } else {
-        finish
-    };
-
-    let finish_name = match finish {
-        OpenAiFinish::Stop => "stop",
-        OpenAiFinish::Length => "length",
-        _ => "stop",
-    };
-    recorder
-        .finish(
-            &text,
-            MessageStatus::Complete,
-            finish_name,
-            Some(usage),
-            None,
-        )
-        .await;
-    Ok(Completion {
-        text,
-        usage,
-        finish,
-    })
+        Err(err) => {
+            recorder.record_aggregate_error(&err).await;
+            Err(aggregate_error_response(&err))
+        }
+    }
 }
 
 /// Forward worker tokens as legacy completion SSE chunks.
@@ -305,7 +299,7 @@ fn stream_response(
     token_timeout: Duration,
     // Held by the task until the stream ends: the session stays single-flight
     // for as long as the response body is alive.
-    session_guard: OwnedMutexGuard<()>,
+    session_guard: Option<OwnedMutexGuard<()>>,
 ) -> Response {
     let created = bicycle_protocol::time::now_unix();
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
@@ -327,10 +321,9 @@ fn stream_response(
                     if !text.is_empty() {
                         emitted.push_str(&text);
                         if tx
-                            .send(Ok(sse_json(
-                                &CompletionChunk::text(&id, &model, created, text)
-                                    .with_include_usage(include_usage),
-                            )))
+                            .send(Ok(sse_json(&completion_chunk_text(
+                                &id, &model, created, text,
+                            ))))
                             .await
                             .is_err()
                         {
@@ -346,10 +339,12 @@ fn stream_response(
                             .finish(&emitted, MessageStatus::Complete, "stop", None, None)
                             .await;
                         let _ = tx
-                            .send(Ok(sse_json(
-                                &CompletionChunk::finish(&id, &model, created, OpenAiFinish::Stop)
-                                    .with_include_usage(include_usage),
-                            )))
+                            .send(Ok(sse_json(&completion_chunk_finish(
+                                &id,
+                                &model,
+                                created,
+                                OpenAiFinish::Stop,
+                            ))))
                             .await;
                         break;
                     }
@@ -359,10 +354,9 @@ fn stream_response(
                     if !tail.is_empty() {
                         emitted.push_str(&tail);
                         let _ = tx
-                            .send(Ok(sse_json(
-                                &CompletionChunk::text(&id, &model, created, tail)
-                                    .with_include_usage(include_usage),
-                            )))
+                            .send(Ok(sse_json(&completion_chunk_text(
+                                &id, &model, created, tail,
+                            ))))
                             .await;
                     }
                     finish_chunk(
@@ -373,12 +367,12 @@ fn stream_response(
                         finish,
                         &mut recorder,
                         &emitted,
-                        Some(usage),
+                        Some(usage.clone()),
                     )
                     .await;
                     if include_usage {
                         let _ = tx
-                            .send(Ok(sse_json(&CompletionChunk::usage(
+                            .send(Ok(sse_json(&completion_chunk_usage(
                                 &id, &model, created, usage,
                             ))))
                             .await;
@@ -421,16 +415,12 @@ async fn finish_chunk(
     emitted: &str,
     usage: Option<Usage>,
 ) {
-    let finish_name = match finish {
-        OpenAiFinish::Stop => "stop",
-        OpenAiFinish::Length => "length",
-        _ => "stop",
-    };
+    let finish_name = finish_reason_name(finish);
     recorder
         .finish(emitted, MessageStatus::Complete, finish_name, usage, None)
         .await;
     let _ = tx
-        .send(Ok(sse_json(&CompletionChunk::finish(
+        .send(Ok(sse_json(&completion_chunk_finish(
             id, model, created, finish,
         ))))
         .await;
@@ -447,8 +437,4 @@ async fn fail_chunk(recorder: &mut TurnRecorder, emitted: &str, record_error: &s
             Some(record_error),
         )
         .await;
-}
-
-fn sse_json<T: serde::Serialize>(value: &T) -> Event {
-    Event::default().data(serde_json::to_string(value).expect("completion chunks serialize"))
 }

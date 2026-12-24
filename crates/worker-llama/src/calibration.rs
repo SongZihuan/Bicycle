@@ -36,8 +36,8 @@ pub struct ThreadCalibration {
 struct Measurement {
     threads: i32,
     batch: i32,
-    decode_tps: f64,
-    prefill_tps: f64,
+    pub decode_tps: f64,
+    pub prefill_tps: f64,
 }
 
 impl LlamaEngine {
@@ -266,6 +266,11 @@ fn pick_best(
 
 #[cfg(test)]
 mod tests {
+    use super::Measurement;
+    use super::pick_batch;
+    use super::pick_decode;
+    use super::rate;
+    use super::thread_candidates;
     use super::*;
 
     fn measurement(threads: i32, batch: i32, decode: f64, prefill: f64) -> Measurement {

@@ -6,9 +6,11 @@
 
 pub mod engine;
 pub mod lifecycle;
+pub mod model_admin;
 pub mod runner;
 pub mod session;
+pub mod status;
 pub mod store;
 pub mod switch;
 pub mod sync;
-mod sync_hash;
+pub mod sync_hash;

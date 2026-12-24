@@ -2,16 +2,12 @@
 
 use std::path::PathBuf;
 
-use axum::{
-    Json,
-    extract::{Query, State},
-    http::HeaderMap,
-    response::Response,
-};
+use axum::{Json, extract::State, http::HeaderMap};
+use axum_extra::extract::Query;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    api::{auth::authorize, errors::internal},
+    api::{RouterError, auth::authorize},
     state::AppState,
 };
 
@@ -56,7 +52,7 @@ pub async fn logs(
     State(state): State<AppState>,
     Query(query): Query<LogQuery>,
     headers: HeaderMap,
-) -> Result<Json<LogPage>, Response> {
+) -> Result<Json<LogPage>, RouterError> {
     authorize(&state, &headers)?;
     let config = &state.config.log;
     let empty = LogPage {
@@ -74,8 +70,7 @@ pub async fn logs(
         .limit
         .unwrap_or(LOG_LINES_DEFAULT)
         .clamp(1, LOG_LINES_MAX);
-    let (lines, truncated) = read_log_tail(&path, limit, query.level.as_deref())
-        .map_err(|err| internal(format!("read {}: {err}", path.display())))?;
+    let (lines, truncated) = read_log_tail(&path, limit, query.level.as_deref())?;
     Ok(Json(LogPage {
         file: Some(path.display().to_string()),
         lines,
@@ -170,7 +165,9 @@ fn severity(level: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::newest_log_file;
+    use super::read_log_tail;
+    use std::path::PathBuf;
 
     fn log_dir(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

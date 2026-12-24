@@ -58,6 +58,10 @@ data class RepoModelInfo(
     val downloadState: String,
     val downloadError: String,
     val sources: List<ModelSourceInfo> = emptyList(),
+    val file: String = "",
+    val sha256: String = "",
+    /** Bytes the PC downloader has fetched so far for this model. */
+    val pcReceivedBytes: Long = 0L,
 )
 
 /** Router repository listing plus the error it carried (empty on success). */
@@ -85,6 +89,8 @@ data class WorkerStatus(
     /** Milliseconds until the next automatic reconnect (0 = none). */
     val retryInMs: Long = 0,
     val activeModel: String = "",
+    /** Model currently being switched to in the UI, or empty when idle. */
+    val switchingModel: String = "",
     /** Load parameters resolved by the `:llm` engine (JSON); empty when unloaded. */
     val engineConfig: String = "",
     /** CPU calibration running in this process. */
@@ -179,6 +185,11 @@ object WorkerState {
                 cpuCores = DeviceInfo.cpuCores(),
             )
         }
+    }
+
+    /** Publishes a manual model switch in progress ("" clears it). */
+    fun publishSwitching(modelId: String) {
+        publish { it.copy(switchingModel = modelId) }
     }
 
     /** Publishes the parameters the `:llm` engine resolved for the resident model. */
@@ -282,6 +293,7 @@ object WorkerState {
                 failedAttempts = 0,
                 retryInMs = 0,
                 activeModel = "",
+                switchingModel = "",
                 sync = null,
                 syncFailed = false,
                 repo = null,

@@ -413,7 +413,7 @@ function AppShell() {
           </div>
         )}
 
-        <section className="content" key={tab}>
+        <section className={tab === "chat" ? "content chat-content" : "content"} key={tab}>
           {tab === "overview" && (
             <div className="overview">
               <div className="stat-grid">
@@ -506,7 +506,14 @@ function AppShell() {
           {tab === "models" && <Models models={overview?.models ?? []} onChanged={refresh} />}
 
           {tab === "knowledge" && (
-            <Knowledge models={(overview?.models ?? []).map((model) => model.id)} />
+            <Knowledge
+              models={(overview?.models ?? [])
+                .filter((model) => model.model_type !== "embedding")
+                .map((model) => model.id)}
+              embeddingModels={(overview?.models ?? [])
+                .filter((model) => model.model_type === "embedding")
+                .map((model) => model.id)}
+            />
           )}
 
           {tab === "logs" && <Logs />}

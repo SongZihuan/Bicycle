@@ -15,22 +15,23 @@ use axum::{
 };
 use bicycle_protocol::v1::{ModelWanted, RepoListRequest, WorkerMessage, worker_message};
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::{ModelPull, WorkerLink},
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::{nodes::model_pull::ModelPull, nodes::worker_link::WorkerLink},
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use bicycle_worker_core::{
     engine::MockEngine,
     session::{Session, SessionConfig},
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::Digest as _;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_stream::wrappers::TcpListenerStream;
 use tower::ServiceExt as _;
@@ -58,13 +59,6 @@ async fn wait_for(mut check: impl AsyncFnMut() -> bool) {
     panic!("condition not met within 5s");
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
 /// Write a model file plus a matching manifest into the router repository.
 fn write_model(root: &std::path::Path, id: &str, bytes: &[u8]) {
     let dir = root.join("models").join(id);
@@ -76,7 +70,7 @@ fn write_model(root: &std::path::Path, id: &str, bytes: &[u8]) {
         "quant": "Q4_K_M",
         "file": "mock.gguf",
         "size_bytes": bytes.len(),
-        "sha256": sha256_hex(bytes),
+        "sha256": hex::encode(sha2::Sha256::digest(bytes)),
         "n_ctx_max": 4096,
         "n_ctx_default": 2048,
         "sources": [{ "kind": "local", "url": "unused.gguf" }]
@@ -101,7 +95,7 @@ fn write_pending_model(root: &std::path::Path, id: &str, bytes: &[u8], source: &
         "quant": "Q4_K_M",
         "file": "pulled.gguf",
         "size_bytes": bytes.len(),
-        "sha256": sha256_hex(bytes),
+        "sha256": hex::encode(sha2::Sha256::digest(bytes)),
         "n_ctx_max": 4096,
         "n_ctx_default": 2048,
         "sources": [{
@@ -210,15 +204,9 @@ async fn sync_then_switch_over_the_control_api() {
         workers: connections.clone(),
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
+        kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });
@@ -399,6 +387,7 @@ async fn phone_lists_repo_and_pulls_a_model() {
             downloads: downloads.clone(),
             advertise_host: "127.0.0.1".into(),
             port: config.port,
+            queue: Default::default(),
         });
     let connections = link.connections.clone();
 
@@ -419,15 +408,9 @@ async fn phone_lists_repo_and_pulls_a_model() {
         workers: connections.clone(),
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
+        kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });

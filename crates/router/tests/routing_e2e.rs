@@ -3,11 +3,14 @@
 //! intent rule picks the model that actually runs the request, and the tool
 //! selector can run the first tool before the executor starts.
 
+mod common;
+
+use common::{install_repo_model, install_repo_model_with_type, wait_for};
 use std::{
     collections::VecDeque,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex as StdMutex, atomic::AtomicBool},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -15,20 +18,18 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use bicycle_protocol::{
-    config::LoadConfig,
-    manifest::{ModelManifest, ModelSource, SourceKind},
-};
+use bicycle_protocol::config::LoadConfig;
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig, RoutingConfig, RoutingRule},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::{ConnectionManager, WorkerLink},
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::{ConnectionManager, WorkerLink},
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use bicycle_worker_core::{
     engine::{
@@ -44,6 +45,7 @@ use tower::ServiceExt;
 
 const SLM: &str = "slm-model";
 const BIG: &str = "big-model";
+const EMBED: &str = "embed-model";
 
 fn temp_dir(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -56,52 +58,6 @@ fn temp_dir(name: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-async fn wait_for(mut check: impl AsyncFnMut() -> bool) {
-    for _ in 0..300 {
-        if check().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("condition not met within 3s");
-}
-
-fn install_repo_model(repo_root: &Path, model: &str) {
-    let dir = repo_root.join("models").join(model);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("mock.gguf"), b"GGUF").unwrap();
-    let manifest = ModelManifest {
-        id: model.into(),
-        display_name: model.into(),
-        family: None,
-        params_b: None,
-        quant: None,
-        file: "mock.gguf".into(),
-        size_bytes: 4,
-        sha256: "0".repeat(64),
-        n_ctx_max: 4096,
-        n_ctx_default: None,
-        chat_template: None,
-        mmproj: None,
-        min_ram_mb: None,
-        min_free_disk_mb: None,
-        llama_cpp_min_build: None,
-        license: None,
-        logo: None,
-        sources: vec![ModelSource {
-            kind: SourceKind::Local,
-            url: "local".into(),
-            priority: 0,
-        }],
-    };
-    manifest.validate().unwrap();
-    std::fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_string(&manifest).unwrap(),
-    )
-    .unwrap();
 }
 
 /// Engine that replays one scripted reply per generation, delegating loads
@@ -190,6 +146,11 @@ async fn fixture(name: &str, engine: Box<dyn Engine>, routing: RoutingConfig) ->
     let repo_root = dir.join("repo");
     install_repo_model(&repo_root, SLM);
     install_repo_model(&repo_root, BIG);
+    install_repo_model_with_type(
+        &repo_root,
+        EMBED,
+        bicycle_protocol::manifest::ModelType::Embedding,
+    );
 
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
     let control_token = pairing.identity().token.clone();
@@ -213,7 +174,7 @@ async fn fixture(name: &str, engine: Box<dyn Engine>, routing: RoutingConfig) ->
 
     let mut session_config = SessionConfig::new(format!("http://{addr}"), "phone-1", "", "Pixel");
     session_config.pairing_secret = pairing_secret;
-    session_config.installed_models = vec![SLM.into(), BIG.into()];
+    session_config.installed_models = vec![SLM.into(), BIG.into(), EMBED.into()];
     let session = Session::new(session_config, engine);
     let _worker = tokio::spawn(session.run());
 
@@ -245,17 +206,11 @@ async fn fixture(name: &str, engine: Box<dyn Engine>, routing: RoutingConfig) ->
         workers: connections,
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
         runtimes: Default::default(),
         downloads,
-        kb: Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        kb: Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
     });
     Fixture {
         app,
@@ -425,7 +380,7 @@ async fn kb_query_also_routes() {
         "POST",
         "/control/kb/collections",
         Some(token),
-        Some(json!({ "name": "手册", "embedding_model": SLM })),
+        Some(json!({ "name": "手册", "embedding_model": EMBED })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{collection}");
@@ -458,53 +413,7 @@ async fn kb_query_also_routes() {
 }
 
 #[tokio::test]
-async fn slm_selects_the_first_tool_then_the_executor_answers() {
-    let (engine, prompts) = ScriptedEngine::new(&[
-        // 1. intent classifier
-        "tool_use",
-        // 2. tool selector
-        r#"{"action":"tool","name":"read_file","arguments":{"path":"notes.txt"}}"#,
-        // 3. executor, now with the tool result in context
-        "notes.txt 里写着年假 10 天。",
-    ]);
-    let Fixture { app, dir, .. } = fixture("cascade", Box::new(engine), routing_config(SLM)).await;
-    std::fs::create_dir_all(dir.join("workspace")).unwrap();
-    std::fs::write(dir.join("workspace").join("notes.txt"), "年假 10 天").unwrap();
-
-    let (status, response) = call(
-        &app,
-        "POST",
-        "/v1/chat/completions",
-        Some("test-key"),
-        Some(json!({
-            "model": "auto",
-            "messages": [{ "role": "user", "content": "帮我读 notes.txt 然后总结" }],
-            "tools": read_file_tool(),
-            "auto_execute_tools": true,
-            "max_tokens": 64
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(
-        response["choices"][0]["message"]["content"],
-        "notes.txt 里写着年假 10 天。"
-    );
-
-    let prompts = prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 3, "{prompts:?}");
-    // The executor's prompt already contains the SLM's tool result.
-    assert!(
-        prompts[2].contains("【工具结果：read_file】"),
-        "{}",
-        prompts[2]
-    );
-    assert!(prompts[2].contains("年假 10 天"), "{}", prompts[2]);
-    std::fs::remove_dir_all(dir).ok();
-}
-
-#[tokio::test]
-async fn no_tool_selector_means_the_executor_decides() {
+async fn auto_execute_flag_does_not_add_a_model_call() {
     let (engine, prompts) = ScriptedEngine::new(&["plain answer"]);
     let Fixture { app, dir, .. } = fixture(
         "no-cascade",
@@ -534,5 +443,99 @@ async fn no_tool_selector_means_the_executor_decides() {
     assert_eq!(response["choices"][0]["message"]["content"], "plain answer");
     // No classifier model and no selector: one executor generation only.
     assert_eq!(prompts.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn auto_model_routes_anthropic_and_responses_surfaces() {
+    let Fixture { app, dir, .. } = fixture(
+        "multi-surface",
+        Box::new(MockEngine::new(["plain answer"])),
+        routing_config("ghost-model"),
+    )
+    .await;
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/messages",
+        Some("test-key"),
+        Some(json!({
+            "model": "auto",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "你好"}],
+            "temperature": 0.2,
+            "top_k": 15
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model"], SLM);
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/messages",
+        Some("test-key"),
+        Some(json!({
+            "model": "auto",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "cargo test 报错怎么修"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model"], BIG);
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/responses",
+        Some("test-key"),
+        Some(json!({
+            "model": "auto",
+            "input": "你好"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model"], SLM);
+
+    // Routing disabled -> 400 routing_failed on both surfaces.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/v1/messages/count_tokens",
+        Some("test-key"),
+        Some(json!({"model": SLM, "messages": [{"role": "user", "content": "你好世界"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn anthropic_auto_rejected_when_routing_disabled() {
+    let Fixture { app, dir, .. } = fixture(
+        "disabled-messages",
+        Box::new(MockEngine::new(["plain answer"])),
+        RoutingConfig::default(),
+    )
+    .await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/messages",
+        Some("test-key"),
+        Some(json!({
+            "model": "auto",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "你好"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
     std::fs::remove_dir_all(dir).ok();
 }

@@ -80,7 +80,7 @@
 | W1 | **worker 主动拨号，router 是服务端** | 二维码/Token/注册表都在 PC；手机处于 NAT 与休眠下不适合监听入站 |
 | W2 | **单条双向流 `Connect` 多路复用所有请求** | router 需要主动下发，worker 需要主动上报；重连只需一次握手 |
 | W3 | tonic gRPC over HTTP/2 + rustls TLS；UI 侧继续 axum + SSE | 二进制流式、强类型、与现有 axum 共存 |
-| W4 | **router 生成 `request_id`**（128-bit 随机 hex），所有帧携带 | 幂等、取消、去重、日志关联 |
+| W4 | **router 生成 `request_id`**（UUID v4 字符串），所有帧携带 | 幂等、取消、去重、日志关联 |
 | W5 | **分词与聊天模板在 worker** | tokenizer 在 GGUF 内；router 不引入 tokenizer 依赖 |
 | W6 | **router 持久化会话历史（SQLite），worker 只持有临时 KV** | 手机随时可能被杀；KV 只是缓存 |
 | W7 | **模型文件走独立 HTTPS Range 下载** | 断点续传复用现有文件服务，不把 GB 级数据塞进控制流 |
@@ -241,10 +241,16 @@ router                                    worker
 - 配额不足且无可淘汰模型 → `RequestError{out_of_memory}`（或新增 `disk_full`）；
 - 淘汰列表随 `SyncProgress.evicted_models` 上报；
 - 手机可以主动 `RepoListRequest` 获取 router 仓库清单（`RepoModels`：大小、量化、PC 是否已下载、手机是否已安装、PC 下载状态、manifest 来源 `sources`）；
-- 手机可以主动 `ModelWanted{model_id}` 请求同步，router 决定是否下发 `SyncRequest`：
-  - PC 已有文件：立即下发；
-  - PC 没有文件：先启动 PC 端下载，完成后自动下发（等待上限 1 小时）；
-  - 结果（含错误）通过 `RepoModels` 回推给手机。
+- 手机可以主动 `ModelWanted{model_id}` 请求同步，router 决定是否下发 `SyncRequest`（后台任务处理，不阻塞会话读循环）：
+  - 同一 `(device_id, model_id)` 的并发/重复 `ModelWanted` 会合并（只保留一个在途拉取）；
+  - PC 已有文件（大小与 manifest 一致）：立即下发 `SyncRequest`；
+  - PC 没有文件：先启动 PC 端下载，按可达源延迟探测排序选择源，完成后自动下发（等待上限 1 小时，每 2 秒推送一次带 `pc_received_bytes` 的 `RepoModels` 供手机显示 PC 进度）；
+  - 同一台手机的多路 PC 下载完成后按设备串行下发 `SyncRequest`（手机一次只跑一个同步）；router 主动推送同样走 `SyncRequest` 单槽位；
+  - `SyncRequest` 的 `download_url` 优先取本机到该手机路由可达网卡地址（通常为 Wi-Fi IP），其次才是 `advertise_host`；`port 8443` 为 HTTP 文件服务（非 TLS）；
+  - 同一手机已有模型在同步时再次收到 `SyncRequest`，手机回推 `SyncProgress{phase: failed}` 说明原因（同时上报本地 `ProgressSink`），无 model store 时同样回推 `failed`；
+  - PC 下载失败/超时、下发 `SyncRequest` 失败或完成结果（含错误）通过 `RepoModels.error` 回推给手机；传输进度与终态 `SyncProgress` 也会同时回调本地 `ProgressSink`；
+  - 手机断线/会话结束时会取消并短暂等待在途 `run_sync` 落盘收尾（避免孤儿子任务继续写 `.part`）；手机重连/重启打开 `ModelStore` 时把残留的 `Syncing` 记录重置为 `Failed` 并按磁盘真实 `.part` 字节刷新 `partial_bytes`，`SyncProgress` 同一 `.part` 同时只允许一个写任务，`run_sync` 校验最终文件大小与 `.verified` 标记不符时重下；
+  - `SyncProgress` 全部阶段（含 `done`/`failed`）同时发送给会话 `WorkerMessage` 与本地 `ProgressSink`。
 
 ### 6.3 加载 / 卸载 / 切换
 
@@ -267,7 +273,7 @@ DRAINING ──► UNLOADING ──► LOADING ──► WARMUP ──► READY
 - 切换成功：旧会话 KV 全部标记 stale，下次请求重新 prefill；
 - 进程被杀后重启：读 `state.json`，active 模型标记为未加载，等待 router 重新下发；
 - 每次 `Load` / `Switch` 成功后，手机把该模型记为默认模型（`state.json` 的 `active_model`，同时受 LRU 保护不被淘汰），并在下次 `Hello.caps.default_model` 上报给 router；router 存入设备注册表并展示在 PC 控制台。App 内显式设置的默认模型优先于 `state.json`。
-
+- 每次连接/重连握手（`Hello.caps.default_sampling`）设备主动上报默认采样参数（`temperature/top_p/top_k/repeat_penalty/max_tokens/seed`，`seed=0` 表示随机）。router 按连接保存这些默认值，在 `/control/overview` 的 `workers[].default_sampling` 中暴露给 PC 控制台；控制台会话（`/control/sessions/{id}/messages`）派发时，对未显式填写的采样字段按最终选中的目标设备上报值补齐（设备未上报时回落到路由端配置默认值）。
 ### 6.4 生成
 
 ```
@@ -483,7 +489,7 @@ crates/worker-core/src/
 
 ```
  axum HTTP (:8443)
-   ├── /v1/models            → ModelRepository
+   ├── /v1/models            → ConnectionManager(active_model) + ModelRepository
    ├── /v1/chat/completions  → SessionStore + Scheduler + ConnectionManager
    ├── /models/{id}/{file}   → ModelRepository（Range + device token）
    └── /control/*                → SSE 事件
@@ -526,7 +532,7 @@ struct PendingRequest {
 
 | 端点 | 行为 |
 |---|---|
-| `GET /v1/models` | 仓库模型 + 可选 worker 状态 |
+| `GET /v1/models` | 在线设备已加载的模型（来自 `DeviceStatus.active_model`）；`?all=true` 返回全仓库 |
 | `POST /v1/chat/completions` | 会话 → 调度 → Generate → SSE 或聚合 JSON |
 | `POST /v1/completions`（可选） | 同上，单 prompt |
 
@@ -817,6 +823,9 @@ message Capabilities {
   // workers that cannot serve them; the router fails embedding requests
   // before dispatch.
   bool supports_embeddings = 14;
+  // Device-reported default sampling parameters, sent proactively in Hello
+  // on every (re)connect so the router and console can use them for unset fields.
+  SamplingParams default_sampling = 15;
 }
 
 // ---------------------------------------------------------------------------
@@ -947,6 +956,9 @@ message RepoModel {
   string download_state = 9; // PC downloader: queued|downloading|verifying|done|failed|cancelled
   string download_error = 10;
   repeated ModelSource sources = 11; // sorted by priority
+  string file = 12;
+  string sha256 = 13;
+  uint64 pc_received_bytes = 14;
 }
 
 // Router reply to RepoListRequest (and a refresh after ModelWanted).

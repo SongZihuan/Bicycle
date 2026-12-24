@@ -12,7 +12,10 @@ use axum::{
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use crate::{control::api_keys::SCOPE_FILES, control::pairing::constant_time_eq, state::AppState};
+use crate::{
+    control::access::api_keys::SCOPE_FILES, control::access::pairing::constant_time_eq,
+    state::AppState,
+};
 
 /// Read buffer for streamed model files: large enough to keep a phone's
 /// download saturated without holding a whole model in memory.
@@ -70,7 +73,15 @@ async fn list_repo_models(State(state): State<AppState>, headers: HeaderMap) -> 
     if !authorized(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    Json(serde_json::json!({ "models": state.repo.entries() })).into_response()
+    let mut entries = state.repo.entries();
+    for entry in &mut entries {
+        if let Some(job) = state.downloads.get(&entry.manifest.id) {
+            entry.download_state = job.state.as_str().to_owned();
+            entry.download_error = job.error.unwrap_or_default();
+            entry.pc_received_bytes = job.received_bytes;
+        }
+    }
+    Json(serde_json::json!({ "models": entries })).into_response()
 }
 
 /// Serve a model's local logo image (a `logo` that is a file name).
@@ -93,7 +104,7 @@ async fn serve_model_logo(State(state): State<AppState>, Path(id): Path<String>)
                     bytes,
                 )
                     .into_response(),
-                Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+                Err(err) => internal_text(err),
             };
         }
         Ok(None) => {}
@@ -151,7 +162,7 @@ async fn serve_model_file(
                 | crate::control::models::repo::RepoError::FileMismatch { .. } => {
                     StatusCode::NOT_FOUND
                 }
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
+                _ => return internal_text(err),
             };
             return (status, err.to_string()).into_response();
         }
@@ -159,11 +170,11 @@ async fn serve_model_file(
 
     let mut file = match tokio::fs::File::open(&path).await {
         Ok(file) => file,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => return internal_text(err),
     };
     let len = match file.metadata().await {
         Ok(meta) => meta.len(),
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => return internal_text(err),
     };
 
     let Some(range_header) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
@@ -173,7 +184,7 @@ async fn serve_model_file(
     match parse_range(range_header, len) {
         Ok(range) => {
             if let Err(err) = file.seek(std::io::SeekFrom::Start(range.start)).await {
-                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+                return internal_text(err);
             }
             let body = Body::from_stream(ReaderStream::with_capacity(
                 file.take(range.len()),
@@ -200,6 +211,12 @@ async fn serve_model_file(
     }
 }
 
+/// Log the underlying I/O error server-side and return a generic 500 body.
+fn internal_text(err: impl std::fmt::Display) -> Response {
+    tracing::error!(%err, "public file/logo request failed");
+    (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+}
+
 fn stream_full(file: tokio::fs::File, len: u64) -> Response {
     Response::builder()
         .status(StatusCode::OK)
@@ -223,6 +240,10 @@ pub struct ByteRange {
 impl ByteRange {
     pub const fn len(&self) -> u64 {
         self.end - self.start + 1
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

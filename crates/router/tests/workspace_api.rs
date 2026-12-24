@@ -2,7 +2,7 @@
 //! sandbox escape rejection.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -13,15 +13,16 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use bicycle_router::{
+    api::build_router,
     config::{AgentConfig, RepoConfig, RouterConfig},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::WorkerLink,
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::WorkerLink,
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
@@ -79,24 +80,21 @@ async fn call_with_body(
     (status, value)
 }
 
-#[tokio::test]
-async fn workspace_files_are_listed_and_read_inside_the_sandbox() {
-    let dir = temp_dir("api");
-    let external = temp_dir("external");
+async fn build_test_app(dir: &Path, workspace_roots: Vec<PathBuf>) -> (Router, String) {
     let config = RouterConfig {
-        data_dir: dir.clone(),
+        data_dir: dir.to_path_buf(),
         repo: RepoConfig {
             path: dir.join("repo"),
             max_size_gb: 1,
             local_dirs: Vec::new(),
         },
         agent: AgentConfig {
-            workspace_roots: vec![external.clone()],
-            ..AgentConfig::default()
+            workspace_roots,
+            ..Default::default()
         },
         ..RouterConfig::default()
     };
-    let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
+    let pairing = Arc::new(PairingManager::load_or_create(dir, "Test-PC").unwrap());
     let token = pairing.identity().token.clone();
     let registry = Arc::new(std::sync::Mutex::new(
         DeviceRegistry::load(dir.join("devices.json")).unwrap(),
@@ -112,18 +110,20 @@ async fn workspace_files_are_listed_and_read_inside_the_sandbox() {
         workers: link.connections,
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
-        sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        mcp: Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
+        sessions: Arc::new(SessionStore::open(dir.join("sessions.db")).await.unwrap()),
         runtimes: Default::default(),
         downloads,
-        kb: Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        kb: Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
     });
+    (app, token)
+}
+
+#[tokio::test]
+async fn workspace_files_are_listed_and_read_inside_the_sandbox() {
+    let dir = temp_dir("api");
+    let external = temp_dir("external");
+    let (app, token) = build_test_app(&dir, vec![external.clone()]).await;
 
     std::fs::create_dir_all(dir.join("workspace/docs")).unwrap();
     std::fs::write(dir.join("workspace/notes.txt"), "年假 10 天").unwrap();
@@ -236,4 +236,130 @@ async fn workspace_files_are_listed_and_read_inside_the_sandbox() {
 
     std::fs::remove_dir_all(dir).ok();
     std::fs::remove_dir_all(external).ok();
+}
+
+#[tokio::test]
+async fn workspace_roots_can_be_added_at_runtime_for_sessions() {
+    let dir = temp_dir("add-root");
+    let picked = temp_dir("picked");
+    let outside = temp_dir("outside");
+    std::fs::create_dir_all(picked.join("src")).unwrap();
+    std::fs::write(picked.join("main.rs"), "fn main() {}").unwrap();
+
+    let (app, token) = build_test_app(&dir, Vec::new()).await;
+
+    let (status, _) = call_with_body(
+        &app,
+        "POST",
+        "/control/workspace/roots",
+        None,
+        Some(serde_json::json!({ "path": picked })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    for bad in ["relative/dir", dir.join("missing").to_str().unwrap(), "/"] {
+        let (status, _) = call_with_body(
+            &app,
+            "POST",
+            "/control/workspace/roots",
+            Some(&token),
+            Some(serde_json::json!({ "path": bad })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let canonical = picked
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    for _ in 0..2 {
+        let (status, added) = call_with_body(
+            &app,
+            "POST",
+            "/control/workspace/roots",
+            Some(&token),
+            Some(serde_json::json!({ "path": picked })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+        assert_eq!(added["root"], canonical);
+        let entries: Vec<&Value> = added["directories"].as_array().unwrap().iter().collect();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|dir| dir["value"] == canonical)
+                .count(),
+            1,
+            "repeated adds are idempotent"
+        );
+    }
+
+    let (status, dirs) = call(&app, "GET", "/control/workspace/dirs", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        dirs["directories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|dir| { dir["value"] == canonical && dir["group"] == "外部目录" })
+    );
+
+    // Browsing and session selection work for the added root and its subdirectories.
+    let (status, listing) = call(
+        &app,
+        "GET",
+        &format!("/control/workspace?root={canonical}"),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    assert_eq!(listing["files"][0]["path"], "main.rs");
+
+    let (status, session) = call_with_body(
+        &app,
+        "POST",
+        "/control/sessions",
+        Some(&token),
+        Some(serde_json::json!({ "model_id": "m1", "workspace": canonical })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{session}");
+    assert_eq!(session["workspace"], canonical);
+    let id = session["id"].as_str().unwrap();
+
+    let sub = format!("{canonical}/src");
+    let (status, updated) = call_with_body(
+        &app,
+        "PATCH",
+        &format!("/control/sessions/{id}"),
+        Some(&token),
+        Some(serde_json::json!({ "workspace": sub })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["workspace"], sub);
+
+    let (status, _) = call_with_body(
+        &app,
+        "PATCH",
+        &format!("/control/sessions/{id}"),
+        Some(&token),
+        Some(serde_json::json!({ "workspace": outside })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Added roots survive reopening the database (app restart).
+    let reopened = SessionStore::open(dir.join("sessions.db")).await.unwrap();
+    assert_eq!(
+        reopened.list_workspace_roots().await.unwrap(),
+        vec![picked.canonicalize().unwrap()]
+    );
+
+    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(picked).ok();
+    std::fs::remove_dir_all(outside).ok();
 }

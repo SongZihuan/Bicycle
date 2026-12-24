@@ -15,7 +15,7 @@ const STATUS: Record<Status, { label: string; tone: string }> = {
 
 const ENDPOINTS: { method: string; path: string; desc: string }[] = [
   { method: "GET", path: "/v1/models", desc: "模型列表" },
-  { method: "GET", path: "/v1/models/{model_id}", desc: "单个模型；不存在返回 model_not_found" },
+  { method: "GET", path: "/v1/models/{model_id}", desc: "单个模型（仅已加载模型）；未加载或不存在返回 model_not_found" },
   { method: "POST", path: "/v1/chat/completions", desc: "对话补全，支持 SSE 流式" },
   { method: "GET", path: "/v1/conversations", desc: "会话列表（limit、after、order、q）" },
   { method: "POST", path: "/v1/conversations", desc: "创建会话（可带 metadata、items、model）" },

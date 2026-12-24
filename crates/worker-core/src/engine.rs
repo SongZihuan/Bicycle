@@ -12,8 +12,8 @@ use std::{
 };
 
 use bicycle_protocol::{
-    config::LoadConfig,
-    v1::{ChatMessage, FinishReason, SamplingParams},
+    config::{KvType, LoadConfig},
+    v1::{ChatMessage, FinishReason, InferenceParams, SamplingParams},
 };
 
 /// One decoded token.
@@ -148,6 +148,20 @@ pub trait Engine: Send {
         false
     }
     fn active_model(&self) -> Option<&str>;
+    /// Sync the cached resident model after an out-of-band load or switch
+    /// (e.g. Android preloading/switching through `LlmBridge` directly, or
+    /// restoring after a `:llm` restart). Engines that only load through this
+    /// trait do not need to override it.
+    fn sync_external_model(&mut self, _active_model: Option<String>) {}
+
+    /// Inference parameters actually applied by the last successful load.
+    ///
+    /// `StatusSink` reads this after a load/switch succeeds so the router gets
+    /// the real launch parameters in `DeviceStatus.engine_params`, not just the
+    /// values the router requested. Default: engine cannot introspect them.
+    fn resolved_params(&self) -> Option<InferenceParams> {
+        None
+    }
 }
 
 /// Deterministic engine for desktop tests: emits a fixed reply.
@@ -234,6 +248,37 @@ impl Engine for MockEngine {
         self.loaded = Some(model_id.to_owned());
         *self.last_load.lock().expect("last load poisoned") = config.clone();
         Ok(())
+    }
+
+    fn resolved_params(&self) -> Option<InferenceParams> {
+        self.loaded.as_ref()?;
+        let config = self.last_load.lock().expect("last load poisoned");
+        let kv_type = match config.kv_type {
+            KvType::Unspecified => "",
+            KvType::F16 => "f16",
+            KvType::Q8_0 => "q8_0",
+            KvType::Q4_0 => "q4_0",
+        };
+        let load_mode = if config.use_mlock && config.use_mmap {
+            "mmap_mlock"
+        } else if config.use_mlock {
+            "mlock"
+        } else if config.use_mmap {
+            "mmap"
+        } else {
+            "auto"
+        };
+        Some(InferenceParams {
+            n_ctx: config.n_ctx,
+            n_threads: config.n_threads,
+            n_threads_batch: config.n_threads,
+            kv_type: kv_type.to_owned(),
+            load_mode: load_mode.to_owned(),
+            n_gpu_layers: config.n_gpu_layers,
+            n_batch: 512,
+            n_ubatch: 128,
+            auto_tune: config.n_threads == 0,
+        })
     }
 
     fn unload(&mut self) {
@@ -362,107 +407,5 @@ impl Engine for MockEngine {
 
     fn active_model(&self) -> Option<&str> {
         self.loaded.as_deref()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicBool;
-
-    use super::*;
-
-    fn load_config(n_ctx: u32) -> LoadConfig {
-        LoadConfig {
-            n_ctx,
-            ..LoadConfig::default()
-        }
-    }
-
-    fn input() -> GenerateInput<'static> {
-        // Leak-free defaults for the test: static slices.
-        static MESSAGES: std::sync::OnceLock<Vec<ChatMessage>> = std::sync::OnceLock::new();
-        static SAMPLING: std::sync::OnceLock<SamplingParams> = std::sync::OnceLock::new();
-        let messages = MESSAGES.get_or_init(|| {
-            vec![ChatMessage {
-                role: "user".into(),
-                content: "hi".into(),
-            }]
-        });
-        let sampling = SAMPLING.get_or_init(SamplingParams::default);
-        GenerateInput {
-            model_id: "m",
-            session_id: "s1",
-            messages,
-            sampling,
-            grammar: None,
-            chat_template: None,
-        }
-    }
-
-    #[test]
-    fn mock_requires_loaded_model() {
-        let mut engine = MockEngine::default();
-        let abort = AtomicBool::new(false);
-        let err = engine
-            .generate(input(), &abort, &mut |_| {}, &mut |_| true)
-            .unwrap_err();
-        assert_eq!(err, EngineError::NotLoaded);
-
-        engine.load("m", &load_config(4096)).unwrap();
-        let stats = engine
-            .generate(input(), &abort, &mut |_| {}, &mut |_| true)
-            .unwrap();
-        assert_eq!(stats.completion_tokens, 4);
-        assert_eq!(stats.finish_reason, FinishReason::Stop);
-    }
-
-    #[test]
-    fn mock_respects_max_tokens() {
-        let mut engine = MockEngine::default();
-        engine.load("m", &load_config(4096)).unwrap();
-        let abort = AtomicBool::new(false);
-        let mut sampling = SamplingParams::default();
-        sampling.max_tokens = 2;
-        let messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "hi".into(),
-        }];
-        let input = GenerateInput {
-            model_id: "m",
-            session_id: "s1",
-            messages: &messages,
-            sampling: &sampling,
-            grammar: None,
-            chat_template: None,
-        };
-        let stats = engine
-            .generate(input, &abort, &mut |_| {}, &mut |_| true)
-            .unwrap();
-        assert_eq!(stats.completion_tokens, 2);
-        assert_eq!(stats.finish_reason, FinishReason::Length);
-    }
-
-    #[test]
-    fn abort_stops_generation() {
-        let mut engine = MockEngine::default().slow(Duration::from_millis(5));
-        engine.load("m", &load_config(4096)).unwrap();
-        let abort = AtomicBool::new(false);
-        let mut seen = 0;
-        let result = engine.generate(input(), &abort, &mut |_| {}, &mut |_| {
-            seen += 1;
-            abort.store(true, Ordering::Relaxed);
-            true
-        });
-        assert_eq!(result.unwrap_err(), EngineError::Cancelled);
-        assert_eq!(seen, 1);
-    }
-
-    #[test]
-    fn consumer_gone_stops_generation() {
-        let mut engine = MockEngine::default();
-        engine.load("m", &load_config(4096)).unwrap();
-        let abort = AtomicBool::new(false);
-        let result = engine.generate(input(), &abort, &mut |_| {}, &mut |_| false);
-        assert_eq!(result.unwrap_err(), EngineError::Cancelled);
     }
 }

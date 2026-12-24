@@ -12,10 +12,10 @@ use bicycle_protocol::v1::{
     router_message, worker_message,
 };
 use bicycle_router::{
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::scheduler::Scheduler,
-    control::worker_link::{ConnectionManager, RequestKind, WorkerLink},
+    control::access::pairing::PairingManager,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::{ConnectionManager, RequestKind, WorkerLink},
 };
 use bicycle_worker_core::{
     engine::MockEngine,
@@ -45,7 +45,9 @@ async fn wait_for(mut check: impl AsyncFnMut() -> bool) {
     panic!("condition not met within 3s");
 }
 
-async fn recv(generation: &mut bicycle_router::control::worker_link::Generation) -> WorkerMessage {
+async fn recv(
+    generation: &mut bicycle_router::control::nodes::worker_link::Generation,
+) -> WorkerMessage {
     tokio::time::timeout(Duration::from_secs(3), generation.next())
         .await
         .expect("worker frame timeout")

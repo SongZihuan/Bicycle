@@ -13,19 +13,110 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use bicycle_router::{
+    api::build_router,
     config::{RepoConfig, RouterConfig},
-    control::downloader::DownloadManager,
-    control::pairing::PairingManager,
-    control::registry::DeviceRegistry,
-    control::repo::ModelRepository,
-    control::scheduler::Scheduler,
-    control::worker_link::ConnectionManager,
+    control::access::pairing::PairingManager,
+    control::models::downloader::DownloadManager,
+    control::models::repo::ModelRepository,
+    control::nodes::registry::DeviceRegistry,
+    control::nodes::scheduler::Scheduler,
+    control::nodes::worker_link::ConnectionManager,
     conversations::store::SessionStore,
-    http::{AppState, build_router},
+    state::AppState,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
+
+#[tokio::test]
+async fn v1_models_report_and_filter_by_model_type() {
+    let dir = temp_dir("model-type-list");
+    let config = RouterConfig {
+        bind: "127.0.0.1".into(),
+        data_dir: dir.clone(),
+        repo: RepoConfig {
+            path: dir.join("repo"),
+            max_size_gb: 1,
+            local_dirs: Vec::new(),
+        },
+        ..RouterConfig::default()
+    };
+    // Legacy manifest without `model_type` defaults to chat.
+    write_model(&config.repo.path, "legacy-chat", &dir.join("chat.gguf"));
+    write_model(&config.repo.path, "embed-1", &dir.join("embed.gguf"));
+    let embed_manifest = config.repo.path.join("models/embed-1/manifest.json");
+    let mut embed_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&embed_manifest).unwrap()).unwrap();
+    embed_json["model_type"] = json!("embedding");
+    std::fs::write(
+        &embed_manifest,
+        serde_json::to_string_pretty(&embed_json).unwrap(),
+    )
+    .unwrap();
+
+    let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
+    let repo = Arc::new(ModelRepository::open(config.repo.path.clone()).unwrap());
+    let downloads = DownloadManager::new(repo.clone(), config.repo.max_size_gb).unwrap();
+    let app = build_router(AppState {
+        config: Arc::new(config),
+        repo,
+        registry: Arc::new(Mutex::new(
+            DeviceRegistry::load(dir.join("devices.json")).unwrap(),
+        )),
+        workers: ConnectionManager::new(),
+        scheduler: Arc::new(tokio::sync::Mutex::new(Scheduler::default())),
+        pairing,
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
+        sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
+        kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
+        runtimes: Default::default(),
+        downloads,
+    });
+
+    let (_, all) = call(&app, "GET", "/v1/models?all=true", None, None).await;
+    let items = all["data"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{all}");
+    let type_of = |id: &str| {
+        items
+            .iter()
+            .find(|m| m["id"] == id)
+            .map(|m| m["model_type"].as_str().unwrap().to_owned())
+            .unwrap_or_default()
+    };
+    assert_eq!(type_of("legacy-chat"), "chat");
+    assert_eq!(type_of("embed-1"), "embedding");
+
+    let (_, embeds) = call(
+        &app,
+        "GET",
+        "/v1/models?all=true&model_type=embedding",
+        None,
+        None,
+    )
+    .await;
+    let embed_items = embeds["data"].as_array().unwrap();
+    assert_eq!(embed_items.len(), 1, "{embeds}");
+    assert_eq!(embed_items[0]["id"], "embed-1");
+    assert_eq!(embed_items[0]["model_type"], "embedding");
+
+    let (_, chats) = call(
+        &app,
+        "GET",
+        "/v1/models?all=true&model_type=chat",
+        None,
+        None,
+    )
+    .await;
+    let chat_items = chats["data"].as_array().unwrap();
+    assert_eq!(chat_items.len(), 1, "{chats}");
+    assert_eq!(chat_items[0]["id"], "legacy-chat");
+
+    let (status, one) = call(&app, "GET", "/v1/models/embed-1?all=true", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["model_type"], "embedding");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
 fn temp_dir(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -40,13 +131,6 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
 /// Install a manifest with a local source and return the source bytes.
 fn write_model(root: &Path, id: &str, source: &Path) -> Vec<u8> {
     let bytes: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
@@ -58,7 +142,7 @@ fn write_model(root: &Path, id: &str, source: &Path) -> Vec<u8> {
         "display_name": "Mock Model",
         "file": "mock.gguf",
         "size_bytes": bytes.len(),
-        "sha256": sha256_hex(&bytes),
+        "sha256": hex::encode(Sha256::digest(&bytes)),
         "n_ctx_max": 4096,
         "sources": [{ "kind": "local", "url": source.display().to_string() }]
     });
@@ -133,15 +217,9 @@ async fn download_lifecycle_over_the_control_api() {
         workers: ConnectionManager::new(),
         scheduler: Arc::new(tokio::sync::Mutex::new(Scheduler::default())),
         pairing,
-        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::access::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
-        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
-        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
-        audit: std::sync::Arc::new(
-            bicycle_router::agent::audit::AuditLog::open_in_memory()
-                .await
-                .unwrap(),
-        ),
+        kb: std::sync::Arc::new(bicycle_kb::KbStore::open_in_memory().await.unwrap()),
         runtimes: Default::default(),
         downloads,
     });

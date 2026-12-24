@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use bicycle_protocol::{pairing::PairingPayload, version::PROTOCOL_VERSION};
+use bicycle_protocol::{pairing::PairingPayload, time::now_unix, version::PROTOCOL_VERSION};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
@@ -337,16 +337,7 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::rng().fill_bytes(&mut buf);
-    let mut out = String::with_capacity(bytes * 2);
-    for byte in buf {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-pub fn now_unix() -> u64 {
-    bicycle_protocol::time::now_unix()
+    hex::encode(&buf)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -367,9 +358,11 @@ pub enum PairingError {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use super::*;
+    use bicycle_protocol::time::now_unix;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()

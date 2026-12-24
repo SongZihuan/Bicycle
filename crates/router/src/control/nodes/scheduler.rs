@@ -147,9 +147,9 @@ pub struct RouteDecision {
 /// Worker pool plus per-session placement memory.
 #[derive(Debug, Default)]
 pub struct Scheduler {
-    workers: BTreeMap<String, WorkerInfo>,
+    pub workers: BTreeMap<String, WorkerInfo>,
     /// session_id -> device_id
-    affinity: BTreeMap<String, String>,
+    pub affinity: BTreeMap<String, String>,
 }
 
 impl Scheduler {

@@ -108,7 +108,7 @@ Bicycle 是一个局域网内自托管的推理系统：
 
 | 组件 | 要求 |
 |---|---|
-| PC | Windows / Linux / macOS，Rust 1.85+ |
+| PC | Windows / Linux / macOS，Rust 1.94.1+ |
 | 前端 | Node.js 20+（推荐 nvm 管理） |
 | Android | JDK 17+、Android SDK 36、NDK（交叉编译 Rust 时需要） |
 
@@ -233,7 +233,7 @@ curl http://127.0.0.1:8443/v1/models \
   -H "Authorization: Bearer sk-bicycle-..."
 ```
 
-只列出在线设备已部署的模型；`?all=true` 返回整个仓库，`?downloaded=true` 只保留 PC 已有权重的模型。
+只列出在线设备已加载（在内存中运行）的模型，设备端未加载的模型不会出现在这里；`?all=true` 返回整个仓库，`?downloaded=true` 只保留 PC 已有权重的模型。
 
 ### 对话补全
 
@@ -329,15 +329,16 @@ curl http://127.0.0.1:8443/v1/conversations/<conversation_id>/items \
 bicycle/
 ├── crates/
 │   ├── protocol/          # protobuf、OpenAI/Anthropic wire 类型、TLS 与配对协议
+│   ├── llm/               # 独立 LLM/agent core（lib）+ bicycle-llm（bin）
+│   ├── kb/                # 独立知识库 core（分块、SQLite 向量/BM25 混合检索、带引用 RAG 编排）
 │   ├── router/            # PC 端（bicycle-router）：领域服务 + HTTP 适配层
 │   │   └── src/
 │   │       ├── state.rs   # 共享 AppState（HTTP 组合根注入，提供各领域 Context）
 │   │       ├── server.rs  # 组合根：装配各服务并启动监听
-│   │       ├── control/   # 控制面领域：access/（配对、API Key）、models/（仓库、下载）、nodes/（发现、注册、worker_link、调度）
+│   │       ├── control/   # 控制面领域：access/（配对、API Key）、agents/（Agent 档案）、models/（仓库、下载）、nodes/（发现、注册、worker_link、调度）
 │   │       ├── inference/ # 推理领域：InferenceContext、放置与流式 pump（chat.rs）、embeddings.rs、SLM 路由、GBNF、tools.rs
 │   │       ├── conversations/ # 会话领域：store.rs（SQLite）+ service.rs（ConversationContext、轮次编排）
-│   │       ├── kb/        # 知识库领域：store.rs（向量/分块）+ service.rs（KbContext、检索与 RAG 编排）
-│   │       ├── agent/     # Agent 领域：runner.rs 工具循环、tools.rs 提示词、workspace.rs 沙箱、MCP 与审计
+│   │       ├── inference/kb.rs # 知识库模型宿主桥（KbHost → 路由 worker 调度/嵌入/生成）
 │   │       └── api/       # 薄传输适配层：v1/、control/、public.rs + auth.rs / errors.rs / sse.rs
 │   ├── worker-core/       # 手机端 Rust：同步、存储、状态机、队列、KV
 │   ├── worker-llama/      # LlamaEngine：llama.cpp 的 Engine 实现
@@ -361,13 +362,14 @@ bicycle/
 | [docs/worker-protocol.md](docs/worker-protocol.md) | Worker ↔ Router gRPC 协议 |
 | [docs/chat-sessions.md](docs/chat-sessions.md) | 会话与消息存储 |
 | [docs/kb-assistant.md](docs/kb-assistant.md) | 私有知识库助手：入库、检索、带引用回答与工具路线 |
+| [docs/llm-agent.md](docs/llm-agent.md) | 独立 LLM/agent core：crate 边界、小模型上下文工程、router 接入 |
 | [docs/llama-cpp.md](docs/llama-cpp.md) | llama.cpp 集成与绑定范围 |
 
 ## 常见问题
 
 - **手机连不上 / 设备不在线**：确认同一局域网、PC 防火墙放行 `8443/8444`（首次运行会弹授权），必要时关闭 AP 隔离/访客网络。mDNS 被屏蔽时可在手机端手动填写地址，或依赖 UDP 广播兜底。
 - **`/v1` 返回 401**：已在控制台创建过 API key，请求需带 `Authorization: Bearer <key>`。即使删光 key 也不会回到开放模式（`api_keys.json` 的 `require_auth`）。
-- **`/v1/models` 为空**：默认只列出在线设备已部署的模型。先让手机在线并加载模型，或用 `?all=true` 查看整个仓库。
+- **`/v1/models` 为空**：默认只列出在线设备已加载的模型（已下载到磁盘但未加载的模型不列出）。先在手机端加载模型，或用 `?all=true` 查看整个仓库。
 - **修改端口后手机连不上**：重新配对或让手机端自动发现新地址；二维码里携带了地址与令牌。
 
 ## 许可

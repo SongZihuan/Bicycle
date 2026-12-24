@@ -118,7 +118,7 @@ impl ApiKeyRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct KeysFile {
+pub struct KeysFile {
     schema_version: u32,
     /// Set on the first minted key and kept afterwards: deleting the last key
     /// must not silently reopen the API.
@@ -210,7 +210,7 @@ impl ApiKeyStore {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, KeysFile> {
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, KeysFile> {
         self.file.lock().expect("api key store poisoned")
     }
 
@@ -408,13 +408,7 @@ fn new_key_id() -> String {
 
 /// Hex-encoded SHA-256 of a secret.
 pub fn hash_secret(secret: &str) -> String {
-    let digest = Sha256::digest(secret.as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    hex::encode(Sha256::digest(secret.as_bytes()))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -430,6 +424,7 @@ pub enum ApiKeyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bicycle_protocol::time;
 
     #[test]
     fn minted_key_verifies_and_is_hashed_on_disk() {
