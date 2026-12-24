@@ -20,13 +20,14 @@ pub mod runtime;
 pub mod workspace;
 
 pub use agent::{
-    Agent, AgentError, AgentEvent, AgentOptions, AgentOutcome, DeepReadOutcome, NoTools,
-    RetryPolicy, SessionPolicy, ToolCall, ToolError, ToolPolicy, Toolset,
+    Agent, AgentError, AgentEvent, AgentOptions, AgentOutcome, DeepReadOutcome, EscalationPolicy,
+    NoTools, RetryPolicy, SessionPolicy, ToolCall, ToolError, ToolPolicy, Toolset, TurnMetrics,
+    VerificationIssue, VerificationReport, VerifierPolicy,
 };
 pub use context::{ContextBudget, ContextManager, RecallHit, Segment, SegmentKind, split_text};
 pub use provider::{
-    ChatProvider, Completion, CompletionRequest, FinishReason, HttpProvider, Message,
-    ProviderConfig, ProviderError, ProviderKind, Role, Usage,
+    ChatProvider, Completion, CompletionRequest, CompletionStream, FinishReason, HttpProvider, Message,
+    ProviderConfig, ProviderError, ProviderKind, Role, StreamEvent, Usage,
 };
 pub use runtime::{AgentRuntime, AgentSession, RuntimeConfig, RuntimeError};
 pub use workspace::{FileWindow, Workspace, WorkspaceError};

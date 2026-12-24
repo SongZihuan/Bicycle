@@ -72,6 +72,17 @@ pub async fn dispatch_embed(
     ctx: &InferenceContext,
     request: &EmbedRequest,
 ) -> Result<EmbedResponse, EmbedError> {
+    dispatch_embed_on(ctx, request, None).await
+}
+
+/// Like [`dispatch_embed`], preferring `preferred_device` when it can serve
+/// `request.model_id` (falls back to the normal placement pool when busy,
+/// offline or lacking the model).
+pub async fn dispatch_embed_on(
+    ctx: &InferenceContext,
+    request: &EmbedRequest,
+    preferred_device: Option<String>,
+) -> Result<EmbedResponse, EmbedError> {
     let model_id = request.model_id.clone();
     let mut excluded: Vec<String> = Vec::new();
     let mut attempts = 0usize;
@@ -83,7 +94,7 @@ pub async fn dispatch_embed(
                 &RouteRequest {
                     session_id: EMBED_SESSION_ID.to_owned(),
                     model_id: model_id.clone(),
-                    preferred_device: None,
+                    preferred_device: preferred_device.clone(),
                 },
                 &excluded,
             )?;

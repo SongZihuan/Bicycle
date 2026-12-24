@@ -92,6 +92,13 @@ struct Fixture {
 }
 
 async fn fixture(name: &str) -> Fixture {
+    fixture_with_kb_config(name, bicycle_router::config::KbConfig::default()).await
+}
+
+async fn fixture_with_kb_config(
+    name: &str,
+    kb_config: bicycle_router::config::KbConfig,
+) -> Fixture {
     let dir = temp_dir(name);
     let repo_root = dir.join("repo");
     install_repo_model(&repo_root, MODEL);
@@ -144,6 +151,7 @@ async fn fixture(name: &str) -> Fixture {
             max_size_gb: 1,
             local_dirs: Vec::new(),
         },
+        kb: kb_config,
         ..RouterConfig::default()
     };
     let repo = Arc::new(ModelRepository::open(dir.join("repo")).unwrap());
@@ -363,6 +371,58 @@ async fn ingest_search_and_answer_with_citations() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(chunks.as_array().unwrap().is_empty());
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn auto_and_omitted_embedding_model_bind_pinned_default_and_never_drift() {
+    // Deliberately pick a non-alphabetical-first model as configured default,
+    // and make sure the worker has a *different* model id active.
+    let dir_extra_embed = EMBED_MODEL;
+    let kb_config = bicycle_router::config::KbConfig {
+        embedding_model: dir_extra_embed.to_owned(),
+        auto_download_embedding_model: false,
+        local_embedding: false,
+    };
+    let Fixture {
+        app,
+        control_token,
+        dir,
+    } = fixture_with_kb_config("auto-model", kb_config).await;
+    let token = control_token.as_str();
+
+    for body in [
+        json!({ "name": "默认库1" }),
+        json!({ "name": "默认库2", "embedding_model": "" }),
+        json!({ "name": "默认库3", "embedding_model": "auto" }),
+    ] {
+        let (status, collection) = call(
+            &app,
+            "POST",
+            "/control/kb/collections",
+            Some(token),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{collection}");
+        assert_eq!(collection["embedding_model"], dir_extra_embed);
+    }
+
+    // Ingesting into an auto-selected collection embeds every chunk and stores
+    // them in the vector DB (no silent chunk drop).
+    let (_, collections) = call(&app, "GET", "/control/kb/collections", Some(token), None).await;
+    let id = collections[0]["id"].as_str().unwrap();
+    let (status, doc) = call(
+        &app,
+        "POST",
+        &format!("/control/kb/collections/{id}/documents"),
+        Some(token),
+        Some(json!({ "name": "制度.md", "content": "年假十天。\n\n报销三十天。" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert!(doc["chunk_count"].as_u64().unwrap() >= 1);
 
     std::fs::remove_dir_all(dir).ok();
 }

@@ -82,6 +82,8 @@ pub struct ToolTraceEntry {
 
 /// Step name used in the trace for model-call retry records (not a tool).
 const RETRY_STEP_NAME: &str = "自动重试";
+/// Step name used in the trace when verification failure escalates SLM -> LLM.
+const ESCALATION_STEP_NAME: &str = "模型升级";
 
 /// Update the running tool trace and map an agent event to a stream frame.
 fn map_agent_event(
@@ -113,6 +115,27 @@ fn map_agent_event(
                 entry.output = output.clone();
             }
             Some(SessionEvent::ToolResult { name, ok, output })
+        }
+        AgentEvent::Escalating {
+            from_model,
+            to_model,
+            reason,
+        } => {
+            let arguments = serde_json::json!({
+                "from_model": from_model,
+                "to_model": to_model,
+            });
+            tool_trace.push(ToolTraceEntry {
+                name: ESCALATION_STEP_NAME.to_owned(),
+                arguments: arguments.clone(),
+                ok: Some(true),
+                output: reason.clone(),
+            });
+            Some(SessionEvent::Escalating {
+                from_model,
+                to_model,
+                reason,
+            })
         }
         AgentEvent::Retrying {
             retry,
@@ -176,6 +199,11 @@ pub enum SessionEvent {
         retry: usize,
         max_retries: usize,
         delay_ms: u64,
+        reason: String,
+    },
+    Escalating {
+        from_model: String,
+        to_model: String,
         reason: String,
     },
     Finished {
@@ -253,14 +281,25 @@ pub async fn send_message_stream(
         .or_else(|| (!session.model_id.trim().is_empty()).then(|| session.model_id.clone()))
         .or_else(|| profile.model_id.clone().filter(|m| !m.trim().is_empty()))
         .ok_or(SendMessageError::ModelRequired)?;
-    let model_id = if requested_model == crate::inference::routing::AUTO_MODEL {
+    let routing_cfg = &ctx.config.routing;
+    let (model_id, cascade_target) = if requested_model == crate::inference::routing::AUTO_MODEL {
         resolve_auto_session_model(ctx, &body.content, profile.model_id.as_deref()).await?
+    } else if routing_cfg.cascade_enabled() && requested_model.trim() == routing_cfg.slm_model.trim() {
+        // Explicit SLM model on a cascade-configured router also gets
+        // verification-based escalation to the configured LLM.
+        (
+            requested_model,
+            Some(routing_cfg.escalation_model.trim().to_owned()),
+        )
     } else {
-        requested_model
+        (requested_model, None)
     };
     if ctx.repo.get(&model_id).is_none_or(|m| !m.is_chat()) {
         return Err(SendMessageError::ModelNotFound(model_id));
     }
+    let escalation_target = cascade_target.filter(|target| {
+        target != &model_id && ctx.repo.get(target).is_some_and(|m| m.is_chat())
+    });
 
     let Some(session_guard) = ctx.runtimes.try_lock(id).await else {
         return Err(SendMessageError::SessionBusy);
@@ -358,6 +397,8 @@ pub async fn send_message_stream(
             agent.options_mut().budget = budget;
             agent.options_mut().finalize_after_tools = true;
             agent.options_mut().retry = retry_policy;
+            agent.options_mut().escalation =
+                escalation_policy(escalation_target.as_deref());
             agent
         }
         _ => {
@@ -381,6 +422,7 @@ pub async fn send_message_stream(
             options.stream_tokens = true;
             options.finalize_after_tools = true;
             options.retry = retry_policy;
+            options.escalation = escalation_policy(escalation_target.as_deref());
             let mut agent = Agent::new(provider, workspace, options).with_events(agent_event_tx);
             let history_messages: Vec<bicycle_llm::Message> = complete_history
                 .iter()
@@ -761,11 +803,35 @@ fn choose_auto_fallback_model(
         .map(|(id, _)| id.clone())
 }
 
+fn escalation_policy(target: Option<&str>) -> bicycle_llm::EscalationPolicy {
+    bicycle_llm::EscalationPolicy {
+        targets: target.into_iter().map(str::to_owned).collect(),
+        ..bicycle_llm::EscalationPolicy::default()
+    }
+}
+
+/// Resolve `"auto"` to `(primary_model, escalation_target)`. In SLM cascade
+/// mode the primary model is `routing.slm_model` and the escalation target is
+/// `routing.escalation_model`; otherwise a single concrete model is returned.
 async fn resolve_auto_session_model(
     ctx: &ConversationContext,
     user_text: &str,
     profile_model: Option<&str>,
-) -> Result<String, SendMessageError> {
+) -> Result<(String, Option<String>), SendMessageError> {
+    let routing_cfg = &ctx.config.routing;
+    if routing_cfg.cascade_enabled()
+        && ctx.repo.get(&routing_cfg.slm_model).is_some_and(|m| m.is_chat())
+        && ctx
+            .repo
+            .get(&routing_cfg.escalation_model)
+            .is_some_and(|m| m.is_chat())
+    {
+        return Ok((
+            routing_cfg.slm_model.trim().to_owned(),
+            Some(routing_cfg.escalation_model.trim().to_owned()),
+        ));
+    }
+
     // Respect the operator's `[routing]` rules when explicitly enabled; any
     // miss (or default-disabled routing) falls through to the pool heuristic.
     if ctx.config.routing.enabled
@@ -777,7 +843,7 @@ async fn resolve_auto_session_model(
         .await
         && ctx.repo.get(&decision.model).is_some_and(|m| m.is_chat())
     {
-        return Ok(decision.model);
+        return Ok((decision.model, decision.escalation_model));
     }
 
     let mut workers: Vec<_> = {
@@ -811,6 +877,7 @@ async fn resolve_auto_session_model(
         .collect();
 
     choose_auto_fallback_model(&online, profile_model, &repo_chat)
+        .map(|model| (model, None))
         .ok_or(SendMessageError::ModelRequired)
 }
 

@@ -11,12 +11,13 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::{
     api::errors::chat_error_parts,
+    control::models::downloader::DownloadManager,
     control::nodes::worker_link::Generation,
     conversations::service::SessionRuntimes,
     inference::{
         InferenceContext,
         chat::{self, ChatError, PumpEvent},
-        embeddings::{EmbedError, dispatch_embed},
+        embeddings::{EmbedError, dispatch_embed_on},
         routing,
     },
     state::AppState,
@@ -44,6 +45,7 @@ impl KbGeneration for RouterKbGeneration {
 pub struct RouterKbHost {
     inference: InferenceContext,
     runtimes: SessionRuntimes,
+    downloads: DownloadManager,
 }
 
 impl KbHost for RouterKbHost {
@@ -59,6 +61,56 @@ impl KbHost for RouterKbHost {
             .repo
             .get(model)
             .is_some_and(|manifest| manifest.is_embedding())
+    }
+
+    fn default_embedding_model(&self) -> Option<String> {
+        self.inference
+            .repo
+            .preferred_embedding_model(Some(&self.inference.config.kb.embedding_model))
+            .map(|manifest| manifest.id)
+    }
+
+    async fn ensure_embedding_model(&self, model: &str) -> Result<(), KbUpstreamError> {
+        let manifest = self
+            .inference
+            .repo
+            .get(model)
+            .filter(|m| m.is_embedding())
+            .ok_or_else(|| KbUpstreamError {
+                status: 404,
+                kind: "model_not_found".into(),
+                message: format!("embedding model `{model}` is not in the model catalog"),
+                param: Some("embedding_model".into()),
+                code: Some("model_not_found".into()),
+            })?;
+        if self.inference.repo.is_downloaded(&manifest) {
+            return Ok(());
+        }
+        if self.inference.config.kb.auto_download_embedding_model {
+            if !self.downloads.is_active(model)
+                && let Err(err) = self.downloads.start(manifest)
+            {
+                tracing::warn!(%model, %err, "failed to start embedding model auto-download");
+            }
+            return Err(KbUpstreamError {
+                status: 503,
+                kind: "model_downloading".into(),
+                message: format!(
+                    "嵌入模型 `{model}` 尚未下载完成，已在后台开始下载；请在下载完成后重新导入文档。"
+                ),
+                param: Some("embedding_model".into()),
+                code: Some("model_downloading".into()),
+            });
+        }
+        Err(KbUpstreamError {
+            status: 400,
+            kind: "model_not_downloaded".into(),
+            message: format!(
+                "嵌入模型 `{model}` 未下载。请先下载该模型，或在 config.toml 中开启 kb.auto_download_embedding_model。"
+            ),
+            param: Some("embedding_model".into()),
+            code: Some("model_not_downloaded".into()),
+        })
     }
 
     async fn resolve_auto(&self, query: &str) -> Result<Option<KbRouteDecision>, KbRouteError> {
@@ -91,11 +143,22 @@ impl KbHost for RouterKbHost {
         model: &str,
         inputs: Vec<String>,
     ) -> Result<Vec<Vec<f32>>, KbUpstreamError> {
+        self.ensure_embedding_model(model).await?;
         let request = EmbedRequest {
             model_id: model.to_owned(),
             inputs,
         };
-        let response = dispatch_embed(&self.inference, &request)
+        // Prefer the dedicated local embedding worker when enabled and online;
+        // scheduler falls back to phone workers if it is busy or lacks the model.
+        let device_id = &self.inference.config.local_worker.device_id;
+        let preferred_device = if self.inference.config.kb.local_embedding
+            && self.inference.workers.is_online(device_id).await
+        {
+            Some(device_id.clone())
+        } else {
+            None
+        };
+        let response = dispatch_embed_on(&self.inference, &request, preferred_device)
             .await
             .map_err(|err: EmbedError| chat_error_to_upstream(ChatError::from(err)))?;
         let mut frames = response.embeddings;
@@ -161,6 +224,7 @@ pub fn context_from_state(state: &AppState) -> KbContext<RouterKbHost> {
         host: Arc::new(RouterKbHost {
             inference: state.inference(),
             runtimes: state.runtimes.clone(),
+            downloads: state.downloads.clone(),
         }),
     }
 }

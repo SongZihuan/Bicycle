@@ -127,9 +127,17 @@ impl WorkerChatProvider {
                 request.temperature,
             )
         };
+        // Honor per-request model overrides so the agent loop can escalate
+        // mid-turn from the SLM to a stronger LLM. KV cache reuse on the worker
+        // checks (session_id, model_id), so switching models is safe.
+        let model_id = if request.model.trim().is_empty() {
+            self.model_id.clone()
+        } else {
+            request.model.clone()
+        };
         GenerateRequest {
             session_id: self.session_id.clone(),
-            model_id: self.model_id.clone(),
+            model_id,
             messages: request
                 .messages
                 .iter()
@@ -252,6 +260,7 @@ impl ChatProvider for WorkerChatProvider {
             return Err(ProviderError::EmptyRequest);
         }
         let gen_request = self.to_worker_request(&request, true);
+        let actual_model_id = gen_request.model_id.clone();
         let dispatched = chat::dispatch_chat_with_sampling(
             &self.inference,
             &self.session_id,
@@ -263,7 +272,7 @@ impl ChatProvider for WorkerChatProvider {
         let device_id = dispatched.device_id.clone();
         let mut generation = dispatched.generation;
         let request_id = generation.request_id.clone();
-        let model_id = self.model_id.clone();
+        let model_id = actual_model_id;
         let (ttft, token_timeout) = self.timeouts();
         let notice_tx = self.notice_tx.clone();
         let stats = Arc::clone(&self.stats);

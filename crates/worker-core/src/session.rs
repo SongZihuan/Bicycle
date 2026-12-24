@@ -346,6 +346,38 @@ impl SyncController {
 }
 
 /// One worker session over a single `Connect` stream.
+/// Cloneable handle for an embedder to update a worker's advertised installed
+/// model list while the session is running (e.g. after a local PC model
+/// download finishes). Pushes a status frame immediately when the list changes.
+#[derive(Clone)]
+pub struct InstalledModelsHandle {
+    installed: Arc<Mutex<Vec<String>>>,
+    reporter: StatusReporter,
+}
+
+impl InstalledModelsHandle {
+    /// Replace the advertised installed model list (deduplicated, sorted).
+    pub fn set(&self, mut models: Vec<String>) {
+        models.sort();
+        models.dedup();
+        {
+            let mut current = self.installed.lock().expect("installed models poisoned");
+            if *current == models {
+                return;
+            }
+            *current = models;
+        }
+        self.reporter.publish(true);
+    }
+
+    pub fn current(&self) -> Vec<String> {
+        self.installed
+            .lock()
+            .expect("installed models poisoned")
+            .clone()
+    }
+}
+
 pub struct Session {
     pub config: SessionConfig,
     pub runner: RunnerHandle,
@@ -499,6 +531,15 @@ impl Session {
     /// connection (1s..30s backoff) instead of returning after a drop. A
     /// clean stream close counts as a drop: the router restarting must not
     /// leave the phone idle until the service is restarted by hand.
+    /// Handle to refresh `installed_models` from outside (kept in sync with
+    /// `DeviceStatus` snapshots sent to the router).
+    pub fn installed_models_handle(&self) -> InstalledModelsHandle {
+        InstalledModelsHandle {
+            installed: Arc::clone(&self.installed),
+            reporter: self.status.clone(),
+        }
+    }
+
     pub async fn run(mut self) -> Result<(), SessionError> {
         let mut backoff = RECONNECT_MIN;
         loop {

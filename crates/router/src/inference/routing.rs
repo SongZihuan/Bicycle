@@ -57,6 +57,10 @@ pub struct RoutingDecision {
     pub classifier: &'static str,
     /// Time spent labeling, milliseconds.
     pub classifier_ms: f64,
+    /// Stronger LLM configured to take over if the primary model fails
+    /// output verification (SLM cascade mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalation_model: Option<String>,
 }
 
 /// Resolve the model for a request.
@@ -87,6 +91,25 @@ pub async fn resolve(
         return Err(RoutingError::Disabled);
     }
     let started = std::time::Instant::now();
+    if config.cascade_enabled() {
+        // SLM-first cascade: execution starts on slm_model regardless of
+        // intent, so running a separate SLM intent-classification generation
+        // would only add TTFT latency. Label intent with the zero-cost
+        // heuristic for observability and escalate on verification failure.
+        let device = config
+            .rules
+            .iter()
+            .find(|rule| rule.intent == heuristic_intent(user_text) && rule.model == config.slm_model)
+            .and_then(|rule| rule.device.clone());
+        return Ok(Some(RoutingDecision {
+            intent: heuristic_intent(user_text),
+            model: config.slm_model.clone(),
+            device,
+            classifier: "heuristic",
+            classifier_ms: started.elapsed().as_secs_f64() * 1000.0,
+            escalation_model: Some(config.escalation_model.clone()),
+        }));
+    }
     let (intent, classifier) = classify(ctx, user_text).await;
     let (model, device) =
         choose_route(config, &intent).ok_or_else(|| RoutingError::NoRuleMatch {
@@ -98,6 +121,7 @@ pub async fn resolve(
         device: device.map(str::to_owned),
         classifier,
         classifier_ms: started.elapsed().as_secs_f64() * 1000.0,
+        escalation_model: None,
     }))
 }
 

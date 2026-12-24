@@ -38,6 +38,17 @@ impl ModelSource {
     }
 }
 
+/// Pinned default text-embedding model id for PC routing and knowledge bases.
+///
+/// BGE-M3 is the short-term house choice for Chinese/multilingual retrieval:
+/// - strong Chinese + multilingual recall (catalog minilm / bge-small-en are
+///   English-centric; nomic leans English; EmbeddingGemma needs task prompt
+///   prefixes that the current pipeline does not inject);
+/// - needs no query/passage instruction prefix, so ingestion and query share
+///   the exact same plain-text encoding path;
+/// - 1024 dims, 8192 context (`n_ctx_default` 2048), ~437 MB at Q4_K_M.
+pub const DEFAULT_EMBEDDING_MODEL_ID: &str = "bge-m3-q4_k_m";
+
 /// What a model is used for: chat/text generation or text embeddings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]

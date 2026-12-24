@@ -285,6 +285,47 @@ let handle = runtime.spawn(prompt); // tokio::spawn inside
 
 等 `bicycle-llm` 提供控制 API 后，再把这两个端点与桌面 selector 一起迁走。
 
+## 4.5 SLM 级联：路由器 → SLM 执行 → 验证器 → 失败升级 LLM
+
+针对端侧小模型「直接上工具循环容易漏参数、重复无效调用或产出坏 JSON」的问题，核心层提供
+一条可复用的级联流水线（默认不开启升级目标时保持原有单模型行为）：
+
+```text
+auto / slm_model
+       │
+       ▼
+  路由器选定 SLM（session 的 model_id 或 routing.slm_model）
+       │
+       ▼
+  SLM 执行（GBNF 约束信封 + 每个工具独立的 arguments JSON Schema + 预算上下文）
+       │
+       ▼
+  确定性验证器（agent/verify.rs，0 额外模型调用）
+  ├─ 通过：把缓冲的最终文本一次性发出并返回（流式文本与持久化结果严格一致）
+  └─ 失败：把失败原因 + 执行概况写入 ephemeral 交接说明，切换到目标 LLM 继续本轮
+           （ingest_input / recall / 上下文证据保留，不重复追加用户输入；
+            升级后还有独立工具轮次预算，后置摘要仍回到便宜的 SLM 执行）
+```
+
+- **模块划分**：`agent/verify.rs`（`VerifierPolicy`、`TurnMetrics`、`verify_outcome`、
+  `handoff_prompt`）只负责检测与生成中文交接原因；`agent/escalate.rs`（`EscalationPolicy`）
+  只负责目标序列、`max_escalations` 与去重（避免 A→B→A 循环）；`agent/loop.rs` 负责把两者
+  串进 `run_cascade` 并通过 `CompletionRequest.model` 切换本次尝试的模型。
+- **防重复流式输出**：只要本轮还有可用升级目标，SLM 候选答案的 `TokenDelta` 会先缓冲而不
+  发往 UI；验证通过或不再可升级时才一次性 flush。因此即使 SLM 先输出了半截坏信封，UI 也
+  只会看到最终通过验证的答案。非长度截断的未闭合信封在缓冲模式下会先走格式修复预算。
+- **GBNF 参数级约束**：`tool_envelope_grammar` 不再对所有工具共用泛型 `json-value`，而是
+  为每个工具生成独立的参数规则（由 `parameters` JSON Schema 编译，缺 required 或类型错误
+  在采样阶段就被屏蔽），修复了 `SchemaBuilder` 末尾少空格导致 `s0ws` 粘连、`InvalidGrammar`
+  的潜在 bug；无工具时退化为纯 `final` 规则。
+- **Provider 要求**：模型切换通过 `CompletionRequest.model` 传递。`HttpProvider`（OpenAI /
+  Anthropic）天然按 `request.model` 发送；router 的 `WorkerChatProvider` 也已改为优先采用
+  非空 `request.model`（worker 端 KV 复用同时校验 `session_id` 与 `model_id`，切换安全）。
+- **Router 配置与事件**：在 `[routing]` 中设置 `slm_model` 与 `escalation_model` 即开启会话
+  级联（无需 `enabled = true`）。`"auto"` 会话与显式选择 `slm_model` 的会话都会自动挂上升级
+  策略；升级发生时发出 `AgentEvent::Escalating` / `SessionEvent` `type: "escalating"`，并写入
+  消息 `tool_trace`（步骤名「模型升级」），桌面端工具轨迹实时与历史回放均可见。
+
 ## 5. 独立运行
 
 ```bash

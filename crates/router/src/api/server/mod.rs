@@ -219,26 +219,25 @@ pub async fn default_model_id(state: &AppState, requested: Option<&str>) -> Opti
 }
 
 /// Default embedding model for native `/embeddings` and `/rerank`: explicit
-/// `model` > an online worker's active embedding model > the PC repository's
-/// preferred embedding model. Never falls back to a chat model.
+/// `model` (other than `"auto"`) > configured `[kb].embedding_model` (pinned to
+/// `bge-m3-q4_k_m` by default) > repository preferred embedding model.
+///
+/// Never picks whichever embedding model a worker happens to have loaded right
+/// now, and never falls back to a chat model.
 pub async fn default_embedding_model_id(
     state: &AppState,
     requested: Option<&str>,
 ) -> Option<String> {
-    if let Some(model) = requested.map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(model) = requested
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "auto")
+    {
         return Some(model.to_owned());
     }
-    let repo = &state.repo;
-    for status in state.workers.list().await {
-        if !status.active_model.is_empty()
-            && repo
-                .get(&status.active_model)
-                .is_some_and(|manifest| manifest.is_embedding())
-        {
-            return Some(status.active_model);
-        }
-    }
-    repo.default_embedding_model().map(|manifest| manifest.id)
+    state
+        .repo
+        .preferred_embedding_model(Some(&state.config.kb.embedding_model))
+        .map(|manifest| manifest.id)
 }
 
 /// Rough input token estimate used by `*/input_tokens` endpoints (same heuristic

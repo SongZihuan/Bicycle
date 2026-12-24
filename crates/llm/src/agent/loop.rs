@@ -28,7 +28,9 @@ use crate::{
 };
 
 use super::{
+    escalate::EscalationPolicy,
     init::{self, InitAgentsReport},
+    verify::{PLACEHOLDER_SUMMARY_PREFIX, TurnMetrics, VerifierPolicy},
     profile::AgentProfile,
     stream::EnvelopeStreamDecoder,
     tools::{
@@ -72,6 +74,12 @@ pub struct AgentOptions {
     pub finalize_after_tools: bool,
     /// Automatic retry of failed model calls on transient errors.
     pub retry: RetryPolicy,
+    /// Deterministic post-attempt verifier (empty output, broken envelope,
+    /// repeated identical tool calls, persistent tool failures, placeholder
+    /// summaries).
+    pub verifier: VerifierPolicy,
+    /// Escalation to stronger models when verification rejects an attempt.
+    pub escalation: EscalationPolicy,
 }
 
 /// Retry policy for transient model/provider failures (network errors,
@@ -188,6 +196,8 @@ impl Default for AgentOptions {
             stream_tokens: false,
             finalize_after_tools: false,
             retry: RetryPolicy::default(),
+            verifier: VerifierPolicy::default(),
+            escalation: EscalationPolicy::default(),
         }
     }
 }
@@ -234,6 +244,13 @@ pub enum AgentEvent {
         retry: usize,
         max_retries: usize,
         delay_ms: u64,
+        reason: String,
+    },
+    /// Verification rejected the current model's attempt and the loop is
+    /// handing the turn (plus already gathered evidence) to a stronger model.
+    Escalating {
+        from_model: String,
+        to_model: String,
         reason: String,
     },
     Compacted {
@@ -362,6 +379,14 @@ pub struct Agent<P: ChatProvider, T: Toolset = NoTools> {
     tool_specs: Vec<ToolSpec>,
     tools: T,
     events: Option<mpsc::UnboundedSender<AgentEvent>>,
+    /// Model id sent in `CompletionRequest.model` for the current attempt
+    /// (starts at `provider.model()`, switches to escalation targets).
+    active_model: String,
+    /// Tool / repair metrics of the current model attempt.
+    metrics: TurnMetrics,
+    /// While true, `stream_once` buffers visible answer deltas without
+    /// emitting them so a rejected SLM draft can be discarded cleanly.
+    hold_visible: bool,
 }
 
 fn build_system_prompt(
@@ -414,6 +439,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         if !system.trim().is_empty() {
             context.push_pinned(SegmentKind::System, system);
         }
+        let active_model = provider.model().to_owned();
         Self {
             provider,
             workspace,
@@ -422,6 +448,9 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
             tool_specs: specs,
             tools,
             events: None,
+            active_model,
+            metrics: TurnMetrics::default(),
+            hold_visible: false,
         }
     }
 
@@ -521,20 +550,31 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
     /// After the final answer is produced, completed turns are tidied and
     /// archived into a compact session digest plus a lexical recall index.
     pub async fn run(&mut self, input: &str) -> Result<AgentOutcome, AgentError> {
+        // Callers reusing a cached session agent update options_mut().budget;
+        // keep ContextManager's own budget in sync before budgeting turns.
+        self.context.set_budget(self.options.budget);
         if self.provider.model().trim().is_empty() {
             return Err(AgentError::MissingModel);
         }
         if self.context.budget().prompt_tokens() == 0 {
             return Err(AgentError::ContextTooSmall);
         }
+        self.active_model = self.provider.model().to_owned();
+        self.metrics = TurnMetrics::default();
+        self.hold_visible = false;
         self.context.begin_turn();
-        match self.run_loop(input).await {
+        match self.run_cascade(input).await {
             Ok(mut outcome) => {
+                // Post-turn digests stay on the cheap primary model even if
+                // the answer itself had to be escalated to a stronger LLM.
+                self.active_model = self.provider.model().to_owned();
+                self.hold_visible = false;
                 let digest_usage = self.finish_turn_session().await;
                 outcome.usage.add(digest_usage);
                 Ok(outcome)
             }
             Err(err) => {
+                self.hold_visible = false;
                 // Even on failure, keep working set bounded without LLM calls
                 // and never leak broken drafts or repair prompts into history.
                 self.context.set_turn_recall(None);
@@ -550,14 +590,95 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         }
     }
 
-    async fn run_loop(&mut self, input: &str) -> Result<AgentOutcome, AgentError> {
+    /// Pipeline: SLM executes -> verifier checks -> on failure hand off to
+    /// the escalation LLM. Ingestion, recall and context compaction run once
+    /// per user turn so escalation never duplicates the user's prompt.
+    async fn run_cascade(&mut self, input: &str) -> Result<AgentOutcome, AgentError> {
         let mut usage = self.ingest_input(input).await?;
         self.recall_for_turn(input);
-        let max_rounds = self.options.max_rounds.max(1);
+        let mut chain = vec![self.active_model.clone()];
+        let mut attempt_rounds = self.options.max_rounds.max(1);
+
+        loop {
+            let next_target = self
+                .options
+                .escalation
+                .next_target(&self.active_model, &chain);
+            let hold = self.options.verifier.enabled
+                && self.options.stream_tokens
+                && next_target.is_some();
+            self.hold_visible = hold;
+            let outcome = match self.run_loop(attempt_rounds, &mut usage).await {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    self.hold_visible = false;
+                    return Err(err);
+                }
+            };
+            self.hold_visible = false;
+
+            let report = super::verify::verify_outcome(
+                &self.options.verifier,
+                &outcome,
+                &self.metrics,
+                self.options.plain_chat,
+            );
+            if report.passed || next_target.is_none() {
+                if !report.passed {
+                    tracing::info!(
+                        model = %self.active_model,
+                        reasons = %report.summary(),
+                        "agent output failed verification without further escalation"
+                    );
+                }
+                if hold && !outcome.text.is_empty() {
+                    // Flush buffered answer text exactly once so what the UI
+                    // displayed matches the persisted outcome byte-for-byte.
+                    self.emit(AgentEvent::TokenDelta {
+                        text: outcome.text.clone(),
+                    });
+                }
+                return Ok(outcome);
+            }
+
+            let to_model = next_target.expect("checked is_none above");
+            let reason = report.summary();
+            tracing::info!(
+                from_model = %self.active_model,
+                to_model = %to_model,
+                reason = %reason,
+                "escalating turn after failed verification"
+            );
+            self.context.push_ephemeral(
+                SegmentKind::User,
+                super::verify::handoff_prompt(input, &self.active_model, &report, &self.metrics),
+            );
+            self.emit(AgentEvent::Escalating {
+                from_model: self.active_model.clone(),
+                to_model: to_model.clone(),
+                reason,
+            });
+            self.active_model = to_model.clone();
+            chain.push(to_model);
+            self.metrics = TurnMetrics::default();
+            attempt_rounds = if self.options.escalation.extra_rounds > 0 {
+                self.options.escalation.extra_rounds
+            } else {
+                self.options.max_rounds.max(1)
+            };
+        }
+    }
+
+    async fn run_loop(
+        &mut self,
+        max_rounds: usize,
+        usage: &mut Usage,
+    ) -> Result<AgentOutcome, AgentError> {
+        let max_rounds = max_rounds.max(1);
         let mut repairs = 0usize;
 
         for round in 0..max_rounds {
-            let prepared = self.prepare_for_turn(&mut usage).await;
+            let prepared = self.prepare_for_turn(usage).await;
             let mut messages = prepared.messages;
             if let Some(overflow) = prepared.overflow {
                 let id = self
@@ -579,7 +700,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
             let request =
                 self.envelope_request(messages, self.options.max_output_tokens, ToolChoice::Auto);
             let (raw_reply, finish_reason, visible_reply) =
-                self.complete_turn(request, &mut usage).await?;
+                self.complete_turn(request, usage).await?;
             let reply = raw_reply.trim().to_owned();
 
             if self.options.plain_chat {
@@ -587,7 +708,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                 return Ok(AgentOutcome {
                     text: reply,
                     tool_calls: None,
-                    usage,
+                    usage: *usage,
                     finish: finish_reason,
                     rounds: round + 1,
                 });
@@ -606,7 +727,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                     return Ok(AgentOutcome {
                         text: content,
                         tool_calls: None,
-                        usage,
+                        usage: *usage,
                         finish: finish_reason,
                         rounds: round + 1,
                     });
@@ -616,7 +737,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                         return Ok(AgentOutcome {
                             text: String::new(),
                             tool_calls: Some(vec![ToolCall { name, arguments }]),
-                            usage,
+                            usage: *usage,
                             finish: FinishReason::ToolCalls,
                             rounds: round + 1,
                         });
@@ -635,6 +756,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                         self.execute_tool(&name, &arguments).await
                     };
                     let ok = result.is_ok();
+                    self.metrics.record_tool(&name, &arguments, ok);
                     let output = match result {
                         Ok(output) => output,
                         Err(err) => format!("工具执行失败：{err}"),
@@ -661,13 +783,21 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                     // a second answer onto the streamed prefix) or returning
                     // raw JSON. Only unexecuted tool envelopes (no visible text
                     // streamed) use the corrective repair rounds below.
-                    if !self.options.plain_chat && !visible_reply.is_empty() {
+                    if !self.options.plain_chat
+                        && !visible_reply.is_empty()
+                        // While tokens are held for verification + possible
+                        // escalation, a non-truncated unclosed envelope is a
+                        // formatting failure: try repair (or escalate) rather
+                        // than returning the partial decoded draft.
+                        && !(self.hold_visible && finish_reason != FinishReason::Length)
+                    {
+                        self.metrics.broken_envelope_returned = true;
                         self.context
                             .push(SegmentKind::Assistant, visible_reply.clone());
                         return Ok(AgentOutcome {
                             text: visible_reply,
                             tool_calls: None,
-                            usage,
+                            usage: *usage,
                             finish: finish_reason,
                             rounds: round + 1,
                         });
@@ -677,6 +807,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                         && round + 1 < max_rounds
                     {
                         repairs += 1;
+                        self.metrics.repairs_used = repairs;
                         // Truncated mid-JSON: tell the model to shrink/split
                         // file payloads rather than re-emitting the same blob.
                         self.context
@@ -694,6 +825,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                         && looks_like_envelope(&reply)
                     {
                         repairs += 1;
+                        self.metrics.repairs_used = repairs;
                         // Ephemeral: visible during this retry only, then purged
                         // so later turns never imitate broken JSON examples.
                         self.context.push_ephemeral(SegmentKind::Assistant, reply);
@@ -705,6 +837,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                         );
                         continue;
                     }
+                    self.metrics.broken_envelope_returned = looks_like_envelope(&reply);
                     if looks_like_envelope(&reply) {
                         // Broken envelope after repair budget: return it to the
                         // caller this turn but do not keep it as history.
@@ -716,7 +849,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                     return Ok(AgentOutcome {
                         text: reply,
                         tool_calls: None,
-                        usage,
+                        usage: *usage,
                         finish: finish_reason,
                         rounds: round + 1,
                     });
@@ -728,28 +861,34 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         }
         // finalize_after_tools: rounds are exhausted after executing the last
         // tool; run one constrained summary pass instead of returning "".
+        self.metrics.rounds_exhausted = true;
         self.context.push_ephemeral(
             SegmentKind::User,
             "工具调用次数已用完。不要再调用工具，直接输出最终回答 JSON：             {\"action\":\"final\",\"content\":\"<根据以上工具结果得出的回答>\"}。",
         );
-        let prepared = self.prepare_for_turn(&mut usage).await;
+        let prepared = self.prepare_for_turn(usage).await;
         let request = self.envelope_request(
             prepared.messages,
             self.options.max_output_tokens,
             ToolChoice::None,
         );
-        let (raw, finish, visible) = self.complete_turn(request, &mut usage).await?;
+        let (raw, finish, visible) = self.complete_turn(request, usage).await?;
         let text = match parse_envelope(&raw) {
             Some(Envelope::Final(content)) if !content.trim().is_empty() => content,
             _ if !visible.trim().is_empty() && looks_like_envelope(raw.trim()) => visible,
             _ if !looks_like_envelope(raw.trim()) && !raw.trim().is_empty() => raw.trim().to_owned(),
-            _ => "已执行上述工具操作并记录了结果（工具轮数已达上限）。请查看本轮工具结果，或告诉我继续深入哪一部分。".to_owned(),
+            _ => {
+                self.metrics.placeholder_summary = true;
+                format!(
+                    "{PLACEHOLDER_SUMMARY_PREFIX}（工具轮数已达上限）。请查看本轮工具结果，或告诉我继续深入哪一部分。"
+                )
+            }
         };
         self.context.push(SegmentKind::Assistant, text.clone());
         Ok(AgentOutcome {
             text,
             tool_calls: None,
-            usage,
+            usage: *usage,
             finish,
             rounds: max_rounds + 1,
         })
@@ -1224,9 +1363,11 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                     };
                     raw.push_str(&delta);
                     if !visible_delta.is_empty() {
-                        self.emit(AgentEvent::TokenDelta {
-                            text: visible_delta.clone(),
-                        });
+                        if !self.hold_visible {
+                            self.emit(AgentEvent::TokenDelta {
+                                text: visible_delta.clone(),
+                            });
+                        }
                         visible.push_str(&visible_delta);
                     }
                 }
@@ -1239,7 +1380,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                     finished = true;
                 }
                 Err(err) => {
-                    return Err((AgentError::Provider(err), usize::from(!visible.is_empty())));
+                    return Err((AgentError::Provider(err), usize::from(!self.hold_visible && !visible.is_empty())));
                 }
             }
         }
@@ -1248,7 +1389,7 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
                 AgentError::Provider(ProviderError::Stream(
                     "provider stream closed before completion".to_owned(),
                 )),
-                usize::from(!visible.is_empty()),
+                usize::from(!self.hold_visible && !visible.is_empty()),
             ));
         }
         let tail = if plain {
@@ -1258,7 +1399,9 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         };
         if !tail.is_empty() {
             visible.push_str(&tail);
-            self.emit(AgentEvent::TokenDelta { text: tail });
+            if !self.hold_visible {
+                self.emit(AgentEvent::TokenDelta { text: tail });
+            }
         }
         usage.add(attempt_usage);
         Ok((raw, finish, visible))
@@ -1287,12 +1430,20 @@ impl<P: ChatProvider, T: Toolset> Agent<P, T> {
         }
     }
 
+    fn model_for_request(&self) -> String {
+        if self.active_model.trim().is_empty() {
+            self.provider.model().to_owned()
+        } else {
+            self.active_model.clone()
+        }
+    }
+
     fn request(&self, messages: Vec<Message>, max_tokens: u32) -> CompletionRequest {
         // Never ask for more output tokens than ContextBudget reserved, so
         // prompt + completion always stay inside the model's context window.
         let reserve = self.context.budget().reserve_output_tokens.max(1) as u32;
         CompletionRequest {
-            model: self.provider.model().to_owned(),
+            model: self.model_for_request(),
             messages,
             max_tokens: max_tokens.max(1).min(reserve),
             temperature: self.options.temperature,

@@ -501,6 +501,15 @@ impl App {
                     "模型调用失败（{reason}），{delay_ms}ms 后自动重试 {retry}/{max_retries}"
                 ));
             }
+            UiMsg::Agent(AgentEvent::Escalating {
+                from_model,
+                to_model,
+                reason,
+            }) => {
+                self.push_notice(format!(
+                    "小模型 {from_model} 结果未通过验证（{reason}），已升级到 {to_model} 继续处理…"
+                ));
+            }
             UiMsg::Agent(AgentEvent::Recalled { items, tokens }) => {
                 self.status = format!("已自动召回 {items} 段相关历史（约 {tokens} tokens）…");
             }

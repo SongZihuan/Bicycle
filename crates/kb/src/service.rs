@@ -87,6 +87,23 @@ pub trait KbHost: Send + Sync {
         self.has_model(model)
     }
 
+    /// Stable default embedding model id used when a caller leaves
+    /// `embedding_model` empty or sets `"auto"`. Must NOT depend on whichever
+    /// model happens to be loaded on a worker right now.
+    fn default_embedding_model(&self) -> Option<String> {
+        None
+    }
+
+    /// Ensure the embedding model's local runner is starting (and model file
+    /// downloading if configured) before ingest/query. Default is a no-op for
+    /// hosts that run embeddings remotely without model lifecycle control.
+    fn ensure_embedding_model(
+        &self,
+        _model: &str,
+    ) -> impl Future<Output = Result<(), KbUpstreamError>> + Send {
+        async { Ok(()) }
+    }
+
     /// Route `auto_model` to a concrete model.
     fn resolve_auto(
         &self,
@@ -132,7 +149,9 @@ pub struct KbContext<H: KbHost> {
 #[derive(Debug, Deserialize)]
 pub struct CreateCollectionRequest {
     pub name: String,
-    /// Model that embeds this collection's documents and queries.
+    /// Model that embeds this collection's documents and queries. Omit, send
+    /// `""` or send `"auto"` to use the router's pinned default embedding model.
+    #[serde(default)]
     pub embedding_model: String,
 }
 
@@ -280,6 +299,9 @@ pub async fn retrieve<H: KbHost>(
     query: &str,
     top_k: usize,
 ) -> Result<Vec<KbChunkHit>, KbServiceError> {
+    ctx.host
+        .ensure_embedding_model(&collection.embedding_model)
+        .await?;
     let mut vector = embed_one(ctx, &collection.embedding_model, query).await?;
     normalize(&mut vector);
     let top_k = top_k.clamp(1, MAX_TOP_K);
@@ -287,24 +309,48 @@ pub async fn retrieve<H: KbHost>(
 }
 
 /// Validate and create a collection.
+/// Validate and create a collection.
+///
+/// `embedding_model` may be omitted/empty/`"auto"` on the HTTP layer, which
+/// binds the collection to the host's pinned default embedding model. Once
+/// created, `kb_collections.embedding_model` never changes: vectors of two
+/// embedding models live in incompatible spaces and must not be mixed.
 pub async fn create_collection<H: KbHost>(
     ctx: &KbContext<H>,
     name: &str,
     embedding_model: &str,
 ) -> Result<KbCollection, KbServiceError> {
-    if name.trim().is_empty() || embedding_model.trim().is_empty() {
-        return Err(bad_input("`name` and `embedding_model` must not be empty"));
+    if name.trim().is_empty() {
+        return Err(bad_input("`name` must not be empty"));
     }
-    if !ctx.host.has_embedding_model(embedding_model) {
+    let requested = embedding_model.trim();
+    let resolved = if requested.is_empty() || requested == ctx.config.auto_model {
+        ctx.host
+            .default_embedding_model()
+            .ok_or_else(|| KbServiceError::ModelNotFound {
+                model: "default-embedding".to_owned(),
+                openai: false,
+            })?
+    } else {
+        requested.to_owned()
+    };
+    if !ctx.host.has_embedding_model(&resolved) {
         return Err(KbServiceError::ModelNotFound {
-            model: embedding_model.to_owned(),
+            model: resolved,
             openai: false,
         });
     }
-    Ok(ctx
-        .kb
-        .create_collection(name.trim(), embedding_model.trim())
-        .await?)
+    // Best-effort pre-start of local embedding model / auto-download. Creation
+    // itself succeeds even while a large GGUF is still downloading; document
+    // ingestion waits for readiness via `ensure_embedding_model`.
+    if let Err(err) = ctx.host.ensure_embedding_model(&resolved).await {
+        tracing::info!(
+            model = %resolved,
+            reason = %err.message,
+            "embedding model start/download started at collection creation"
+        );
+    }
+    Ok(ctx.kb.create_collection(name.trim(), &resolved).await?)
 }
 
 /// Chunk, embed and store a document in a collection.
@@ -318,14 +364,30 @@ pub async fn add_document<H: KbHost>(
     if name.trim().is_empty() || content.trim().is_empty() {
         return Err(bad_input("`name` and `content` must not be empty"));
     }
+    // 1. Chunk first on the router; 2. make sure the local embedding model is
+    // started; 3. embed every chunk and store vectors atomically.
     let texts = chunk_text(content, DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP);
     if texts.is_empty() {
         return Err(bad_input("no text to ingest"));
     }
+    ctx.host
+        .ensure_embedding_model(&collection.embedding_model)
+        .await?;
     let vectors = ctx
         .host
         .embed(&collection.embedding_model, texts.clone())
         .await?;
+    if vectors.len() != texts.len() || vectors.iter().any(|v| v.is_empty()) {
+        return Err(KbServiceError::WorkerFailed {
+            code: 0,
+            message: format!(
+                "embedding model `{}` returned {} vectors (or empty vector) for {} chunks; refusing partial ingestion",
+                collection.embedding_model,
+                vectors.len(),
+                texts.len()
+            ),
+        });
+    }
     let chunks: Vec<(String, Vec<f32>)> = texts
         .into_iter()
         .zip(vectors)
@@ -614,6 +676,10 @@ mod tests {
             model == "embed-model"
         }
 
+        fn default_embedding_model(&self) -> Option<String> {
+            Some("embed-model".to_owned())
+        }
+
         async fn resolve_auto(
             &self,
             _query: &str,
@@ -736,6 +802,22 @@ mod tests {
         super::create_collection(&ctx, "手册", "embed-model")
             .await
             .expect("embedding model accepted");
+    }
+
+    #[tokio::test]
+    async fn create_collection_auto_selects_host_default_embedding_model() {
+        let ctx = mock_ctx().await;
+        for input in ["", "auto"] {
+            let c = super::create_collection(&ctx, "自动向量库", input)
+                .await
+                .expect("auto-selected default embedding model");
+            assert_eq!(c.embedding_model, "embed-model");
+        }
+        // Explicit non-embedding model is still rejected (never silently swapped).
+        let err = super::create_collection(&ctx, "错模型", "chat-model")
+            .await
+            .expect_err("explicit chat model rejected");
+        assert!(matches!(err, super::KbServiceError::ModelNotFound { .. }));
     }
 
     #[test]

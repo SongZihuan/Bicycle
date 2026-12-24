@@ -25,7 +25,14 @@ git fetch --depth 1 origin tag v1.2.0
 - Android：NDK 工具链（`ANDROID_NDK_HOME` 或 `$ANDROID_HOME/ndk/*`）。
 
 环境开关：`BICYCLE_LLAMA_CPP_DIR`（源码位置）、`BICYCLE_LLAMA_VULKAN=1`、
-`BICYCLE_LLAMA_OPENMP=1`、`BICYCLE_LLAMA_PROFILE`。
+`BICYCLE_LLAMA_OPENMP=1`、`BICYCLE_LLAMA_PROFILE`、`BICYCLE_LLAMA_METAL=0`。
+
+**Mac 端 Metal 加速（默认开启）**：`*-apple-darwin` 目标默认启用 `GGML_METAL=ON`
+与 `GGML_METAL_EMBED_LIBRARY=ON`（shader 内嵌进二进制，运行时不依赖外部 `.metallib`），
+并自动链接 `ggml-metal`、`Metal`、`MetalKit`、`Foundation`、`Accelerate` 框架。
+PC 本地节点（`local_worker` / 本地嵌入节点）默认 `n_gpu_layers = -1`，即全部模型层
+卸载到 Apple GPU；把 `[local_worker] n_gpu_layers` 设为 `0` 可退回纯 CPU。
+设置 `BICYCLE_LLAMA_METAL=0` 重新编译可关闭 Metal 后端。
 
 ## 2. 绑定范围：库，而不是可执行文件
 

@@ -138,10 +138,36 @@ impl ModelRepository {
             .collect()
     }
 
-    /// Preferred embedding model when a caller does not name one: a downloaded
-    /// embedding model first, then the first catalogued embedding model.
+    /// Preferred embedding model when a caller does not name one: delegates
+    /// to [`Self::preferred_embedding_model`] with no explicit override.
     pub fn default_embedding_model(&self) -> Option<ModelManifest> {
+        self.preferred_embedding_model(None)
+    }
+
+    /// Stable embedding model choice:
+    /// 1. `configured` id if non-empty/`"auto"` and present in the catalog as an
+    ///    embedding model (even if not downloaded yet — downloads can start).
+    /// 2. Bundled default `DEFAULT_EMBEDDING_MODEL_ID` if catalogued.
+    /// 3. First downloaded embedding model, then first catalogued one.
+    ///
+    /// Deliberately never inspects what model a worker currently has loaded:
+    /// alphabetical-first or worker-active choices caused embedding models to
+    /// drift between collections.
+    pub fn preferred_embedding_model(&self, configured: Option<&str>) -> Option<ModelManifest> {
         let candidates = self.list_by_type(ModelType::Embedding);
+        if let Some(id) = configured
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "auto")
+            && let Some(manifest) = candidates.iter().find(|m| m.id == id)
+        {
+            return Some(manifest.clone());
+        }
+        if let Some(manifest) = candidates
+            .iter()
+            .find(|m| m.id == bicycle_protocol::manifest::DEFAULT_EMBEDDING_MODEL_ID)
+        {
+            return Some(manifest.clone());
+        }
         candidates
             .iter()
             .find(|manifest| self.is_downloaded(manifest))
@@ -710,6 +736,39 @@ mod tests {
         assert_eq!(repo.default_embedding_model().unwrap().id, "embed-b");
         assert_eq!(repo.list_by_type(ModelType::Chat)[0].id, "chat-a");
 
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pinned_default_embedding_model_beats_alphabetical_and_downloaded_models() {
+        let root = temp_dir("pinned-embedding");
+        let repo = ModelRepository::open(root.clone()).unwrap();
+        let mut small = sample_manifest("aaa-minilm", "a.gguf");
+        small.model_type = ModelType::Embedding;
+        repo.upsert(small);
+        let pinned_id = bicycle_protocol::manifest::DEFAULT_EMBEDDING_MODEL_ID;
+        let mut pinned = sample_manifest(pinned_id, "bge.gguf");
+        pinned.model_type = ModelType::Embedding;
+        repo.upsert(pinned);
+
+        assert_eq!(repo.default_embedding_model().unwrap().id, pinned_id);
+        assert_eq!(
+            repo.preferred_embedding_model(Some("")).unwrap().id,
+            pinned_id
+        );
+        assert_eq!(
+            repo.preferred_embedding_model(Some("aaa-minilm"))
+                .unwrap()
+                .id,
+            "aaa-minilm"
+        );
+        // Explicit chat model is not accepted as embedding default.
+        assert_eq!(
+            repo.preferred_embedding_model(Some("chat-only"))
+                .unwrap()
+                .id,
+            pinned_id
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

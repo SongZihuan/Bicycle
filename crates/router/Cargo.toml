@@ -7,10 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = []
-# In-process PC worker (compiles the bundled llama.cpp C++ engine). Off by default:
-# the router is a control plane and routes to phone workers.
-local-worker = ["dep:bicycle-worker-core", "dep:bicycle-worker-llama"]
+# Local embedding runtime is on by default: PC knowledge bases embed documents
+# with a dedicated loopback worker on this machine rather than a phone.
+default = ["local-embeddings"]
+# Dedicated local embedding worker (compiles the bundled llama.cpp C++ engine).
+local-embeddings = ["dep:bicycle-worker-core", "dep:bicycle-worker-llama"]
+# Full in-process PC worker for chat models as well.
+local-worker = ["local-embeddings"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -56,7 +59,7 @@ tower = { workspace = true, features = ["util"] }
 # …), so libtest must not swallow the arguments.
 [[test]]
 name = "local_worker"
-required-features = ["local-worker"]
+required-features = ["local-embeddings"]
 
 [[test]]
 name = "kb_eval"

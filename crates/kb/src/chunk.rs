@@ -30,7 +30,7 @@ pub fn chunk_text(text: &str, max_chars: usize, overlap: usize) -> Vec<String> {
                 chunks.push(current.trim().to_owned());
                 current.clear();
             }
-            chunks.extend(hard_split(paragraph, max_chars, overlap));
+            chunks.extend(split_long_paragraph(paragraph, max_chars, overlap));
             continue;
         }
         let used = if current.is_empty() {
@@ -51,6 +51,54 @@ pub fn chunk_text(text: &str, max_chars: usize, overlap: usize) -> Vec<String> {
         chunks.push(current.trim().to_owned());
     }
     chunks
+}
+
+/// Break an oversized paragraph at sentence / line boundaries where possible
+/// so retrieval rarely slices through the middle of a statement. Only a single
+/// sentence longer than `max_chars` falls back to overlapping char windows.
+fn split_long_paragraph(text: &str, max_chars: usize, overlap: usize) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        current.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '；' | '!' | '?' | ';' | '\n') {
+            sentences.push(current.trim().to_owned());
+            current.clear();
+        }
+    }
+    if !current.trim().is_empty() {
+        sentences.push(current.trim().to_owned());
+    }
+
+    let mut out = Vec::new();
+    let mut pack = String::new();
+    for sentence in sentences {
+        if sentence.is_empty() {
+            continue;
+        }
+        let len = sentence.chars().count();
+        if len > max_chars {
+            if !pack.trim().is_empty() {
+                out.push(pack.trim().to_owned());
+                pack.clear();
+            }
+            out.extend(hard_split(&sentence, max_chars, overlap));
+            continue;
+        }
+        let join_cost = if pack.is_empty() { 0 } else { 1 };
+        if !pack.is_empty() && pack.chars().count() + join_cost + len > max_chars {
+            out.push(pack.trim().to_owned());
+            pack.clear();
+        }
+        if !pack.is_empty() {
+            pack.push('\n');
+        }
+        pack.push_str(&sentence);
+    }
+    if !pack.trim().is_empty() {
+        out.push(pack.trim().to_owned());
+    }
+    out
 }
 
 /// Fixed-size windows with `overlap` characters repeated between neighbours.
@@ -89,5 +137,24 @@ mod tests {
         assert_eq!(&first[48..64], &second[..16]);
 
         assert!(chunk_text("   \n\n ", 800, 120).is_empty());
+    }
+
+    #[test]
+    fn long_paragraph_splits_on_sentence_boundaries_not_mid_sentence() {
+        let para = format!(
+            "第一条：员工每年享有带薪年假十天。{}.{}",
+            "制度补充说明内容。".repeat(10),
+            "第二条：年假需在当年内使用完毕。"
+        );
+        let chunks = chunk_text(&para, 80, 10);
+        assert!(chunks.len() > 1);
+        assert!(
+            chunks
+                .iter()
+                .all(|c| !c.is_empty() && c.chars().count() <= 80)
+        );
+        // Sentences shorter than max_chars are never sliced mid-sentence: only
+        // pieces of the repeated filler may sit next to a window boundary.
+        assert!(chunks[0].ends_with('。'));
     }
 }

@@ -235,7 +235,16 @@ impl KbStore {
         .execute(&mut *tx)
         .await?;
 
-        let mut dims: Option<usize> = None;
+        // Every chunk in a collection must share one vector dimension so
+        // cosine search never silently drops vectors from another model.
+        let existing_dims =
+            sqlx::query("SELECT dims FROM kb_chunks WHERE collection_id = ?1 LIMIT 1")
+                .bind(collection_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .map(|row| row.get::<i64, _>("dims") as usize);
+
+        let mut dims: Option<usize> = existing_dims;
         for (index, (text, vector)) in chunks.iter().enumerate() {
             match dims {
                 None => dims = Some(vector.len()),
@@ -467,5 +476,30 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_documents_with_mismatched_vector_dims_in_same_collection() {
+        let store = KbStore::open_in_memory().await.unwrap();
+        let collection = store.create_collection("dims", "m").await.unwrap();
+        store
+            .add_document(&collection.id, "a.md", &[("甲".to_owned(), vec![0.1, 0.2])])
+            .await
+            .unwrap();
+        let err = store
+            .add_document(
+                &collection.id,
+                "b.md",
+                &[("乙".to_owned(), vec![0.1, 0.2, 0.3])],
+            )
+            .await
+            .expect_err("different dims must be rejected");
+        assert!(matches!(
+            err,
+            KbError::DimensionMismatch {
+                expected: 2,
+                got: 3
+            }
+        ));
     }
 }

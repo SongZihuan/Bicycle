@@ -1179,6 +1179,20 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                 },
               ]);
               break;
+            case "escalating":
+              setToolFeed((prev) => [
+                ...prev,
+                {
+                  name: "模型升级",
+                  arguments: {
+                    from_model: event.from_model,
+                    to_model: event.to_model,
+                  },
+                  ok: true,
+                  output: event.reason,
+                },
+              ]);
+              break;
             case "finished":
             case "saved":
               settled = true;

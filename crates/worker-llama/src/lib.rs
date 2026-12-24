@@ -351,6 +351,9 @@ pub struct LlamaEngine {
     n_ubatch: u32,
     /// Parameters resolved by the last successful load (for logs/status).
     pub resolved: Option<ResolvedTuning>,
+    /// Dedicated embedding engine: sizes `n_ubatch` to the context window so
+    /// non-causal pooling models accept long inputs beyond the 512 chat ubatch.
+    embedding_only: bool,
 }
 
 // SAFETY: the engine is moved to the runner thread once and only used there;
@@ -375,6 +378,7 @@ impl LlamaEngine {
             n_batch: N_BATCH,
             n_ubatch: N_UBATCH,
             resolved: None,
+            embedding_only: false,
         }
     }
 
@@ -388,6 +392,20 @@ impl LlamaEngine {
     pub fn with_gpu_layers(mut self, n_gpu_layers: i32) -> Self {
         self.n_gpu_layers = n_gpu_layers;
         self
+    }
+
+    /// Mark this engine as serving only embedding models (local PC KB node).
+    pub fn with_embedding_only(mut self, enabled: bool) -> Self {
+        self.embedding_only = enabled;
+        self
+    }
+
+    /// Whether the linked llama.cpp has a GPU offload backend compiled in
+    /// (Metal on Mac builds, Vulkan when enabled). Safe before any model load.
+    pub fn gpu_offload_supported() -> bool {
+        backend_init();
+        // SAFETY: backend_init registered all static backends; read-only query.
+        unsafe { sys::llama_supports_gpu_offload() }
     }
 
     /// Actual context size of the loaded model (0 when unloaded).
@@ -714,8 +732,15 @@ impl Engine for LlamaEngine {
             }
             normalized
         };
-        let (n_batch, n_ubatch) =
+        let (mut n_batch, mut n_ubatch) =
             auto_plan.map_or((N_BATCH, N_UBATCH), |plan| (plan.n_batch, plan.n_ubatch));
+        if self.embedding_only {
+            // llama.cpp requires n_ubatch >= n_tokens for non-causal attention
+            // (used by pooling embedding models). Sizing ubatch to the context
+            // window prevents 500-800 char CJK chunks from failing ContextOverflow.
+            n_ubatch = n_ctx.clamp(64, 4096).min(n_ctx);
+            n_batch = n_batch.max(n_ubatch);
+        }
         let max_gpu_layers = i32::try_from(facts.n_layer.saturating_add(1)).unwrap_or(i32::MAX);
         let mut applied_gpu_layers =
             if self.tuning.n_gpu_layers.is_some() || config.n_gpu_layers > 0 {

@@ -366,6 +366,12 @@ export type SessionStreamEvent =
       reason: string;
     }
   | {
+      type: "escalating";
+      from_model: string;
+      to_model: string;
+      reason: string;
+    }
+  | {
       type: "finished";
       prompt_tokens: number;
       completion_tokens: number;

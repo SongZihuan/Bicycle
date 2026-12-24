@@ -7,6 +7,8 @@
 //!
 //! Environment knobs:
 //! - `BICYCLE_LLAMA_VULKAN=1`: enable the Vulkan backend (Android/desktop).
+//! - `BICYCLE_LLAMA_METAL=0`: disable Metal on macOS (enabled by default on
+//!   `*-apple-darwin` targets, with the Metal shader library embedded).
 //! - `BICYCLE_LLAMA_OPENMP=1`: enable OpenMP in ggml (off by default).
 //! - `BICYCLE_LLAMA_PROFILE`: CMake build type (default `Release`).
 //! - `CMAKE` / `PATH`: locate cmake; the Android SDK and Visual Studio
@@ -34,6 +36,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", header.display());
     println!("cargo:rerun-if-env-changed=BICYCLE_LLAMA_CPP_DIR");
     println!("cargo:rerun-if-env-changed=BICYCLE_LLAMA_VULKAN");
+    println!("cargo:rerun-if-env-changed=BICYCLE_LLAMA_METAL");
     println!("cargo:rerun-if-env-changed=BICYCLE_HOST_CC");
     println!("cargo:rerun-if-env-changed=BICYCLE_HOST_CXX");
     println!("cargo:rerun-if-env-changed=BICYCLE_GLSLC");
@@ -115,6 +118,18 @@ fn ensure_llama_cpp(llama_dir: &Path, explicit_dir: bool) {
     );
 }
 
+/// Resolve Metal compilation: default ON on macOS targets, overridable with
+/// `BICYCLE_LLAMA_METAL=1/0`. Never enabled on non-Apple targets.
+fn metal_enabled(target: &str) -> bool {
+    if !target.contains("apple-darwin") {
+        return false;
+    }
+    match env::var("BICYCLE_LLAMA_METAL") {
+        Ok(value) => matches!(value.as_str(), "1" | "ON" | "on" | "true"),
+        Err(_) => true,
+    }
+}
+
 fn build_llama_cpp(llama_dir: &Path, target: &str, ndk: Option<&Path>) -> PathBuf {
     let mut cfg = cmake::Config::new(llama_dir);
     let profile = env::var("BICYCLE_LLAMA_PROFILE").unwrap_or_else(|_| "Release".into());
@@ -146,6 +161,13 @@ fn build_llama_cpp(llama_dir: &Path, target: &str, ndk: Option<&Path>) -> PathBu
                 "OFF"
             },
         );
+
+    // Metal acceleration is on by default for Mac PC builds (Apple Silicon
+    // and Intel Macs). Embedding the shader library makes the static binary
+    // self-contained at runtime (no external .metallib lookup).
+    let metal = metal_enabled(target);
+    cfg.define("GGML_METAL", if metal { "ON" } else { "OFF" })
+        .define("GGML_METAL_EMBED_LIBRARY", if metal { "ON" } else { "OFF" });
 
     // Vulkan cross-builds need a HOST-side shader generator. Without an
     // explicit host compiler, CMake finds the NDK clang on
