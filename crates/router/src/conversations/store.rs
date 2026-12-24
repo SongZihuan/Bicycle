@@ -1,6 +1,6 @@
 //! Persistent chat history (SQLite).
 //!
-//! History lives on the PC (docs/architecture.md D6): the phone only keeps a
+//! History lives on the PC (docs/roadmap.md D6): the phone only keeps a
 //! throwaway KV cache. Schema mirrors docs/worker-protocol.md appendix B.
 
 use std::{

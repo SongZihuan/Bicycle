@@ -26,7 +26,7 @@ chat.rs：模型调用编排
 
 1. HTTP 层不直接操作 `worker_link`。
 2. `/v1/chat/completions`（OpenAI 兼容）与 `/control/sessions/{id}/messages`（原生事件）共用 `chat::dispatch_chat` 与 `chat::TurnRecorder`。
-3. 手机端只持有临时 KV，历史永远在 PC 端 SQLite（架构文档 D6）。
+3. 手机端只持有临时 KV，历史永远在 PC 端 SQLite（[roadmap.md](roadmap.md) D6）。
 
 ---
 

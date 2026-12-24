@@ -1,6 +1,6 @@
 //! PC-side control plane for Bicycle.
 //!
-//! Layering (see `docs/architecture.md`):
+//! Layering (see `ARCHITECTURE.md`):
 //!
 //! - [`control`]: pairing & API keys (`control::access`), model catalog/downloads
 //!   (`control::models`), discovery, registry, worker links and scheduling (`control::nodes`).

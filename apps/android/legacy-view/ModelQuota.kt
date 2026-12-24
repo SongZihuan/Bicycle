@@ -4,7 +4,7 @@ import android.os.StatFs
 import java.io.File
 
 /**
- * Disk budget for synced models (docs/architecture.md D4):
+ * Disk budget for synced models (docs/roadmap.md D4):
  * `min(configured, available - reserve)`.
  *
  * The reserve keeps Android and other apps from running out of space, while

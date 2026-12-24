@@ -11,7 +11,7 @@
     BICYCLE_EMBED_MODEL     入库用的嵌入模型；默认同 BICYCLE_MODEL
 
 运行:
-    python examples/kb_assistant.py docs/architecture.md "手机端如何做模型切换？"
+    python examples/kb_assistant.py docs/model-lifecycle.md "手机端如何做模型切换？"
 """
 
 import json

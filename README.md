@@ -92,7 +92,7 @@ Bicycle 是一个局域网内自托管的推理系统：
 └────────────────────────────────────────────────────────────────────┘
 ```
 
-设计原则：控制面与数据面分离、协议先行、把手机当不可靠节点、推理进程隔离。完整设计见 [docs/architecture.md](docs/architecture.md)。
+设计原则：控制面与数据面分离、协议先行、把手机当不可靠节点、推理进程隔离。完整架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 端口约定：
 
@@ -356,8 +356,11 @@ bicycle/
 
 | 文档 | 内容 |
 |---|---|
+| [ARCHITECTURE.md](ARCHITECTURE.md) | 当前系统架构总览、目录依赖、进程模型与通信协议 |
+| [AGENTS.md](AGENTS.md) | 开发者与 AI Agent 协作规范、常用命令与踩坑点 |
 | [docs/development.md](docs/development.md) | 开发环境搭建：Node 22 + pnpm、Rust、Tauri CLI、Android Studio |
-| [docs/architecture.md](docs/architecture.md) | 总体架构、模型管理、运行、发现配对、调度、容量估算、路线图 |
+| [docs/model-lifecycle.md](docs/model-lifecycle.md) | 模型仓库、同步与配额/LRU、运行隔离、切换与温控策略 |
+| [docs/roadmap.md](docs/roadmap.md) | 硬件约束、容量估算、V1–V3 路线图与已决设计记录 |
 | [docs/android-app.md](docs/android-app.md) | Android App 页面结构、状态流、依赖与目录 |
 | [docs/http-api.md](docs/http-api.md) | HTTP API、三层鉴权、API key 设计、会话映射 |
 | [docs/worker-protocol.md](docs/worker-protocol.md) | Worker ↔ Router gRPC 协议 |

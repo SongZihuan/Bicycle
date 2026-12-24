@@ -18,4 +18,3 @@ apps/android/local.properties
 apps/android/keystore/
 apps/android/keystore.properties
 docs/agent-crate-extraction.md
-AGENTS.md

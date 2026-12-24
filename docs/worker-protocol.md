@@ -2,7 +2,7 @@
 
 > 版本：v0.2（草案）
 > 日期：2026-12-18
-> 关联：`docs/architecture.md`（总体架构 v0.1）
+> 关联：[ARCHITECTURE.md](../ARCHITECTURE.md)（当前系统架构总览）
 > 范围：PC Router ↔ Android Worker 的控制面与推理通道（V1 单 worker，为 V2 多 worker 预留）
 
 ---
@@ -619,8 +619,10 @@ Bicycle/
 │   ├── worker-core/       # 平台无关 worker 逻辑（已有，新增 session/runner/engine/sync）
 │   └── llama-sys/         # llama.cpp FFI（后续）
 ├── docs/
-│   ├── architecture.md    # 总体架构（已有）
+│   ├── model-lifecycle.md # 模型管理与运行策略
+│   ├── roadmap.md         # 路线图、容量估算与已决设计
 │   └── worker-protocol.md # 本文档
+├── ARCHITECTURE.md        # 当前系统架构总览
 └── Cargo.toml
 ```
 

@@ -3,7 +3,7 @@ package dev.bicycle.app.discovery
 /**
  * Decides whether a discovered router can be adopted automatically.
  *
- * mDNS is only a hint, never trust (docs/architecture.md §8): a candidate is
+ * mDNS is only a hint, never trust (ARCHITECTURE.md): a candidate is
  * accepted only when its identity agrees with the saved pairing. A known
  * identity that disagrees is a hard reject, even if another identity matches.
  */
