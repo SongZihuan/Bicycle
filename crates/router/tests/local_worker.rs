@@ -9,12 +9,12 @@ use std::{
 use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
 use bicycle_router::{
     config::{LocalWorkerConfig, RepoConfig, RouterConfig},
-    local_worker,
-    pairing::PairingManager,
-    registry::DeviceRegistry,
-    repo::ModelRepository,
-    scheduler::Scheduler,
-    worker_link::WorkerLink,
+    control::local_worker,
+    control::pairing::PairingManager,
+    control::registry::DeviceRegistry,
+    control::repo::ModelRepository,
+    control::scheduler::Scheduler,
+    control::worker_link::WorkerLink,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_stream::wrappers::TcpListenerStream;

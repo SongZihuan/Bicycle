@@ -11,6 +11,7 @@ bind = "0.0.0.0"          # 监听所有网卡，手机才能连进来
 port = 8443              # HTTP API（/v1、/ui、/healthz、模型下载）
 worker_port = 8444       # 手机 worker 的 gRPC 端口
 tls = true               # worker 链路启用 TLS（仅调试时可关闭）
+http_tls = false         # HTTP API 也走 TLS（生产建议开启，或由反向代理终结 TLS）
 router_name = "Bicycle Router"  # 配对时手机上显示的名字
 # advertise_host = "192.168.1.10"  # 二维码里嵌入的地址；默认自动检测局域网地址
 mdns = true              # mDNS 发现（需要网络支持）
@@ -60,3 +61,39 @@ file = true              # 同时写入滚动日志文件
 # dir = "C:/Users/me/.bicycle/logs"
 file_prefix = "router"   # 文件名: router.<YYYY-MM-DD>
 max_files = 7            # 保留最近 7 个文件，0 表示全部保留
+
+# 外部 MCP 工具服务器（stdio）：路由端作为 MCP 客户端连接。
+# 开启 auto_execute_tools 的请求会自动获得 mcp__<server>__<tool> 工具。
+# [mcp.servers.filesystem]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/docs"]
+# env = { NODE_NO_WARNINGS = "1" }
+# cwd = "/path/to/project"
+
+# 路由端 agent：工具权限与审计。
+# [agent]
+# allowed_tools = ["read_file", "kb_search"]      # 空 = 允许所有已注册工具
+# denied_tools = ["mcp__filesystem__write_file"]  # 优先于 allow，支持 "*"
+# max_tool_rounds = 4
+# workspace_roots = ["/Users/me/projects", "D:/work"]  # 允许会话选择的外部工作区目录（绝对路径）
+
+# 小模型任务路由：请求里写 "model": "auto" 时，先用分类模型（或关键词兜底）
+# 判断意图，再按规则选择真正执行的模型。
+# [routing]
+# enabled = true
+# classifier_model = "qwen2.5-0.5b-instruct-q4_k_m"  # 留空 = 只用关键词启发式
+# classifier_max_tokens = 8
+# classifier_timeout_secs = 5
+# tool_selector_model = "qwen2.5-0.5b-instruct-q4_k_m"  # auto_execute_tools 时先由 SLM 选第一个工具；留空用 classifier_model
+# tool_selector_max_tokens = 256
+# tool_selector_timeout_secs = 20
+# default_model = "qwen2.5-7b-instruct-q4_k_m"       # 没有规则命中时使用
+#
+# [[routing.rules]]
+# intent = "small_talk"   # small_talk | kb_question | tool_use | long_context | code | other
+# model = "qwen2.5-0.5b-instruct-q4_k_m"
+#
+# [[routing.rules]]
+# intent = "tool_use"
+# model = "qwen2.5-7b-instruct-q4_k_m"
+# device = "phone-1"     # 可选：优先节点；不能服务或不健康时自动回退

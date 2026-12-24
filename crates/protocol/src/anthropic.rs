@@ -194,19 +194,23 @@ pub enum StopReason {
     ToolUse,
 }
 
+/// One block of an assistant response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TextBlock {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub text: String,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseBlock {
+    Text {
+        text: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
 }
 
-impl TextBlock {
-    pub fn new(text: impl Into<String>) -> Self {
-        Self {
-            kind: BLOCK_TEXT.into(),
-            text: text.into(),
-        }
+impl ResponseBlock {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
     }
 }
 
@@ -217,7 +221,7 @@ pub struct MessagesResponse {
     pub kind: String,
     pub role: Role,
     pub model: String,
-    pub content: Vec<TextBlock>,
+    pub content: Vec<ResponseBlock>,
     pub stop_reason: Option<StopReason>,
     pub stop_sequence: Option<String>,
     pub usage: Usage,
@@ -286,16 +290,21 @@ impl StreamEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContentBlockStart {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub text: String,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentBlockStart {
+    Text {
+        text: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
 }
 
 impl ContentBlockStart {
     pub fn text() -> Self {
-        Self {
-            kind: BLOCK_TEXT.into(),
+        Self::Text {
             text: String::new(),
         }
     }
@@ -305,6 +314,7 @@ impl ContentBlockStart {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlockDelta {
     TextDelta { text: String },
+    InputJsonDelta { partial_json: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -414,7 +424,7 @@ mod tests {
     #[test]
     fn response_serializes_like_anthropic() {
         let mut response = MessagesResponse::new("msg_1", "qwen", Usage::new(10, 3));
-        response.content.push(TextBlock::new("你好！"));
+        response.content.push(ResponseBlock::text("你好！"));
         response.stop_reason = Some(StopReason::EndTurn);
 
         let v: Value = serde_json::to_value(&response).unwrap();

@@ -28,10 +28,11 @@ Bicycle 是一个局域网内自托管的推理系统：
 ## 功能特性
 
 - **手机即推理节点**：GGUF 模型在手机上通过 llama.cpp 运行（CPU / Vulkan），PC 只做控制面。
-- **PC 也是 Worker**：默认启用本机 worker（`[local_worker]`），没有手机时也能完整跑通。
+- **本机 Worker（可选特性）**：`router` 默认只做控制面与路由，不编译 llama.cpp；需要 PC 本机推理时可开启 Cargo feature `local-worker`（当前 bootstrap 中暂停挂载，见 [crates/router/src/server.rs](crates/router/src/server.rs)）。
 - **模型只在 PC 下载一次**：PC 维护模型仓库，手机通过局域网同步（断点续传 + sha256 校验）。
 - **扫码配对 + 自动重连**：二维码一次性配对，之后 mDNS 自动发现、TLS 指纹校验、断线指数退避重连；mDNS 被屏蔽时可用缓存地址或 UDP 广播兜底。
 - **OpenAI / Anthropic 兼容接口**：`/v1/models`、`/v1/chat/completions`（SSE 流式）、`/v1/conversations` 全套会话 API，以及 `/v1/messages`（Anthropic Messages，SSE 流式），可直接接入 OpenAI SDK、Anthropic SDK（含 Claude Code）、脚本和 Agent。
+- **工具调用与 JSON 约束输出**：`/v1/chat/completions` 支持 OpenAI `tools` / `tool_choice`，以及 `response_format`（JSON 对象 / JSON Schema）；worker 端用 GBNF 语法约束小模型输出，工具历史自动回放。
 - **多层鉴权**：`/v1` 用 API key，`/control` 用配对令牌，手机端用设备令牌，互不复用。
 - **桌面控制台**：设备管理、模型仓库、对话、日志、API 密钥一屏管理。
 
@@ -198,9 +199,9 @@ max_size_gb = 200
 default_ctx = 8192       # 默认上下文长度
 switch_busy_policy = "drain"
 
-[local_worker]
-enabled = true           # PC 自己也当 worker
-n_gpu_layers = 0         # 有显卡时可调大
+# [local_worker]          # 预留配置段；需编译时加 `--features local-worker` 并启用代码中的 local_worker 启动项
+# enabled = false
+# n_gpu_layers = 0
 
 [api]
 # key = "sk-..."         # 旧式单一 key；新 key 建议在 UI 里创建
@@ -327,14 +328,22 @@ curl http://127.0.0.1:8443/v1/conversations/<conversation_id>/items \
 ```
 bicycle/
 ├── crates/
-│   ├── protocol/          # protobuf、共享类型、版本号
-│   ├── router/            # PC 控制面：仓库、文件服务、发现、调度、HTTP API
+│   ├── protocol/          # protobuf、OpenAI/Anthropic wire 类型、TLS 与配对协议
+│   ├── router/            # PC 端（bicycle-router）：领域服务 + HTTP 适配层
+│   │   └── src/
+│   │       ├── state.rs   # 共享 AppState（HTTP 组合根注入，提供各领域 Context）
+│   │       ├── server.rs  # 组合根：装配各服务并启动监听
+│   │       ├── control/   # 控制面领域：access/（配对、API Key）、models/（仓库、下载）、nodes/（发现、注册、worker_link、调度）
+│   │       ├── inference/ # 推理领域：InferenceContext、放置与流式 pump（chat.rs）、embeddings.rs、SLM 路由、GBNF、tools.rs
+│   │       ├── conversations/ # 会话领域：store.rs（SQLite）+ service.rs（ConversationContext、轮次编排）
+│   │       ├── kb/        # 知识库领域：store.rs（向量/分块）+ service.rs（KbContext、检索与 RAG 编排）
+│   │       ├── agent/     # Agent 领域：runner.rs 工具循环、tools.rs 提示词、workspace.rs 沙箱、MCP 与审计
+│   │       └── api/       # 薄传输适配层：v1/、control/、public.rs + auth.rs / errors.rs / sse.rs
 │   ├── worker-core/       # 手机端 Rust：同步、存储、状态机、队列、KV
 │   ├── worker-llama/      # LlamaEngine：llama.cpp 的 Engine 实现
 │   ├── worker-android/    # Android JNI 桥
 │   ├── llama-sys/         # llama.cpp / GGUF 原始 FFI 绑定
-│   ├── llama-server-sys/  # llama-server 入口的 C shim 绑定
-│   └── ui/                # Tauri 桌面端（src-tauri + React）
+│   └── desktop/           # Tauri 桌面端（src-tauri + React 前端 src/）
 ├── android/               # Gradle 工程：Compose UI、前台服务、通知、权限、NSD
 ├── docs/                  # 架构、协议、API、Android App 等文档
 ├── examples/              # 配置与调用示例
@@ -345,11 +354,13 @@ bicycle/
 
 | 文档 | 内容 |
 |---|---|
+| [docs/development.md](docs/development.md) | 开发环境搭建：Node 22 + pnpm、Rust、Tauri CLI、Android Studio |
 | [docs/architecture.md](docs/architecture.md) | 总体架构、模型管理、运行、发现配对、调度、容量估算、路线图 |
 | [docs/android-app.md](docs/android-app.md) | Android App 页面结构、状态流、依赖与目录 |
 | [docs/http-api.md](docs/http-api.md) | HTTP API、三层鉴权、API key 设计、会话映射 |
 | [docs/worker-protocol.md](docs/worker-protocol.md) | Worker ↔ Router gRPC 协议 |
 | [docs/chat-sessions.md](docs/chat-sessions.md) | 会话与消息存储 |
+| [docs/kb-assistant.md](docs/kb-assistant.md) | 私有知识库助手：入库、检索、带引用回答与工具路线 |
 | [docs/llama-cpp.md](docs/llama-cpp.md) | llama.cpp 集成与绑定范围 |
 
 ## 常见问题

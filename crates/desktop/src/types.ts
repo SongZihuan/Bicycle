@@ -177,6 +177,8 @@ export interface SessionSummary {
   id: string;
   title: string;
   model_id: string;
+  /** Workspace subdirectory for `@` files and tools ("" = root). */
+  workspace: string;
   created_at: number;
   updated_at: number;
   message_count: number;
@@ -290,3 +292,88 @@ export type SessionStreamEvent =
       user_message_id: number | null;
       assistant_message_id: number | null;
     };
+
+// ---------------------------------------------------------------- knowledge
+
+export interface KbCollection {
+  id: string;
+  name: string;
+  embedding_model: string;
+  created_at: number;
+  document_count: number;
+  chunk_count: number;
+}
+
+export interface KbDocument {
+  id: string;
+  collection_id: string;
+  name: string;
+  chunk_count: number;
+  created_at: number;
+}
+
+export interface KbChunkHit {
+  chunk_id: number;
+  document_id: string;
+  document_name: string;
+  chunk_index: number;
+  text: string;
+  score: number;
+}
+
+// ---------------------------------------------------------------- workspace
+
+/** One file under the router's workspace directory. */
+export interface WorkspaceFile {
+  /** Path relative to the workspace root, `/`-separated. */
+  path: string;
+  size: number;
+}
+
+export interface WorkspaceListing {
+  files: WorkspaceFile[];
+  /** The walk hit its limit; narrow the query to see the rest. */
+  truncated: boolean;
+}
+
+export interface WorkspaceFileContent {
+  path: string;
+  content: string;
+  /** The file exceeded the router's 256 KiB cap and was cut. */
+  truncated: boolean;
+}
+
+/** One stored chunk of a document, without its vector. */
+export interface KbChunk {
+  id: number;
+  document_id: string;
+  chunk_index: number;
+  text: string;
+  dims: number;
+}
+
+/** One retrieved source backing a knowledge-base answer. */
+export interface KbCitation {
+  index: number;
+  chunk_id: number;
+  document_id: string;
+  document_name: string;
+  chunk_index: number;
+  score: number;
+  text: string;
+}
+
+export interface KbQueryResponse {
+  answer: string;
+  citations: KbCitation[];
+  usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null;
+  model: string;
+}
+
+/** One selectable workspace directory in the composer picker. */
+export interface WorkspaceDir {
+  /** Stored on the session: `""`, a relative subdirectory, or an absolute path. */
+  value: string;
+  label: string;
+  group: string;
+}

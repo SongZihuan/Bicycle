@@ -236,14 +236,19 @@ pub struct ChatCompletionRequest {
     /// llama.cpp-style extension: repetition penalty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_penalty: Option<f32>,
-    /// Parsed only so the router can reject it explicitly (V1 has no tool
-    /// engine); keeping the raw value avoids losing unknown shapes.
+    /// Tools offered by the client, OpenAI shape. The router constrains the
+    /// model to a JSON envelope and converts it to `tool_calls`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<serde_json::Value>,
+    /// Bicycle extension: execute the offered tools on the router and keep
+    /// generating until the model answers, instead of returning `tool_calls`
+    /// to the client. Non-streaming only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_execute_tools: Option<bool>,
 }
 
 impl ChatCompletionRequest {

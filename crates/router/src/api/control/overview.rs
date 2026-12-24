@@ -1,0 +1,201 @@
+//! `GET /control/overview` and overview view types.
+
+use axum::{Json, extract::State, http::HeaderMap, response::Response};
+use serde::Serialize;
+
+use bicycle_protocol::{
+    manifest::ModelSource,
+    v1::{self, RuntimeState},
+    version::PROTOCOL_VERSION,
+};
+
+use crate::{api::auth::authorize, state::AppState};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Overview {
+    pub router: RouterView,
+    pub workers: Vec<WorkerView>,
+    pub models: Vec<ModelView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RouterView {
+    pub id: String,
+    pub name: String,
+    pub protocol_version: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkerView {
+    pub device_id: String,
+    pub name: String,
+    /// OS family reported at registration: `android`, `pc`, ...
+    pub platform: Option<String>,
+    /// Marketing model name reported at registration.
+    pub model: Option<String>,
+    /// OS version reported at registration.
+    pub os_version: Option<String>,
+    pub online: bool,
+    pub active_model: Option<String>,
+    pub installed_models: Vec<String>,
+    pub battery_percent: u32,
+    pub temp_c: f32,
+    pub queue_depth: u32,
+    pub tokens_per_sec: f32,
+    pub backend: String,
+    pub runtime_state: String,
+    pub last_addr: Option<String>,
+    /// The device is in the paired-device registry (so it can be managed).
+    pub paired: bool,
+    /// Last successful registration, unix seconds as reported by the worker.
+    pub last_seen: Option<String>,
+    /// Worker app version reported at registration.
+    pub app_version: Option<String>,
+    /// Model the phone runs by default, reported at registration even while
+    /// nothing is loaded.
+    pub default_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelView {
+    pub id: String,
+    pub display_name: String,
+    pub family: Option<String>,
+    pub quant: Option<String>,
+    pub params_b: Option<f32>,
+    pub size_bytes: u64,
+    pub n_ctx_max: u32,
+    pub n_ctx_default: Option<u32>,
+    /// Builtin badge key or image URL, when the manifest sets one.
+    pub logo: Option<String>,
+    /// The GGUF file is present in the repository.
+    pub downloaded: bool,
+    /// Download addresses from the manifest, in priority order.
+    pub sources: Vec<ModelSource>,
+}
+
+/// `GET /control/overview`: router identity, every paired/connected worker and the
+/// model repository in one snapshot (the UI polls this).
+pub async fn overview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Overview>, Response> {
+    authorize(&state, &headers)?;
+
+    let statuses = state.workers.list().await;
+    let registry = state.registry.lock().expect("registry poisoned");
+
+    let mut workers: Vec<WorkerView> = Vec::new();
+    for entry in registry.iter() {
+        let status = statuses.iter().find(|s| s.device_id == entry.id);
+        workers.push(WorkerView {
+            device_id: entry.id.clone(),
+            name: entry.name.clone(),
+            platform: entry.platform.clone(),
+            model: entry.model.clone(),
+            os_version: entry.os_version.clone(),
+            online: status.is_some(),
+            active_model: status.and_then(|s| non_empty(&s.active_model)),
+            installed_models: status
+                .map(|s| s.installed_models.clone())
+                .unwrap_or_default(),
+            battery_percent: status.map(|s| s.battery_percent).unwrap_or(0),
+            temp_c: status.map(|s| s.temp_c).unwrap_or(0.0),
+            queue_depth: status.map(|s| s.queue_depth).unwrap_or(0),
+            tokens_per_sec: status.map(|s| s.tokens_per_sec).unwrap_or(0.0),
+            backend: status
+                .map(|s| backend_name(s.backend).to_owned())
+                .unwrap_or_default(),
+            runtime_state: status
+                .map(|s| runtime_state_name(s.runtime_state).to_owned())
+                .unwrap_or_else(|| "offline".to_owned()),
+            last_addr: entry.last_addr.clone(),
+            paired: true,
+            last_seen: entry.last_seen.clone(),
+            app_version: entry.app_version.clone(),
+            default_model: entry.default_model.clone(),
+        });
+    }
+    // Workers that connected without a registry entry (tests, manual pairing).
+    for status in &statuses {
+        if registry.get(&status.device_id).is_none() {
+            workers.push(WorkerView {
+                device_id: status.device_id.clone(),
+                name: status.device_id.clone(),
+                platform: None,
+                model: None,
+                os_version: None,
+                online: true,
+                active_model: non_empty(&status.active_model),
+                installed_models: status.installed_models.clone(),
+                battery_percent: status.battery_percent,
+                temp_c: status.temp_c,
+                queue_depth: status.queue_depth,
+                tokens_per_sec: status.tokens_per_sec,
+                backend: backend_name(status.backend).to_owned(),
+                runtime_state: runtime_state_name(status.runtime_state).to_owned(),
+                last_addr: None,
+                paired: false,
+                last_seen: None,
+                app_version: None,
+                default_model: None,
+            });
+        }
+    }
+
+    let models = state
+        .repo
+        .list()
+        .into_iter()
+        .map(|m| ModelView {
+            id: m.id.clone(),
+            display_name: m.display_name.clone(),
+            family: m.family.clone(),
+            quant: m.quant.clone(),
+            params_b: m.params_b,
+            size_bytes: m.size_bytes,
+            n_ctx_max: m.n_ctx_max,
+            n_ctx_default: m.n_ctx_default,
+            logo: m.logo.clone(),
+            downloaded: state.repo.is_downloaded(&m),
+            sources: m.sources.clone(),
+        })
+        .collect();
+
+    let identity = state.pairing.identity();
+    Ok(Json(Overview {
+        router: RouterView {
+            id: identity.router_id.clone(),
+            name: identity.router_name.clone(),
+            protocol_version: PROTOCOL_VERSION,
+        },
+        workers,
+        models,
+    }))
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn backend_name(value: i32) -> &'static str {
+    match v1::Backend::try_from(value) {
+        Ok(v1::Backend::Cpu) => "cpu",
+        Ok(v1::Backend::Vulkan) => "vulkan",
+        Ok(v1::Backend::Metal) => "metal",
+        Ok(v1::Backend::Qnn) => "qnn",
+        Ok(v1::Backend::Coreml) => "coreml",
+        _ => "unknown",
+    }
+}
+
+fn runtime_state_name(value: i32) -> &'static str {
+    match RuntimeState::try_from(value) {
+        Ok(RuntimeState::Unloaded) => "unloaded",
+        Ok(RuntimeState::Loading) => "loading",
+        Ok(RuntimeState::Ready) => "ready",
+        Ok(RuntimeState::Unloading) => "unloading",
+        Ok(RuntimeState::Failed) => "failed",
+        _ => "unknown",
+    }
+}

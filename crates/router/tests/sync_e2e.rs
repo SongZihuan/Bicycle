@@ -16,14 +16,14 @@ use axum::{
 use bicycle_protocol::v1::{ModelWanted, RepoListRequest, WorkerMessage, worker_message};
 use bicycle_router::{
     config::{RepoConfig, RouterConfig},
-    downloader::DownloadManager,
+    control::downloader::DownloadManager,
+    control::pairing::PairingManager,
+    control::registry::DeviceRegistry,
+    control::repo::ModelRepository,
+    control::scheduler::Scheduler,
+    control::worker_link::{ModelPull, WorkerLink},
+    conversations::store::SessionStore,
     http::{AppState, build_router},
-    pairing::PairingManager,
-    registry::DeviceRegistry,
-    repo::ModelRepository,
-    scheduler::Scheduler,
-    session::SessionStore,
-    worker_link::{ModelPull, WorkerLink},
 };
 use bicycle_worker_core::{
     engine::MockEngine,
@@ -210,8 +210,15 @@ async fn sync_then_switch_over_the_control_api() {
         workers: connections.clone(),
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
+        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
+        audit: std::sync::Arc::new(
+            bicycle_router::agent::audit::AuditLog::open_in_memory()
+                .await
+                .unwrap(),
+        ),
         runtimes: Default::default(),
         downloads,
     });
@@ -412,8 +419,15 @@ async fn phone_lists_repo_and_pulls_a_model() {
         workers: connections.clone(),
         scheduler,
         pairing,
-        api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
+        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
+        audit: std::sync::Arc::new(
+            bicycle_router::agent::audit::AuditLog::open_in_memory()
+                .await
+                .unwrap(),
+        ),
         runtimes: Default::default(),
         downloads,
     });

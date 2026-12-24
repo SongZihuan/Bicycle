@@ -13,14 +13,14 @@ use axum::{
 };
 use bicycle_router::{
     config::RouterConfig,
-    downloader::DownloadManager,
+    control::downloader::DownloadManager,
+    control::pairing::PairingManager,
+    control::registry::DeviceRegistry,
+    control::repo::ModelRepository,
+    control::scheduler::Scheduler,
+    control::worker_link::ConnectionManager,
+    conversations::store::{MessageMeta, MessageStatus, SessionStore},
     http::{AppState, build_router},
-    pairing::PairingManager,
-    registry::DeviceRegistry,
-    repo::ModelRepository,
-    scheduler::Scheduler,
-    session::{MessageMeta, MessageStatus, SessionStore},
-    worker_link::ConnectionManager,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -96,8 +96,15 @@ async fn sessions_crud_pagination_and_auth() {
         workers: ConnectionManager::new(),
         scheduler: Arc::new(tokio::sync::Mutex::new(Scheduler::default())),
         pairing,
-        api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         sessions: sessions.clone(),
+        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
+        audit: std::sync::Arc::new(
+            bicycle_router::agent::audit::AuditLog::open_in_memory()
+                .await
+                .unwrap(),
+        ),
         runtimes: Default::default(),
         downloads,
     });

@@ -14,14 +14,14 @@ use axum::{
 use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
 use bicycle_router::{
     config::{RepoConfig, RouterConfig},
-    downloader::DownloadManager,
+    control::downloader::DownloadManager,
+    control::pairing::PairingManager,
+    control::registry::{DeviceEntry, DeviceRegistry},
+    control::repo::ModelRepository,
+    control::scheduler::Scheduler,
+    control::worker_link::{ConnectionManager, WorkerLink},
+    conversations::store::SessionStore,
     http::{AppState, build_router},
-    pairing::PairingManager,
-    registry::{DeviceEntry, DeviceRegistry},
-    repo::ModelRepository,
-    scheduler::Scheduler,
-    session::SessionStore,
-    worker_link::{ConnectionManager, WorkerLink},
 };
 use bicycle_worker_core::{
     engine::MockEngine,
@@ -187,8 +187,15 @@ async fn retries_on_another_worker_when_the_first_fails_before_tokens() {
         scheduler,
         pairing,
         sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
+        kb: std::sync::Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
+        audit: std::sync::Arc::new(
+            bicycle_router::agent::audit::AuditLog::open_in_memory()
+                .await
+                .unwrap(),
+        ),
         runtimes: Default::default(),
-        api_keys: Arc::new(bicycle_router::api_keys::ApiKeyStore::in_memory()),
+        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
         downloads,
     });
 

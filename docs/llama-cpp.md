@@ -41,7 +41,7 @@ Bicycle 优先绑定它们底下的库接口；`llama-server` 例外，见 §3�
 | `tools/llama-bench`、`batched-bench`、`perplexity`、`imatrix` | 基准与评估 | 不绑定；用 `LlamaEngine` 自身的统计指标代替 |
 | `tools/rpc` | `rpc-server`，跨设备流水线并行 | V2.2 再接入（Android 上交叉编译 `rpc-server`，见架构文档 §11.3） |
 | `tools/mtmd` | 多模态（mmproj） | V3 |
-| `tools/fit-params` | 按内存推算加载参数 | 暂不绑定；手机端参数策略先走静态默认值 |
+| `tools/fit-params` | 按内存推算加载参数 | 不绑定 CLI；`worker-llama` 自己按模型元数据与可用内存推导（见 §4） |
 | `tools/server` | `llama-server`：核心调度（`server-context`）与 HTTP/OAI 应用（`server.cpp` + `main.cpp`） | 由 `crates/llama-server-sys` 经 C shim 绑定 `server.cpp` 的入口，见 §3 |
 | `cli`、`completion`、`connect`、`tts`、`cvector-generator`、`export-lora`、`tuning`、`results` | 上层应用与实验工具 | 不绑定（router 自己实现 OpenAI API） |
 | `common/` | 工具共用的 C++ 库：Jinja 聊天模板、采样封装、语法转换等 | 仅作为 `server-context` 的依赖被链接（`llama-server-sys`）；`worker-llama` 不直接使用 |
@@ -93,8 +93,18 @@ cargo test -p bicycle-llama-server-sys --test smoke -- --nocapture
 
 - `LlamaEngine` 实现 `worker_core::engine::Engine`，在 runner 的专用线程上
   调用 llama.cpp，原始指针不跨线程。
-- KV cache 默认 Q8_0；模型 head 维度不兼容时自动回退 F16。
-- 权重走 mmap，不 mlock；上下文默认 8192。
+- 默认自动调优（Android 端 `EnginePrefs.autoTune`）：按 `/proc/meminfo` 的
+  `MemAvailable`、模型元数据（权重大小、层数、KV 头数、head 维度、
+  训练上下文）推导 KV 精度、上下文上限、批大小、加载方式与 GPU 卸载。
+  规则在 `crates/worker-llama/src/tuning.rs`，纯函数并有单测。
+- 参数优先级统一为：**用户指定 > CPU 校准 > 引擎自动**。`EnginePrefs` 只把
+  需要覆盖的值放进 options JSON；未下发的字段才由引擎推导或校准。
+- CPU 校准（`ThreadCalibration` / `LlamaEngine::calibrate_threads`）用 32 token
+  预填 + 4 token 解码实测若干线程数：解码吞吐选 `n_threads`，预填吞吐选
+  `n_threads_batch`，候选需快 5% 才替换当前值。校准后 KV 清空、线程恢复，
+  结果按 SoC/机型/ABI 与模型 id 保存。多数手机没有 GPU 后端，因此不校准 GPU。
+- 手动模式下：KV 默认 Q8_0（模型 head 维度不兼容时自动回退 F16）、上下文默认
+  8192、加载方式默认 mlock（放不下时回退 mmap）。
 - 取消通过 `llama_set_abort_callback` + 原子标志，采样后按 UTF-8 边界输出。
 - 桌面测试用 `target/test-models/stories15M-q4_0.gguf`：
   `$env:BICYCLE_TEST_MODEL = "..."; cargo test -p bicycle-worker-llama --test real_model`

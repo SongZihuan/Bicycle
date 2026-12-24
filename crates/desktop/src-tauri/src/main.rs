@@ -3,9 +3,8 @@
 
 use bicycle_router::{
     config::{RouterConfig, default_config_path},
-    logging,
-    pairing::PairingManager,
-    server,
+    control::pairing::PairingManager,
+    logging, server,
 };
 use serde::Serialize;
 use tauri::Manager;

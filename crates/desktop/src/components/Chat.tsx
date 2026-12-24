@@ -2,9 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   createSession,
+  createWorkspaceDir,
   deleteSession,
   fetchSession,
   fetchSessions,
+  fetchWorkspaceDirs,
+  fetchWorkspaceFile,
+  fetchWorkspaceFiles,
   streamSessionMessage,
   updateSession,
 } from "../api";
@@ -14,6 +18,8 @@ import type {
   SessionSummary,
   StoredMessage,
   WorkerView,
+  WorkspaceDir,
+  WorkspaceFile,
 } from "../types";
 import { GenerationPanel } from "./chat/GenerationPanel";
 import { Markdown } from "./chat/Markdown";
@@ -67,6 +73,12 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
 async function copyText(text: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(text);
@@ -104,6 +116,20 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   /** Per-turn sampling overrides; empty fields use the router defaults. */
   const [generation, setGeneration] = useState<GenerationSettings>({});
   const [showGeneration, setShowGeneration] = useState(false);
+  /** Open `@` picker: token span in the input, filter text and highlighted row. */
+  const [mention, setMention] = useState<{
+    start: number;
+    end: number;
+    query: string;
+    index: number;
+  } | null>(null);
+  const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFile[] | null>(null);
+  const [mentionLoading, setMentionLoading] = useState(false);
+  /** Files locked to this composer; their content is added on send. */
+  const [attachments, setAttachments] = useState<WorkspaceFile[]>([]);
+  /** Selectable workspace directories and the draft session's choice. */
+  const [workspaceDirs, setWorkspaceDirs] = useState<WorkspaceDir[]>([]);
+  const [draftWorkspace, setDraftWorkspace] = useState("");
 
   const abortRef = useRef<AbortController | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -112,20 +138,38 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   const skipScroll = useRef(false);
   const stick = useRef(true);
   const drafts = useRef(new Map<string, string>());
+  /** Locked files per session, saved/restored with the drafts. */
+  const attachmentDrafts = useRef(new Map<string, WorkspaceFile[]>());
   const inputRef = useRef(input);
+  const attachmentsRef = useRef(attachments);
   const selectedRef = useRef<string | null>(selected);
   const queryRef = useRef(query);
   const searchSeq = useRef(0);
   const copiedTimer = useRef<number | null>(null);
   const firstSearch = useRef(true);
+  const workspaceLoaded = useRef(false);
 
   inputRef.current = input;
   selectedRef.current = selected;
   queryRef.current = query;
+  attachmentsRef.current = attachments;
 
   // -------------------------------------------------------------- derived
 
   const onlineWorkers = useMemo(() => workers.filter((w) => w.online), [workers]);
+
+  /** Workspace directory of the open session (or of the draft). */
+  const workspace =
+    sessions.find((session) => session.id === selected)?.workspace ?? draftWorkspace;
+  const workspaceGroups = useMemo(() => {
+    const groups = new Map<string, WorkspaceDir[]>();
+    for (const dir of workspaceDirs) {
+      const list = groups.get(dir.group);
+      if (list) list.push(dir);
+      else groups.set(dir.group, [dir]);
+    }
+    return [...groups.entries()];
+  }, [workspaceDirs]);
 
   /**
    * Every model the user can reach right now, folded across online devices:
@@ -183,6 +227,18 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   /** The selected model is loaded or installed on an online device. */
   const serving = availability.some((m) => m.id === model);
 
+  const mentionMatches = useMemo(() => {
+    if (!mention || !workspaceFiles) return [];
+    const needle = mention.query.trim().toLowerCase();
+    return workspaceFiles
+      .filter((file) => !needle || file.path.toLowerCase().includes(needle))
+      .slice(0, 8);
+  }, [mention, workspaceFiles]);
+  const mentionActive = Math.min(
+    mention?.index ?? 0,
+    Math.max(mentionMatches.length - 1, 0),
+  );
+
   // Default to a model some device can actually run; an open session keeps
   // its own model even when nothing serves it yet.
   useEffect(() => {
@@ -226,7 +282,10 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
 
   const openSession = useCallback(async (id: string) => {
     // Remember the composer content of the session we are leaving.
-    if (selectedRef.current) drafts.current.set(selectedRef.current, inputRef.current);
+    if (selectedRef.current) {
+      drafts.current.set(selectedRef.current, inputRef.current);
+      attachmentDrafts.current.set(selectedRef.current, attachmentsRef.current);
+    }
     try {
       const detail = await fetchSession(id);
       setSelected(id);
@@ -234,6 +293,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       setNextBefore(detail.messages.next_before);
       setModel(detail.session.model_id);
       setInput(drafts.current.get(id) ?? "");
+      setAttachments(attachmentDrafts.current.get(id) ?? []);
       setPendingUser(null);
       setError(null);
       skipScroll.current = false;
@@ -283,6 +343,18 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     el.style.height = `${Math.min(200, el.scrollHeight)}px`;
   }, [input]);
 
+  useEffect(() => {
+    fetchWorkspaceDirs()
+      .then((value) => setWorkspaceDirs(value.directories))
+      .catch((err) => setError(errorText(err)));
+  }, []);
+
+  // Changing the workspace invalidates the cached @ file list.
+  useEffect(() => {
+    setWorkspaceFiles(null);
+    workspaceLoaded.current = false;
+  }, [workspace]);
+
   useEffect(
     () => () => {
       if (copiedTimer.current) window.clearTimeout(copiedTimer.current);
@@ -291,6 +363,101 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
   );
 
   // -------------------------------------------------------------- actions
+
+  async function changeWorkspace(next: string) {
+    if (!selected) {
+      setDraftWorkspace(next);
+      return;
+    }
+    try {
+      const updated = await updateSession(selected, { workspace: next });
+      setSessions((prev) =>
+        prev.map((session) => (session.id === updated.id ? updated : session)),
+      );
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  async function newWorkspaceDir() {
+    if (workspace.startsWith("/")) return;
+    const name = window.prompt("新子目录名（相对当前工作区）");
+    if (!name?.trim()) return;
+    const path = workspace ? `${workspace}/${name.trim()}` : name.trim();
+    try {
+      const created = await createWorkspaceDir(path);
+      const dirs = await fetchWorkspaceDirs();
+      setWorkspaceDirs(dirs.directories);
+      await changeWorkspace(created.created);
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  async function loadWorkspaceFiles() {
+    setMentionLoading(true);
+    try {
+      const listing = await fetchWorkspaceFiles(undefined, workspace);
+      setWorkspaceFiles(listing.files);
+    } catch (err) {
+      setError(errorText(err));
+      workspaceLoaded.current = false;
+    } finally {
+      setMentionLoading(false);
+    }
+  }
+
+  /** Open/refresh the `@` picker from the caret position. */
+  function detectMention(value: string, caret: number) {
+    const before = value.slice(0, caret);
+    const at = before.lastIndexOf("@");
+    // Only at a word boundary, and never across a line break.
+    if (at < 0 || (at > 0 && !/\s/.test(before[at - 1]))) {
+      setMention(null);
+      return;
+    }
+    const query = before.slice(at + 1);
+    if (query.includes("\n")) {
+      setMention(null);
+      return;
+    }
+    setMention({ start: at, end: caret, query, index: 0 });
+    if (!workspaceLoaded.current) {
+      workspaceLoaded.current = true;
+      void loadWorkspaceFiles();
+    }
+  }
+
+  /** Lock a picked file to the composer and drop its `@query` text. */
+  function pickFile(file: WorkspaceFile) {
+    const token = mention;
+    if (!token) return;
+    setAttachments((prev) =>
+      prev.some((item) => item.path === file.path) ? prev : [...prev, file],
+    );
+    setInput(input.slice(0, token.start) + input.slice(token.end));
+    setMention(null);
+    const caret = token.start;
+    window.requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(caret, caret);
+      }
+    });
+  }
+
+  /** Expand locked files into the text the model receives. */
+  async function composeMessage(text: string, files: WorkspaceFile[]): Promise<string> {
+    if (files.length === 0) return text;
+    const blocks = await Promise.all(
+      files.map(async (file) => {
+        const loaded = await fetchWorkspaceFile(file.path, workspace);
+        return `【文件：${file.path}】\n\`\`\`\n${loaded.content}\n\`\`\`\n`;
+      }),
+    );
+    return blocks.join("\n") + (text.trim() ? `\n${text}` : "");
+  }
 
   function onListScroll() {
     const list = listRef.current;
@@ -309,14 +476,18 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
 
   async function newSession() {
     if (!model || streaming) return;
-    if (selected) drafts.current.set(selected, input);
+    if (selected) {
+      drafts.current.set(selected, input);
+      attachmentDrafts.current.set(selected, attachments);
+    }
     try {
-      const session = await createSession(model);
+      const session = await createSession(model, undefined, workspace);
       setSessions((prev) => [session, ...prev]);
       setSelected(session.id);
       setMessages([]);
       setNextBefore(null);
       setInput("");
+      setAttachments([]);
       setPendingUser(null);
       setError(null);
       stick.current = true;
@@ -376,12 +547,21 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
 
   async function send() {
     const text = input.trim();
-    if (!text || streaming || !model) return;
+    const files = attachments;
+    if ((!text && files.length === 0) || streaming || !model) return;
+
+    let outgoing: string;
+    try {
+      outgoing = await composeMessage(text, files);
+    } catch (err) {
+      setError(errorText(err));
+      return;
+    }
 
     let sessionId = selected;
     if (!sessionId) {
       try {
-        const session = await createSession(model, text);
+        const session = await createSession(model, text || files[0]?.path, workspace);
         setSessions((prev) => [session, ...prev]);
         setSelected(session.id);
         sessionId = session.id;
@@ -394,7 +574,11 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
 
     setInput("");
     drafts.current.delete(sessionId);
-    setPendingUser(text);
+    attachmentDrafts.current.delete(sessionId);
+    setAttachments([]);
+    setPendingUser([text, ...files.map((file) => `@${file.path}`)]
+      .filter(Boolean)
+      .join("\n"));
     setDraft("");
     setPlacement(null);
     setError(null);
@@ -406,7 +590,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
       // Only the new message: the router replays the stored history.
       await streamSessionMessage(
         sessionId,
-        text,
+        outgoing,
         (event) => {
           switch (event.type) {
             case "started":
@@ -479,6 +663,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
     try {
       await deleteSession(id);
       drafts.current.delete(id);
+      attachmentDrafts.current.delete(id);
       const next = sessions.filter((session) => session.id !== id);
       setSessions(next);
       if (selected === id) {
@@ -694,19 +879,106 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
         )}
 
         <div className="composer-card">
+          {mention && (
+            <div className="mention-pop">
+              {mentionLoading ? (
+                <div className="mention-empty muted">加载文件…</div>
+              ) : mentionMatches.length === 0 ? (
+                <div className="mention-empty muted">
+                  {workspaceFiles && workspaceFiles.length === 0
+                    ? "工作区为空：把文件放进路由端数据目录的 workspace/"
+                    : "没有匹配的文件"}
+                </div>
+              ) : (
+                mentionMatches.map((file, index) => (
+                  <button
+                    type="button"
+                    key={file.path}
+                    className={`mention-item ${index === mentionActive ? "on" : ""}`}
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      void pickFile(file);
+                    }}
+                  >
+                    <Icon name="file" size={13} />
+                    <span className="mention-path">{file.path}</span>
+                    <span className="mention-size muted tiny">{formatBytes(file.size)}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+          {attachments.length > 0 && (
+            <div className="attachment-row">
+              {attachments.map((file) => (
+                <span className="attachment-chip" key={file.path} title={file.path}>
+                  <Icon name="file" size={12} />
+                  <span className="attachment-path">{file.path}</span>
+                  <button
+                    type="button"
+                    className="attachment-remove"
+                    title="移除文件"
+                    onClick={() =>
+                      setAttachments((prev) =>
+                        prev.filter((item) => item.path !== file.path),
+                      )
+                    }
+                  >
+                    <Icon name="x" size={10} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           <textarea
             className="composer-input"
             ref={composerRef}
             value={input}
-            placeholder="给 Bicycle 发送消息…"
+            placeholder="给 Bicycle 发送消息…（输入 @ 选择工作区文件）"
             rows={2}
-            onChange={(event) => setInput(event.target.value)}
+            onChange={(event) => {
+              const value = event.target.value;
+              setInput(value);
+              detectMention(value, event.target.selectionStart ?? value.length);
+            }}
             onKeyDown={(event) => {
+              if (mention) {
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                  event.preventDefault();
+                  const step = event.key === "ArrowDown" ? 1 : -1;
+                  setMention((current) =>
+                    current
+                      ? {
+                          ...current,
+                          index: Math.max(
+                            0,
+                            Math.min(current.index + step, mentionMatches.length - 1),
+                          ),
+                        }
+                      : current,
+                  );
+                  return;
+                }
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  setMention(null);
+                  return;
+                }
+                if (
+                  (event.key === "Enter" || event.key === "Tab") &&
+                  mentionMatches.length > 0
+                ) {
+                  event.preventDefault();
+                  void pickFile(mentionMatches[mentionActive] ?? mentionMatches[0]);
+                  return;
+                }
+              }
               if (event.key === "Enter" && !event.shiftKey) {
                 event.preventDefault();
                 void send();
               }
             }}
+            onBlur={() => setMention(null)}
             disabled={streaming || !model}
           />
           {showGeneration && !streaming && (
@@ -755,6 +1027,48 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
                 )}
               </select>
               </label>
+              <label
+                className="composer-model composer-workspace"
+                title="工作区目录：@ 文件与 read_file 工具都限定在这里"
+              >
+                <Icon name="file" size={12} />
+                <select
+                  value={workspace}
+                  onChange={(event) => void changeWorkspace(event.target.value)}
+                  onFocus={() => {
+                    void fetchWorkspaceDirs()
+                      .then((value) => setWorkspaceDirs(value.directories))
+                      .catch((err) => setError(errorText(err)));
+                  }}
+                  disabled={streaming}
+                >
+                  {workspaceGroups.map(([group, dirs]) => (
+                    <optgroup key={group} label={group}>
+                      {dirs.map((dir) => (
+                        <option key={dir.value} value={dir.value}>
+                          {dir.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                  {workspace &&
+                    !workspaceDirs.some((dir) => dir.value === workspace) && (
+                      <option value={workspace}>{workspace}</option>
+                    )}
+                </select>
+              </label>
+              <button
+                className="icon-btn"
+                title={
+                  workspace.startsWith("/")
+                    ? "外部目录的子目录请在文件系统中管理"
+                    : "新建工作区子目录"
+                }
+                onClick={() => void newWorkspaceDir()}
+                disabled={streaming || workspace.startsWith("/")}
+              >
+                <Icon name="plus" size={12} />
+              </button>
               <button
                 className={`ghost small composer-settings ${Object.keys(generation).length > 0 ? "on" : ""}`}
                 onClick={() => setShowGeneration((value) => !value)}
@@ -774,7 +1088,7 @@ export function Chat({ models, workers }: { models: ModelView[]; workers: Worker
               <button
                 className="small"
                 onClick={() => void send()}
-                disabled={!input.trim() || !model || !serving}
+                disabled={(!input.trim() && attachments.length === 0) || !model || !serving}
               >
                 <Icon name="send" size={13} />
                 发送

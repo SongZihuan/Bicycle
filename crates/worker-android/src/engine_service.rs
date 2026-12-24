@@ -106,21 +106,30 @@ pub extern "system" fn Java_dev_bicycle_app_NativeEngine_load(
     let options: serde_json::Value =
         serde_json::from_str(&options).unwrap_or(serde_json::Value::Null);
     let tuning = LoadTuning {
-        n_threads: options["n_threads"].as_u64().unwrap_or(0) as u32,
-        n_threads_batch: options["n_threads_batch"].as_u64().unwrap_or(0) as u32,
-        kv_type: match options["kv_type"].as_str() {
-            Some("f16") => KvCacheType::F16,
-            Some("q4_0") => KvCacheType::Q4_0,
+        auto: options["auto"].as_bool().unwrap_or(false),
+        n_threads: options["n_threads"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok()),
+        n_threads_batch: options["n_threads_batch"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok()),
+        kv_type: options["kv_type"].as_str().map(|value| match value {
+            "f16" => KvCacheType::F16,
+            "q4_0" => KvCacheType::Q4_0,
             _ => KvCacheType::Q8_0,
-        },
-        n_ctx_cap: options["n_ctx_cap"].as_u64().unwrap_or(0) as u32,
-        load_mode: match options["load_mode"].as_str() {
-            Some("mmap") => ModelLoadMode::Mmap,
-            Some("mlock") => ModelLoadMode::Mlock,
-            Some("mmap_mlock") => ModelLoadMode::MmapMlock,
+        }),
+        n_ctx_cap: options["n_ctx_cap"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok()),
+        load_mode: options["load_mode"].as_str().map(|value| match value {
+            "mmap" => ModelLoadMode::Mmap,
+            "mlock" => ModelLoadMode::Mlock,
+            "mmap_mlock" => ModelLoadMode::MmapMlock,
             _ => ModelLoadMode::Auto,
-        },
-        n_gpu_layers: options["n_gpu_layers"].as_i64().unwrap_or(0) as i32,
+        }),
+        n_gpu_layers: options["n_gpu_layers"]
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok()),
     };
     let mut engine = engine.lock().expect("engine poisoned");
     engine.set_tuning(tuning);
@@ -176,6 +185,58 @@ pub extern "system" fn Java_dev_bicycle_app_NativeEngine_activeModel(
         })
         .unwrap_or_default();
     match env.new_string(active) {
+        Ok(value) => value.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// `resolvedConfig(handle: Long): String`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_bicycle_app_NativeEngine_resolvedConfig(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    let json = engine(handle)
+        .map(|engine| {
+            engine
+                .lock()
+                .expect("engine poisoned")
+                .resolved_tuning_json()
+        })
+        .unwrap_or_default();
+    match env.new_string(json) {
+        Ok(value) => value.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// `calibrate(handle: Long): String`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_bicycle_app_NativeEngine_calibrate(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    let Some(engine) = engine(handle) else {
+        throw(&mut env, "unknown engine handle");
+        return std::ptr::null_mut();
+    };
+    let result = engine.lock().expect("engine poisoned").calibrate_threads();
+    let json = match result {
+        Ok(calibration) => json!({
+            "n_threads": calibration.n_threads,
+            "n_threads_batch": calibration.n_threads_batch,
+            "decode_tokens_per_sec": calibration.decode_tokens_per_sec,
+            "prefill_tokens_per_sec": calibration.prefill_tokens_per_sec,
+        })
+        .to_string(),
+        Err(err) => {
+            throw(&mut env, &err.to_string());
+            return std::ptr::null_mut();
+        }
+    };
+    match env.new_string(json) {
         Ok(value) => value.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }

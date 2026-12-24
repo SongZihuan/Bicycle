@@ -27,6 +27,14 @@ class NativeEngine {
         @JvmStatic
         external fun activeModel(handle: Long): String
 
+        /** Parameters the engine resolved for the resident model, as JSON. */
+        @JvmStatic
+        external fun resolvedConfig(handle: Long): String
+
+        /** Benchmarks CPU thread counts on the resident model, as JSON. */
+        @JvmStatic
+        external fun calibrate(handle: Long): String
+
         @JvmStatic
         external fun warmup(handle: Long)
 

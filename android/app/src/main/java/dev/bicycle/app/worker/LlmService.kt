@@ -34,6 +34,14 @@ class LlmService : Service() {
         override fun activeModel(): String =
             if (handle == 0L) "" else NativeEngine.activeModel(handle)
 
+        override fun resolvedConfig(): String =
+            if (handle == 0L) "" else NativeEngine.resolvedConfig(handle)
+
+        override fun calibrate(): String {
+            check(handle != 0L) { "engine is not loaded" }
+            return NativeEngine.calibrate(handle)
+        }
+
         override fun warmup() {
             if (handle != 0L) NativeEngine.warmup(handle)
         }

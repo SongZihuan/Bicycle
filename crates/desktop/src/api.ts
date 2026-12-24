@@ -9,6 +9,11 @@ import type {
   DownloadList,
   DownloadSnapshot,
   GenerationSettings,
+  KbChunk,
+  KbChunkHit,
+  KbCollection,
+  KbDocument,
+  KbQueryResponse,
   LogPage,
   Overview,
   PairingInfo,
@@ -21,6 +26,9 @@ import type {
   SwitchOutcome,
   SyncView,
   UpdateApiKeyRequest,
+  WorkspaceDir,
+  WorkspaceFileContent,
+  WorkspaceListing,
 } from "./types";
 
 interface Access {
@@ -272,10 +280,10 @@ export const fetchSessions = (limit = 50, cursor?: string | null, q?: string) =>
   return controlFetch<SessionPage>(`/control/sessions?${params}`);
 };
 
-export const createSession = (modelId: string, title?: string) =>
+export const createSession = (modelId: string, title?: string, workspace?: string) =>
   controlFetch<SessionSummary>("/control/sessions", {
     method: "POST",
-    body: JSON.stringify({ model_id: modelId, title }),
+    body: JSON.stringify({ model_id: modelId, title, workspace }),
   });
 
 export const fetchSession = (id: string, before?: number | null, limit = 100) => {
@@ -288,7 +296,7 @@ export const fetchSession = (id: string, before?: number | null, limit = 100) =>
 
 export const updateSession = (
   id: string,
-  body: { title?: string; model_id?: string },
+  body: { title?: string; model_id?: string; workspace?: string },
 ) =>
   controlFetch<SessionSummary>(`/control/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
@@ -424,3 +432,97 @@ export async function streamChat(
     }
   }
 }
+
+// --------------------------------------------------------------- knowledge
+
+export const fetchKbCollections = () =>
+  controlFetch<KbCollection[]>("/control/kb/collections");
+
+export const createKbCollection = (name: string, embedding_model: string) =>
+  controlFetch<KbCollection>("/control/kb/collections", {
+    method: "POST",
+    body: JSON.stringify({ name, embedding_model }),
+  });
+
+export const deleteKbCollection = (id: string) =>
+  controlFetch<{ deleted: string }>(
+    `/control/kb/collections/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+
+export const fetchKbDocuments = (collectionId: string) =>
+  controlFetch<KbDocument[]>(
+    `/control/kb/collections/${encodeURIComponent(collectionId)}/documents`,
+  );
+
+export const addKbDocument = (
+  collectionId: string,
+  name: string,
+  content: string,
+) =>
+  controlFetch<KbDocument>(
+    `/control/kb/collections/${encodeURIComponent(collectionId)}/documents`,
+    { method: "POST", body: JSON.stringify({ name, content }) },
+  );
+
+export const deleteKbDocument = (id: string) =>
+  controlFetch<{ deleted: string }>(
+    `/control/kb/documents/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+
+export const searchKb = (collectionId: string, query: string, topK = 4) =>
+  controlFetch<{ hits: KbChunkHit[] }>(
+    `/control/kb/collections/${encodeURIComponent(collectionId)}/search`,
+    { method: "POST", body: JSON.stringify({ query, top_k: topK }) },
+  );
+
+// --------------------------------------------------------------- workspace
+
+export const fetchWorkspaceFiles = (q?: string, root?: string) => {
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (root) params.set("root", root);
+  const suffix = params.toString();
+  return controlFetch<WorkspaceListing>(
+    `/control/workspace${suffix ? `?${suffix}` : ""}`,
+  );
+};
+
+export const fetchWorkspaceFile = (path: string, root?: string) => {
+  const params = new URLSearchParams({ path });
+  if (root) params.set("root", root);
+  return controlFetch<WorkspaceFileContent>(
+    `/control/workspace/file?${params}`,
+  );
+};
+
+export const fetchWorkspaceDirs = () =>
+  controlFetch<{ directories: WorkspaceDir[] }>("/control/workspace/dirs");
+
+export const createWorkspaceDir = (path: string) =>
+  controlFetch<{ created: string }>("/control/workspace/dirs", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+
+export const fetchKbChunks = (documentId: string, limit = 200, offset = 0) =>
+  controlFetch<KbChunk[]>(
+    `/control/kb/documents/${encodeURIComponent(documentId)}/chunks?limit=${limit}&offset=${offset}`,
+  );
+
+export const queryKb = (
+  collectionId: string,
+  model: string,
+  query: string,
+  topK = 4,
+) =>
+  controlFetch<KbQueryResponse>("/control/kb/query", {
+    method: "POST",
+    body: JSON.stringify({
+      model,
+      collection_id: collectionId,
+      query,
+      top_k: topK,
+    }),
+  });

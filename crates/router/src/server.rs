@@ -12,21 +12,27 @@ use std::{
 
 use anyhow::Context;
 use bicycle_protocol::tls::{TlsIdentity, install_crypto_provider};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder as HttpBuilder,
+    service::TowerToHyperService,
+};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio_rustls::TlsAcceptor;
 
 use crate::{
-    api_keys::ApiKeyStore,
+    api::build_router,
     config::RouterConfig,
-    discovery::{MdnsBroadcast, SERVICE_TYPE, UDP_DISCOVERY_PORT, UdpResponder},
-    downloader::DownloadManager,
-    http::{AppState, build_router},
-    // local_worker, // paused: the PC only routes for now
-    pairing::PairingManager,
-    registry::DeviceRegistry,
-    repo::ModelRepository,
-    scheduler::Scheduler,
-    session::{DB_FILE, SessionRuntimes, SessionStore},
-    worker_link::WorkerLink,
+    control::api_keys::ApiKeyStore,
+    control::discovery::{MdnsBroadcast, SERVICE_TYPE, UDP_DISCOVERY_PORT, UdpResponder},
+    control::downloader::DownloadManager,
+    control::pairing::PairingManager,
+    control::registry::DeviceRegistry,
+    control::repo::ModelRepository,
+    control::scheduler::Scheduler,
+    control::worker_link::WorkerLink,
+    conversations::store::{DB_FILE, SessionRuntimes, SessionStore},
+    state::AppState,
 };
 
 /// Start every router service. Runs until the HTTP listener fails.
@@ -74,6 +80,8 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
     let tls_identity =
         TlsIdentity::load_or_create(&config.data_dir).context("load TLS identity")?;
     let tls_fingerprint = config.tls.then(|| tls_identity.fingerprint.clone());
+    // The HTTP API reuses the same identity when it serves TLS itself.
+    let http_tls_identity = config.http_tls.then(|| tls_identity.clone());
     pairing
         .set_cert_fingerprint(tls_fingerprint.clone())
         .context("save certificate fingerprint")?;
@@ -85,7 +93,7 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
 
     // Address phones dial for this PC. mDNS publishes it as an A record only:
     // an IPv6 address resolved by the phone cannot reach the IPv4 worker port.
-    let advertise_host = crate::control_api::advertise_host(&config);
+    let advertise_host = crate::control::nodes::discovery::advertise_host(&config);
     let advertise_ip = advertise_host
         .parse::<std::net::Ipv4Addr>()
         .ok()
@@ -135,7 +143,7 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
 
     // Worker link: phones dial this gRPC endpoint and stay connected.
     let scheduler = Arc::new(AsyncMutex::new(Scheduler::default()));
-    let model_pull = crate::worker_link::ModelPull {
+    let model_pull = crate::control::nodes::worker_link::ModelPull {
         repo: repo.clone(),
         downloads: downloads.clone(),
         advertise_host,
@@ -192,6 +200,17 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
             .await
             .context("open session history")?,
     );
+    let kb = Arc::new(
+        crate::kb::KbStore::open(config.data_dir.join(crate::kb::DB_FILE))
+            .await
+            .context("open knowledge base")?,
+    );
+    let mcp = Arc::new(crate::agent::mcp::McpManager::connect(&config.mcp).await);
+    let audit = Arc::new(
+        crate::agent::audit::AuditLog::open(config.data_dir.join(crate::agent::audit::DB_FILE))
+            .await
+            .context("open tool audit log")?,
+    );
     let state = AppState {
         config: Arc::new(config),
         repo,
@@ -201,6 +220,9 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
         pairing,
         api_keys,
         sessions,
+        kb,
+        mcp,
+        audit,
         runtimes: SessionRuntimes::default(),
         downloads,
     };
@@ -209,7 +231,45 @@ pub async fn run(config: RouterConfig) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .context("bind listener")?;
-    tracing::info!(%addr, "router listening (http, tls pending)");
-    axum::serve(listener, app).await.context("serve")?;
-    Ok(())
+    tracing::info!(
+        %addr,
+        tls = http_tls_identity.is_some(),
+        "router listening (http)"
+    );
+    serve_http(app, listener, http_tls_identity).await
+}
+
+/// Serve the HTTP API on `listener`, over TLS when an identity is given.
+///
+/// The TLS identity is the router's self-signed certificate, shared with the
+/// worker link; clients pin its fingerprint (see `bicycle_protocol::tls`).
+pub async fn serve_http(
+    app: axum::Router,
+    listener: tokio::net::TcpListener,
+    tls: Option<TlsIdentity>,
+) -> anyhow::Result<()> {
+    let Some(identity) = tls else {
+        axum::serve(listener, app).await.context("serve")?;
+        return Ok(());
+    };
+    let acceptor = TlsAcceptor::from(std::sync::Arc::new(
+        identity.http_server_config().context("HTTP TLS config")?,
+    ));
+    loop {
+        let (stream, peer) = listener.accept().await.context("accept")?;
+        let acceptor = acceptor.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            let Ok(stream) = acceptor.accept(stream).await else {
+                return;
+            };
+            let service = TowerToHyperService::new(app);
+            if let Err(err) = HttpBuilder::new(TokioExecutor::new())
+                .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                .await
+            {
+                tracing::debug!(%peer, %err, "HTTP TLS connection ended");
+            }
+        });
+    }
 }

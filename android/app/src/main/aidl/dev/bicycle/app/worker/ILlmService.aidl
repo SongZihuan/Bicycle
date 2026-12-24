@@ -10,11 +10,18 @@ import dev.bicycle.app.worker.ILlmCallback;
 interface ILlmService {
     /**
      * Loads a model. [optionsJson] carries the app's persisted tuning
-     * (`{n_threads, kv_type, load_mode, n_ctx_cap}`), applied every load.
+     * (`{auto, n_threads, kv_type, load_mode, n_ctx_cap, n_gpu_layers}`),
+     * applied every load.
      */
     void load(String modelId, int nCtx, String optionsJson);
     void unload();
     String activeModel();
+
+    /** Parameters resolved for the resident model as JSON; empty when unloaded. */
+    String resolvedConfig();
+
+    /** Measures CPU thread throughput on the resident model; returns JSON. */
+    String calibrate();
 
     /** Runs a tiny prefill so the first real request does not pay setup. */
     void warmup();

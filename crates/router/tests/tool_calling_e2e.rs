@@ -1,0 +1,611 @@
+//! Full-stack loopback tests: OpenAI tool calling through the envelope
+//! protocol (`tools` → grammar → parsed `tool_calls`).
+
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode, header},
+};
+use bicycle_protocol::manifest::{ModelManifest, ModelSource, SourceKind};
+use bicycle_router::{
+    config::{RepoConfig, RouterConfig},
+    control::downloader::DownloadManager,
+    control::pairing::PairingManager,
+    control::registry::DeviceRegistry,
+    control::repo::ModelRepository,
+    control::scheduler::Scheduler,
+    control::worker_link::{ConnectionManager, WorkerLink},
+    conversations::store::SessionStore,
+    http::{AppState, build_router},
+};
+use bicycle_worker_core::{
+    engine::MockEngine,
+    session::{Session, SessionConfig},
+};
+use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_stream::wrappers::TcpListenerStream;
+use tower::ServiceExt;
+
+const MODEL: &str = "mock-model";
+
+fn temp_dir(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "bicycle-tools-{name}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+async fn wait_for(mut check: impl AsyncFnMut() -> bool) {
+    for _ in 0..300 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("condition not met within 3s");
+}
+
+fn install_repo_model(repo_root: &PathBuf) {
+    let dir = repo_root.join("models").join(MODEL);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mock.gguf"), b"GGUF").unwrap();
+    let manifest = ModelManifest {
+        id: MODEL.into(),
+        display_name: "Mock Model".into(),
+        family: None,
+        params_b: None,
+        quant: None,
+        file: "mock.gguf".into(),
+        size_bytes: 4,
+        sha256: "0".repeat(64),
+        n_ctx_max: 4096,
+        n_ctx_default: None,
+        chat_template: None,
+        mmproj: None,
+        min_ram_mb: None,
+        min_free_disk_mb: None,
+        llama_cpp_min_build: None,
+        license: None,
+        logo: None,
+        sources: vec![ModelSource {
+            kind: SourceKind::Local,
+            url: "local".into(),
+            priority: 0,
+        }],
+    };
+    manifest.validate().unwrap();
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+async fn post(app: &Router, uri: &str, body: Value) -> (StatusCode, String) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer test-key");
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+async fn get_control(app: &Router, uri: &str, token: &str) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+struct Fixture {
+    app: Router,
+    control_token: String,
+    dir: PathBuf,
+}
+
+/// Boot a router with one loopback worker whose engine replays `reply`.
+async fn fixture(name: &str, reply: &[&str]) -> Fixture {
+    let dir = temp_dir(name);
+    let repo_root = dir.join("repo");
+    install_repo_model(&repo_root);
+
+    let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
+    let control_token = pairing.identity().token.clone();
+    let pairing_secret = pairing.pairing_secret().0;
+    let registry = Arc::new(std::sync::Mutex::new(
+        DeviceRegistry::load(dir.join("devices.json")).unwrap(),
+    ));
+    let scheduler = Arc::new(AsyncMutex::new(Scheduler::default()));
+    let link = WorkerLink::new(pairing.clone(), registry.clone(), scheduler.clone());
+    let connections: ConnectionManager = link.connections.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(link.into_server())
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+
+    let mut session_config = SessionConfig::new(format!("http://{addr}"), "phone-1", "", "Pixel");
+    session_config.pairing_secret = pairing_secret;
+    session_config.installed_models = vec![MODEL.into()];
+    let session = Session::new(
+        session_config,
+        Box::new(MockEngine::new(reply.iter().copied())),
+    );
+    let _worker = tokio::spawn(session.run());
+
+    wait_for(|| async { connections.is_online("phone-1").await }).await;
+    wait_for(|| async {
+        scheduler
+            .lock()
+            .await
+            .worker("phone-1")
+            .is_some_and(|w| w.can_serve(MODEL))
+    })
+    .await;
+
+    let config = RouterConfig {
+        data_dir: dir.clone(),
+        repo: RepoConfig {
+            path: repo_root,
+            max_size_gb: 1,
+            local_dirs: Vec::new(),
+        },
+        ..RouterConfig::default()
+    };
+    let repo = Arc::new(ModelRepository::open(dir.join("repo")).unwrap());
+    let downloads = DownloadManager::new(repo.clone(), 1).unwrap();
+    let app = build_router(AppState {
+        config: Arc::new(config),
+        repo,
+        registry,
+        workers: connections,
+        scheduler,
+        pairing,
+        api_keys: Arc::new(bicycle_router::control::api_keys::ApiKeyStore::in_memory()),
+        sessions: Arc::new(SessionStore::open_in_memory().await.unwrap()),
+        mcp: std::sync::Arc::new(bicycle_router::agent::mcp::McpManager::default()),
+        audit: std::sync::Arc::new(
+            bicycle_router::agent::audit::AuditLog::open_in_memory()
+                .await
+                .unwrap(),
+        ),
+        runtimes: Default::default(),
+        downloads,
+        kb: Arc::new(bicycle_router::kb::KbStore::open_in_memory().await.unwrap()),
+    });
+    Fixture {
+        app,
+        control_token,
+        dir,
+    }
+}
+
+fn read_file_tool() -> Value {
+    json!([{
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "读取工作区内的一个文件",
+            "parameters": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        }
+    }])
+}
+
+#[tokio::test]
+async fn tool_envelope_becomes_openai_tool_calls() {
+    let Fixture { app, dir, .. } = fixture(
+        "call",
+        &[r#"{"action":"tool","name":"read_file","arguments":{"path":"notes.txt"}}"#],
+    )
+    .await;
+
+    let (status, body) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "帮我看看 notes.txt" }],
+            "tools": read_file_tool()
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let choice = &response["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    assert!(choice["message"]["content"].is_null());
+    let call = &choice["message"]["tool_calls"][0];
+    assert_eq!(call["type"], "function");
+    assert_eq!(call["function"]["name"], "read_file");
+    assert_eq!(call["function"]["arguments"], r#"{"path":"notes.txt"}"#);
+    assert!(call["id"].as_str().unwrap().starts_with("call_"));
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn final_envelope_is_unwrapped_into_content() {
+    let Fixture { app, dir, .. } = fixture(
+        "final",
+        &[r#"{"action":"final","content":"年假是 10 天。"}"#],
+    )
+    .await;
+
+    let (status, body) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "年假有几天？" }],
+            "tools": read_file_tool()
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let choice = &response["choices"][0];
+    assert_eq!(choice["finish_reason"], "stop");
+    assert_eq!(choice["message"]["content"], "年假是 10 天。");
+    assert!(choice["message"].get("tool_calls").is_none());
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn streaming_tool_turn_is_replayed_as_sse() {
+    let Fixture { app, dir, .. } = fixture(
+        "stream",
+        &[r#"{"action":"tool","name":"read_file","arguments":{"path":"a.txt"}}"#],
+    )
+    .await;
+
+    let (status, body) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "读文件" }],
+            "tools": read_file_tool(),
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(r#""tool_calls""#), "{body}");
+    assert!(body.contains(r#""finish_reason":"tool_calls""#), "{body}");
+    assert!(body.trim_end().ends_with("[DONE]"), "{body}");
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn auto_execute_returns_the_final_answer() {
+    let Fixture { app, dir, .. } = fixture(
+        "auto-final",
+        &[r#"{"action":"final","content":"工作区里有 notes.txt。"}"#],
+    )
+    .await;
+
+    let (status, body) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "工作区里有什么？" }],
+            "tools": read_file_tool(),
+            "auto_execute_tools": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let choice = &response["choices"][0];
+    assert_eq!(choice["finish_reason"], "stop");
+    assert_eq!(choice["message"]["content"], "工作区里有 notes.txt。");
+    assert!(choice["message"].get("tool_calls").is_none());
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn auto_execute_hands_back_the_last_tool_call() {
+    let Fixture {
+        app,
+        dir,
+        control_token,
+    } = fixture(
+        "auto-tool",
+        &[r#"{"action":"tool","name":"read_file","arguments":{"path":"notes.txt"}}"#],
+    )
+    .await;
+    // `read_file` executes against `<data_dir>/workspace`.
+    std::fs::create_dir_all(dir.join("workspace")).unwrap();
+    std::fs::write(dir.join("workspace").join("notes.txt"), "年假 10 天").unwrap();
+
+    let (status, body) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "反复读文件" }],
+            "tools": read_file_tool(),
+            "auto_execute_tools": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let choice = &response["choices"][0];
+    // The mock never stops calling tools, so the last call is handed back.
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    assert_eq!(
+        choice["message"]["tool_calls"][0]["function"]["name"],
+        "read_file"
+    );
+
+    // Every executed round is in the durable audit trail.
+    let (status, entries) = get_control(&app, "/control/audit", &control_token).await;
+    assert_eq!(status, StatusCode::OK, "{entries}");
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.len(), 4, "{entries:?}");
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["tool"] == "read_file" && entry["ok"] == true)
+    );
+    assert!(entries[0]["outcome"].as_str().unwrap().contains("年假"));
+
+    // Streaming is not supported with router-side execution.
+    let (status, _) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "x" }],
+            "tools": read_file_tool(),
+            "auto_execute_tools": true,
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+fn read_file_tool_anthropic() -> Value {
+    json!([{
+        "name": "read_file",
+        "description": "读取工作区内的一个文件",
+        "input_schema": {
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"]
+        }
+    }])
+}
+
+#[tokio::test]
+async fn anthropic_tool_envelope_becomes_tool_use() {
+    let Fixture { app, dir, .. } = fixture(
+        "anthropic-call",
+        &[r#"{"action":"tool","name":"read_file","arguments":{"path":"notes.txt"}}"#],
+    )
+    .await;
+
+    let (status, body) = post(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": MODEL,
+            "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "帮我看看 notes.txt" }],
+            "tools": read_file_tool_anthropic()
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["stop_reason"], "tool_use");
+    let block = &response["content"][0];
+    assert_eq!(block["type"], "tool_use");
+    assert_eq!(block["name"], "read_file");
+    assert_eq!(block["input"]["path"], "notes.txt");
+    assert!(block["id"].as_str().unwrap().starts_with("toolu_"));
+
+    // Streaming replays the same decision as a tool_use block.
+    let (status, body) = post(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": MODEL,
+            "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "帮我看看 notes.txt" }],
+            "tools": read_file_tool_anthropic(),
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(r#""type":"tool_use""#), "{body}");
+    assert!(body.contains(r#""type":"input_json_delta""#), "{body}");
+    assert!(body.contains(r#""stop_reason":"tool_use""#), "{body}");
+    assert!(body.trim_end().ends_with("data: [DONE]"), "{body}");
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn anthropic_final_envelope_is_text() {
+    let Fixture { app, dir, .. } = fixture(
+        "anthropic-final",
+        &[r#"{"action":"final","content":"年假是 10 天。"}"#],
+    )
+    .await;
+    let (status, body) = post(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": MODEL,
+            "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "年假有几天？" }],
+            "tools": read_file_tool_anthropic()
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["stop_reason"], "end_turn");
+    assert_eq!(response["content"][0]["type"], "text");
+    assert_eq!(response["content"][0]["text"], "年假是 10 天。");
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn anthropic_tool_history_is_accepted() {
+    let Fixture { app, dir, .. } = fixture("anthropic-history", &["plain answer"]).await;
+    let (status, body) = post(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": MODEL,
+            "max_tokens": 64,
+            "messages": [
+                { "role": "user", "content": "读 notes.txt" },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "toolu_1", "name": "read_file", "input": { "path": "notes.txt" } }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_1", "content": "文件内容" }
+                ]},
+                { "role": "user", "content": "总结一下" }
+            ],
+            "tools": read_file_tool_anthropic()
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["content"][0]["text"], "plain answer");
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn tool_history_is_accepted_and_invalid_requests_are_rejected() {
+    let Fixture { app, dir, .. } = fixture("history", &["plain answer"]).await;
+
+    // An assistant tool call and its tool result replay as plain history.
+    let (status, body) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL,
+            "messages": [
+                { "role": "user", "content": "读 notes.txt" },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "read_file", "arguments": "{\"path\":\"notes.txt\"}" }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "文件内容" },
+                { "role": "user", "content": "总结一下" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["choices"][0]["message"]["content"], "plain answer");
+
+    // Malformed tools.
+    let (status, _) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "x" }],
+            "tools": { "not": "an array" }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Tools and response_format together are ambiguous.
+    let (status, _) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "x" }],
+            "tools": read_file_tool(),
+            "response_format": { "type": "json_object" }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // JSON mode is accepted on its own.
+    let (status, body) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "输出 JSON" }],
+            "response_format": { "type": "json_object" }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    std::fs::remove_dir_all(dir).ok();
+}
