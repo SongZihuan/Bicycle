@@ -29,7 +29,7 @@ data class RouterCandidate(
 
 /**
  * Finds Bicycle routers on the LAN via mDNS/NSD, with a UDP broadcast fallback
- * for networks that filter multicast (docs/architecture.md §8.5).
+ * for networks that filter multicast (ARCHITECTURE.md).
  *
  * Discovery keeps reporting until the caller calls [stop]; the caller decides
  * when one candidate is enough (see `WorkerService` and `MainActivity`).

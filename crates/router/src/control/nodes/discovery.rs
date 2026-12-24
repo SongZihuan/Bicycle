@@ -1,7 +1,7 @@
 //! mDNS advertisement of the router on the LAN.
 //!
-//! Phones browse `_bicycle-router._tcp` to find the PC (docs/architecture.md
-//! §8.1, worker-protocol W17: in V1 only the router broadcasts). mDNS is
+//! Phones browse `_bicycle-router._tcp` to find the PC (`ARCHITECTURE.md`,
+//! worker-protocol W17: in V1 only the router broadcasts). mDNS is
 //! discovery only and never establishes trust: a worker still pins the
 //! router certificate fingerprint and presents a device token.
 //!

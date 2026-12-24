@@ -46,7 +46,7 @@ Bicycle 优先绑定它们底下的库接口；`llama-server` 例外，见 §3�
 | `tools/quantize` | 量化 CLI | 不绑定；`llama_model_quantize` 已在核心绑定，供 PC 仓库后续使用 |
 | `tools/gguf-split` | GGUF 拆分/合并 | 绑定其底层 `gguf_*` C API（模型文件校验/元数据读取） |
 | `tools/llama-bench`、`batched-bench`、`perplexity`、`imatrix` | 基准与评估 | 不绑定；用 `LlamaEngine` 自身的统计指标代替 |
-| `tools/rpc` | `rpc-server`，跨设备流水线并行 | V2.2 再接入（Android 上交叉编译 `rpc-server`，见架构文档 §11.3） |
+| `tools/rpc` | `rpc-server`，跨设备流水线并行 | V2.2 再接入（Android 上交叉编译 `rpc-server`，见 [roadmap.md](roadmap.md) §4.1） |
 | `tools/mtmd` | 多模态（mmproj） | V3 |
 | `tools/fit-params` | 按内存推算加载参数 | 不绑定 CLI；`worker-llama` 自己按模型元数据与可用内存推导（见 §4） |
 | `tools/server` | `llama-server`：核心调度（`server-context`）与 HTTP/OAI 应用（`server.cpp` + `main.cpp`） | 由 `crates/llama-server-sys` 经 C shim 绑定 `server.cpp` 的入口，见 §3 |

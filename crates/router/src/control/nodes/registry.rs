@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// `token` is the bearer token issued during QR pairing. It is stored in
 /// plaintext for now; encrypting it with DPAPI/Keystore is tracked in
-/// `docs/architecture.md`.
+/// `ARCHITECTURE.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceEntry {
     pub id: String,

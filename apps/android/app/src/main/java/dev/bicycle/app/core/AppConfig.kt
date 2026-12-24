@@ -17,7 +17,7 @@ import java.io.File
  * API 26-29; without it the app falls back to app-specific storage.
  */
 object AppConfig {
-    /** Soft quota for downloaded models (docs/architecture.md, decision D4). */
+    /** Soft quota for downloaded models (docs/roadmap.md, decision D4). */
     const val MODEL_QUOTA_BYTES = 20L * 1024 * 1024 * 1024
 
     /** Folder under the shared storage root. */

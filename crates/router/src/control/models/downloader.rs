@@ -1,6 +1,6 @@
 //! PC-side model downloader: fills the repository from manifest sources.
 //!
-//! Behavior follows `docs/architecture.md` §6.4:
+//! Behavior follows `docs/model-lifecycle.md`:
 //!
 //! - sources are tried by ascending `priority`, falling back on failure;
 //! - interrupted transfers resume from `<file>.part` (HTTP Range, or a seek
