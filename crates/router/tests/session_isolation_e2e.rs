@@ -246,16 +246,35 @@ async fn stateless_requests_are_not_locked_together_or_persisted() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(fixture.sessions.messages("mu-1").await.unwrap().len(), 2);
 
-    // Parameter / block validation on local models.
+    // Local `/v1/responses` accepts `background: true` without creating a
+    // persisted chat session or leaking scheduler affinity when unkeyed.
     let (status, body) = post(
         app,
         "/v1/responses",
         json!({ "model": MODEL, "input": "hi", "background": true }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"]["param"], "background");
-    assert_eq!(body["error"]["code"], "unsupported_parameter");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "in_progress");
+    assert_eq!(body["background"], true);
+    assert!(
+        body["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("resp_")),
+        "{body}"
+    );
+    assert_eq!(
+        fixture.sessions.list().await.unwrap().len(),
+        2,
+        "unkeyed background response must not create a session row"
+    );
+    assert_eq!(
+        fixture.scheduler.lock().await.affinity.len(),
+        2,
+        "unkeyed background response must not leak scheduler affinity"
+    );
+
+    // Parameter / block validation on local models.
 
     let (status, body) = post(
         app,
