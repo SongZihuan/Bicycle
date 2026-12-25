@@ -16,7 +16,7 @@
 //! ```
 mod common;
 
-use common::{install_repo_model, wait_for};
+use common::{install_repo_model, install_repo_model_with_type, wait_for};
 
 use std::{
     collections::BTreeMap,
@@ -47,6 +47,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_stream::wrappers::TcpListenerStream;
 
 const MODEL: &str = "mock-model";
+const EMBED_MODEL: &str = "mock-embed-model";
 
 // ============================================================================
 // Loopback fixture (same shape as `kb_e2e`, served over TCP for the runner)
@@ -84,6 +85,11 @@ async fn mock_fixture(name: &str) -> Fixture {
     let dir = temp_dir(name);
     let repo_root = dir.join("repo");
     install_repo_model(&repo_root, MODEL);
+    install_repo_model_with_type(
+        &repo_root,
+        EMBED_MODEL,
+        bicycle_protocol::manifest::ModelType::Embedding,
+    );
 
     let pairing = Arc::new(PairingManager::load_or_create(&dir, "Test-PC").unwrap());
     let control_token = pairing.identity().token.clone();
@@ -108,7 +114,7 @@ async fn mock_fixture(name: &str) -> Fixture {
     let mut session_config =
         SessionConfig::new(format!("http://{grpc_addr}"), "phone-1", "", "Pixel");
     session_config.pairing_secret = pairing_secret;
-    session_config.installed_models = vec![MODEL.into()];
+    session_config.installed_models = vec![MODEL.into(), EMBED_MODEL.into()];
     let session = Session::new(session_config, Box::new(MockEngine::default()));
     let worker = tokio::spawn(session.run());
 
@@ -118,7 +124,7 @@ async fn mock_fixture(name: &str) -> Fixture {
             .lock()
             .await
             .worker("phone-1")
-            .is_some_and(|w| w.can_serve(MODEL))
+            .is_some_and(|w| w.can_serve(MODEL) && w.can_serve(EMBED_MODEL))
     })
     .await;
 
@@ -878,7 +884,7 @@ async fn run(args: Args) -> Result<(), String> {
     let embedding_model = args
         .embedding_model
         .clone()
-        .unwrap_or_else(|| MODEL.to_owned());
+        .unwrap_or_else(|| EMBED_MODEL.to_owned());
     let top_k = args.top_k.or(dataset.top_k).unwrap_or(4).clamp(1, 12);
 
     let (api, fixture) = match &args.base_url {
