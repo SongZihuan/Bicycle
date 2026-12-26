@@ -15,6 +15,24 @@ on:
       ANDROID_KEY_PASSWORD:
         description: "Android 正式签名 key 密码"
         required: false
+      APPLE_CERTIFICATE:
+        description: "Base64 编码的 macOS Developer ID Application 证书（.p12）"
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        description: "macOS .p12 证书密码"
+        required: false
+      APPLE_API_KEY:
+        description: "App Store Connect API Key ID（用于公证）"
+        required: false
+      APPLE_API_ISSUER:
+        description: "App Store Connect API Issuer ID（用于公证）"
+        required: false
+      APPLE_API_KEY_BASE64:
+        description: "Base64 编码的 App Store Connect API 私钥（.p8）"
+        required: false
+      APPLE_SIGNING_IDENTITY:
+        description: "可选：显式指定 macOS 代码签名证书标识"
+        required: false
     outputs:
       android_signed:
         description: "Android APK 是否使用正式 keystore 签名（true/false）"
@@ -121,12 +139,83 @@ jobs:
       - name: 安装前端依赖
         run: pnpm --dir apps/desktop install --frozen-lockfile
 
+      - name: 配置 macOS 签名与公证（可选）
+        id: macos_signing
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/AuthKey_"*.p8
+
+          if [ -n "${APPLE_CERTIFICATE}" ] \
+            && [ -n "${APPLE_CERTIFICATE_PASSWORD}" ] \
+            && [ -n "${APPLE_API_KEY}" ] \
+            && [ -n "${APPLE_API_ISSUER}" ] \
+            && [ -n "${APPLE_API_KEY_BASE64}" ]; then
+            key_path="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY}.p8"
+            printf '%s' "${APPLE_API_KEY_BASE64}" | tr -d '\r\n' | base64 --decode > "${key_path}"
+            chmod 600 "${key_path}"
+            if [ ! -s "${key_path}" ]; then
+              rm -f "${key_path}"
+              echo "::error::解码后的 Apple API 私钥文件为空，请检查 APPLE_API_KEY_BASE64。"
+              exit 1
+            fi
+            echo "APPLE_API_KEY_PATH=${key_path}" >> "${GITHUB_ENV}"
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+            echo "已配置 macOS 正式代码签名与 Apple 公证。"
+          else
+            if [ -n "${APPLE_CERTIFICATE}" ] \
+              || [ -n "${APPLE_CERTIFICATE_PASSWORD}" ] \
+              || [ -n "${APPLE_API_KEY}" ] \
+              || [ -n "${APPLE_API_ISSUER}" ] \
+              || [ -n "${APPLE_API_KEY_BASE64}" ] \
+              || [ -n "${APPLE_SIGNING_IDENTITY}" ]; then
+              echo "::warning::macOS 签名与公证 Secrets 配置不完整（需同时配置 APPLE_CERTIFICATE、APPLE_CERTIFICATE_PASSWORD、APPLE_API_KEY、APPLE_API_ISSUER、APPLE_API_KEY_BASE64），将安全回退到无签名构建。"
+            else
+              echo "::notice::未配置 macOS 签名与公证 Secrets，本次 macOS 安装包将回退到无签名构建。"
+            fi
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: 构建 Desktop 安装包（macOS 签名与公证）
+        if: matrix.platform == 'macos' && steps.macos_signing.outputs.signed == 'true'
+        shell: bash
+        env:
+          CI: "true"
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          # APPLE_API_KEY_PATH 已由 macos_signing 步骤写入 GITHUB_ENV
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            unset APPLE_SIGNING_IDENTITY
+          fi
+          pnpm --dir apps/desktop tauri build
+
       - name: 构建 Desktop 安装包
+        if: matrix.platform != 'macos' || steps.macos_signing.outputs.signed != 'true'
         env:
           CI: "true"
           # Ubuntu 24.04 上避免 linuxdeploy 内置旧版 strip 处理 .relr.dyn 时崩溃
           NO_STRIP: "true"
         run: pnpm --dir apps/desktop tauri build
+
+      - name: 清理临时 Apple API 私钥文件
+        if: always() && matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/AuthKey_"*.p8
 
       - name: 整理桌面端发布产物
         shell: bash
