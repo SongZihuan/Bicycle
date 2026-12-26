@@ -49,6 +49,7 @@ jobs:
     needs: check-head
     if: needs.check-head.outputs.is_latest == 'true'
     uses: ./.github/workflows/_build-release-assets.yml
+    secrets: inherit
 
   publish:
     name: 发布滚动 rc 预发布包
@@ -105,6 +106,7 @@ jobs:
         if: steps.recheck.outputs.is_latest == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANDROID_SIGNED: ${{ needs.build.outputs.android_signed }}
         run: |
           set -euo pipefail
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/rc" >/dev/null 2>&1; then
@@ -128,6 +130,9 @@ jobs:
           - 校验文件：\`checksums.txt\`（SHA-256）
           - 说明：本标签 \`rc\` 会随 \`main\` 分支新提交滚动更新；如需稳定版本，请下载正式版 Release。
           EOF
+          if [ "${ANDROID_SIGNED}" != "true" ]; then
+            echo "- 注意：Android APK 当前使用临时 debug 签名，若覆盖安装失败请先卸载旧版。" >> release-notes.md
+          fi
 
           if gh release view rc --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload rc release-assets/* \
