@@ -1,0 +1,106 @@
+name: 发布正式版
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  verify-main:
+    name: 校验标签提交位于 main 分支
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出完整 Git 历史
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 核验标签指向 main 分支历史
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 使用一次性 HTTP 头拉取 origin/main，兼容公开与私有仓库且不在磁盘保留凭据
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=${auth_header}" \
+            fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+
+          target_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          if ! git merge-base --is-ancestor "${target_commit}" refs/remotes/origin/main; then
+            echo "::error::标签 ${GITHUB_REF_NAME} 指向的提交（${target_commit}）不在 main 分支上，禁止发布正式版。请先将该提交合入 main 后再重新打标签。"
+            exit 1
+          fi
+          echo "校验通过：标签 ${GITHUB_REF_NAME}（${target_commit}）位于 main 分支历史中。"
+
+  test:
+    name: 代码检查与测试
+    needs: verify-main
+    uses: ./.github/workflows/test.yml
+
+  build:
+    name: 构建全平台发布产物
+    needs: test
+    uses: ./.github/workflows/_build-release-assets.yml
+
+  publish:
+    name: 发布 GitHub Release
+    needs: [verify-main, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: 下载全部构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: 生成 SHA-256 校验文件
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rm -f release-assets/checksums.txt checksums.txt
+
+          files=(release-assets/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::未下载到任何发布产物，中止发布。"
+            exit 1
+          fi
+
+          # 先写到目录外再移入，避免 checksums.txt 对自身计算哈希
+          (cd release-assets && LC_ALL=C sha256sum -- *) > checksums.txt
+          mv checksums.txt release-assets/checksums.txt
+          ls -lh release-assets/
+          cat release-assets/checksums.txt
+
+      - name: 创建或更新正式版 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${GITHUB_REF_NAME} 已存在，覆盖上传产物并更新为正式版。"
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+            gh release edit "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --latest \
+              --prerelease=false
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes \
+              --latest \
+              --verify-tag
+          fi

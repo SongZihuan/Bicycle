@@ -1,0 +1,257 @@
+name: 构建发布产物
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  build-desktop:
+    name: 构建 Desktop 安装包 (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            platform: macos
+            os: macos-latest
+          - name: Linux
+            platform: linux
+            os: ubuntu-latest
+          - name: Windows
+            platform: windows
+            os: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 启用 Windows Git 长路径支持
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.longpaths true
+
+      - name: 安装 Linux 系统构建依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            clang \
+            libclang-dev \
+            pkg-config \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            curl \
+            wget \
+            file \
+            patchelf
+
+      - name: 安装 macOS 系统构建依赖
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja
+
+      - name: 检查并配置 Windows 构建依赖
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path (Join-Path $llvmBin "libclang.dll"))) {
+            choco install llvm -y
+          }
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          cmake --version
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Cargo 构建产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-desktop
+
+      - name: 缓存 llama.cpp 源码
+        uses: actions/cache@v4
+        with:
+          path: third_party/llama.cpp
+          key: llama-cpp-${{ runner.os }}-${{ hashFiles('crates/llama-sys/build.rs') }}
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: 构建 Desktop 安装包
+        env:
+          CI: "true"
+          # Ubuntu 24.04 上避免 linuxdeploy 内置旧版 strip 处理 .relr.dyn 时崩溃
+          NO_STRIP: "true"
+        run: pnpm --dir apps/desktop tauri build
+
+      - name: 整理桌面端发布产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          # apps/desktop/src-tauri 属于根 Cargo workspace 成员，产物位于根 target/release/bundle
+          bundle_root="target/release/bundle"
+          case "${RUNNER_OS}" in
+            Linux)
+              patterns=(
+                "${bundle_root}/deb/"*.deb
+                "${bundle_root}/rpm/"*.rpm
+                "${bundle_root}/appimage/"*.AppImage
+              )
+              ;;
+            macOS)
+              patterns=(
+                "${bundle_root}/dmg/"*.dmg
+              )
+              ;;
+            Windows)
+              patterns=(
+                "${bundle_root}/msi/"*.msi
+                "${bundle_root}/nsis/"*.exe
+              )
+              ;;
+            *)
+              echo "::error::不支持的操作系统：${RUNNER_OS}"
+              exit 1
+              ;;
+          esac
+
+          if [ "${#patterns[@]}" -eq 0 ]; then
+            echo "::error::未在 ${bundle_root} 找到 ${RUNNER_OS} 安装包产物。"
+            exit 1
+          fi
+
+          for file in "${patterns[@]}"; do
+            cp -v "${file}" release-assets/
+          done
+          ls -lh release-assets/
+
+      - name: 上传桌面端发布产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-android:
+    name: 构建 Android Worker APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 安装系统构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            clang \
+            libclang-dev
+
+      - name: 安装 JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: 安装 Rust 工具链与 Android 目标
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: 缓存 Cargo 构建产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-android
+
+      - name: 配置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: 缓存 llama.cpp 源码
+        uses: actions/cache@v4
+        with:
+          path: third_party/llama.cpp
+          key: llama-cpp-${{ runner.os }}-${{ hashFiles('crates/llama-sys/build.rs') }}
+
+      - name: 检查并补装 Android SDK 36 与 NDK 28.2.13676358
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || echo "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          packages=()
+          if [ ! -d "${ANDROID_HOME}/platforms/android-36" ]; then
+            packages+=("platforms;android-36")
+          fi
+          if [ ! -d "${ANDROID_HOME}/ndk/28.2.13676358" ]; then
+            packages+=("ndk;28.2.13676358")
+          fi
+          if [ "${#packages[@]}" -gt 0 ]; then
+            "$SDKMANAGER" --install "${packages[@]}"
+          fi
+
+      - name: 构建 Android APK (assembleRelease)
+        # 未配置 apps/android/keystore.properties 时，build.gradle.kts 会自动回退到 debug 签名
+        run: ./apps/android/gradlew -p apps/android :app:assembleRelease --stacktrace
+
+      - name: 整理 Android 发布产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          apks=(apps/android/app/build/outputs/apk/release/*.apk)
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "::error::未找到 Android release APK 产物。"
+            exit 1
+          fi
+
+          for file in "${apks[@]}"; do
+            cp -v "${file}" release-assets/
+          done
+          ls -lh release-assets/
+
+      - name: 上传 Android 发布产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 7
