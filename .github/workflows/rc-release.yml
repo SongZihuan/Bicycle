@@ -1,0 +1,159 @@
+name: 发布滚动 rc 预发布包
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: rc-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  test:
+    name: 代码检查与测试
+    uses: ./.github/workflows/test.yml
+
+  check-head:
+    name: 核验 main 分支最新提交
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      is_latest: ${{ steps.head.outputs.is_latest }}
+    steps:
+      - name: 检查是否为 main 最新提交
+        id: head
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          latest_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          echo "main 当前 HEAD：${latest_sha}"
+          echo "当前流水线提交：${GITHUB_SHA}"
+          if [ "${latest_sha}" = "${GITHUB_SHA}" ]; then
+            echo "is_latest=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "is_latest=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::main 分支已有更新提交（${latest_sha}），跳过旧提交（${GITHUB_SHA}）的 rc 构建与发布。"
+          fi
+
+  build:
+    name: 构建全平台发布产物
+    needs: check-head
+    if: needs.check-head.outputs.is_latest == 'true'
+    uses: ./.github/workflows/_build-release-assets.yml
+
+  publish:
+    name: 发布滚动 rc 预发布包
+    needs: [check-head, build]
+    if: needs.check-head.outputs.is_latest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: 再次确认 main 分支最新提交
+        id: recheck
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          latest_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          echo "main 当前 HEAD：${latest_sha}"
+          echo "当前流水线提交：${GITHUB_SHA}"
+          if [ "${latest_sha}" = "${GITHUB_SHA}" ]; then
+            echo "is_latest=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "is_latest=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::发布前检测到 main 分支已前进至 ${latest_sha}，跳过旧提交（${GITHUB_SHA}）的 rc 更新。"
+          fi
+
+      - name: 下载全部构建产物
+        if: steps.recheck.outputs.is_latest == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: 生成 SHA-256 校验文件
+        if: steps.recheck.outputs.is_latest == 'true'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rm -f release-assets/checksums.txt checksums.txt
+
+          files=(release-assets/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::未下载到任何发布产物，中止发布。"
+            exit 1
+          fi
+
+          # 先写到目录外再移入，避免 checksums.txt 对自身计算哈希
+          (cd release-assets && LC_ALL=C sha256sum -- *) > checksums.txt
+          mv checksums.txt release-assets/checksums.txt
+          ls -lh release-assets/
+          cat release-assets/checksums.txt
+
+      - name: 更新滚动 rc 标签与预发布包
+        if: steps.recheck.outputs.is_latest == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/rc" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/rc" \
+              -f sha="${GITHUB_SHA}" \
+              -F force=true >/dev/null
+            echo "已将滚动标签 rc 强制更新至 ${GITHUB_SHA}。"
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/rc" \
+              -f sha="${GITHUB_SHA}" >/dev/null
+            echo "已创建滚动标签 rc 并指向 ${GITHUB_SHA}。"
+          fi
+
+          short_sha="${GITHUB_SHA:0:7}"
+          commit_title="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.commit.message | split("\n")[0]')"
+          cat > release-notes.md <<EOF
+          滚动预发布包（基于 \`main\` 分支最新提交自动构建）。
+
+          - 提交：[\`${short_sha}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}) — ${commit_title}
+          - 校验文件：\`checksums.txt\`（SHA-256）
+          - 说明：本标签 \`rc\` 会随 \`main\` 分支新提交滚动更新；如需稳定版本，请下载正式版 Release。
+          EOF
+
+          if gh release view rc --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload rc release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+            # 清理上一版遗留的不同名产物（如包含旧提交短 SHA 的 APK），保持与 checksums.txt 一致
+            existing_assets="$(gh release view rc --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+            while IFS= read -r asset_name; do
+              if [ -n "${asset_name}" ] && [ ! -e "release-assets/${asset_name}" ]; then
+                echo "删除过期产物：${asset_name}"
+                gh release delete-asset rc "${asset_name}" --repo "${GITHUB_REPOSITORY}" --yes
+              fi
+            done <<< "${existing_assets}"
+            gh release edit rc \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "Bicycle RC (${short_sha})" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false
+          else
+            gh release create rc release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "Bicycle RC (${short_sha})" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false
+          fi
