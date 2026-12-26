@@ -175,4 +175,19 @@ class SyncTasksTest {
         val reset = list.map { if (it.waiting && it.state != SyncTaskState.Queued) it.copy(state = SyncTaskState.Queued) else it }
         assertNotNull(SyncTasks.nextQueuedFrom(reset, holdUntilMs = 0L, now = 10_000L))
     }
+
+    @Test
+    fun staleDoneTaskIsDemotedWhenModelIsMissingFromModelStore() {
+        val list = listOf(
+            task(id = "missing", state = SyncTaskState.Done),
+            task(id = "present", state = SyncTaskState.Done),
+            task(id = "missing", state = SyncTaskState.Queued),
+        )
+        val reconciled = SyncTasks.reconcileInstalledList(list, setOf("present"), now = 5_000L)
+
+        assertEquals(SyncTaskState.Failed, reconciled[0].state)
+        assertTrue(reconciled[0].error.isNotEmpty())
+        assertEquals(SyncTaskState.Done, reconciled[1].state)
+        assertEquals(SyncTaskState.Queued, reconciled[2].state)
+    }
 }

@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -43,7 +42,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import dev.bicycle.app.ModelStorage
+import dev.bicycle.app.core.AppConfig
 import dev.bicycle.app.pairing.PairingStore
+import dev.bicycle.app.permissions.PermissionActions
 import dev.bicycle.app.ui.components.SectionCard
 import dev.bicycle.app.ui.components.SettingsRow
 import dev.bicycle.app.ui.components.StatusChip
@@ -69,14 +71,7 @@ fun PermissionsScreen(modifier: Modifier = Modifier) {
         val power = context.getSystemService(PowerManager::class.java)
         power?.isIgnoringBatteryOptimizations(context.packageName) == true
     }
-    val storageGranted = remember(epoch) {
-        if (Build.VERSION.SDK_INT >= 30) {
-            Environment.isExternalStorageManager()
-        } else {
-            context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
-                PackageManager.PERMISSION_GRANTED
-        }
-    }
+    val storageGranted = remember(epoch) { AppConfig.hasPublicAccess(context) }
 
     val grantedCount = listOf(notificationGranted, batteryUnrestricted, storageGranted).count { it }
     val allGranted = grantedCount == 3
@@ -85,14 +80,14 @@ fun PermissionsScreen(modifier: Modifier = Modifier) {
         ActivityResultContracts.RequestPermission(),
     ) { epoch++ }
     val storageLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
+        ActivityResultContracts.RequestMultiplePermissions(),
     ) { epoch++ }
 
     fun setAutoStart(enabled: Boolean) {
         autoStart = enabled
         store.autoStart = enabled
         if (enabled && store.paired && !WorkerService.running) {
-            WorkerService.start(context)
+            PermissionActions.startService(context)
         }
     }
 
@@ -181,15 +176,20 @@ fun PermissionsScreen(modifier: Modifier = Modifier) {
                 detail = if (storageGranted) {
                     "模型保存在公共目录 /sdcard/Bicycle/models，重装应用不丢失权重"
                 } else {
-                    "未开启：模型暂存在应用私有目录，卸载 App 时会一并清除"
+                    "未开启：无法进入应用或启动模型同步，请先授权共享存储"
                 },
                 granted = storageGranted,
                 action = "去授权",
                 onAction = {
                     if (Build.VERSION.SDK_INT >= 30) {
-                        openAllFilesSettings(context)
+                        ModelStorage.openAllFilesSettings(context)
                     } else {
-                        storageLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                        storageLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_EXTERNAL_STORAGE,
+                                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                            ),
+                        )
                     }
                 },
             )
@@ -245,12 +245,4 @@ private fun requestBatteryUnrestricted(context: Context) {
     }
 }
 
-private fun openAllFilesSettings(context: Context) {
-    val intent = Intent(
-        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-        Uri.parse("package:${context.packageName}"),
-    )
-    runCatching { context.startActivity(intent) }.onFailure {
-        runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
-    }
-}
+

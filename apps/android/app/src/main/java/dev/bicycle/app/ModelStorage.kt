@@ -12,11 +12,13 @@ import dev.bicycle.app.core.AppConfig
 import java.io.File
 
 /**
- * Storage helpers for the legacy view UI.
+ * Storage helpers shared by onboarding, the UI gate and the worker service.
  *
- * The model directory itself is owned by [AppConfig] (shared public storage,
- * removable SD card preferred); this object adds the permission flow and the
- * one-time migration out of the old app-specific dir.
+ * Models always live on shared public storage (`<volume>/Bicycle/models`,
+ * removable SD card preferred). The old app-private directory is only a
+ * migration source; normal operation never falls back to it, so the UI
+ * (`ModelCatalog`/`StorageScreen`), the Rust session and the `:llm` engine
+ * always point at the same `state.json`.
  */
 object ModelStorage {
     private const val TAG = "BicycleWorker"
@@ -24,18 +26,25 @@ object ModelStorage {
     /** Request code for the API 26-29 storage permission dialog. */
     const val REQUEST_STORAGE = 2
 
-    /** Directory shared by the sync manager and the `:llm` engine. */
+    /** Result of checking the shared dir and migrating legacy models. */
+    data class Preparation(
+        val ready: Boolean,
+        val dir: File,
+        val migratedEntries: Int = 0,
+        val error: String = "",
+    )
+
+    /** Canonical public directory shared by the sync manager and `:llm`. */
     fun modelsDir(context: Context): File = AppConfig.modelsDir(context)
 
-    /** App-specific dir, contents deleted on uninstall. */
+    /** Legacy app-specific dir, contents deleted on uninstall. */
     fun legacyDir(context: Context): File = AppConfig.legacyDir(context)
 
     /** Public model dir on shared storage. */
     fun publicDir(context: Context): File = AppConfig.publicDir(context)
 
     /** True when the app may read and write public storage. */
-    fun hasPublicAccess(context: Context): Boolean =
-        AppConfig.hasPublicAccess(context)
+    fun hasPublicAccess(context: Context): Boolean = AppConfig.hasPublicAccess(context)
 
     /**
      * Asks for public storage access: the "All files access" settings page on
@@ -44,14 +53,7 @@ object ModelStorage {
     fun requestAccess(activity: Activity) {
         if (hasPublicAccess(activity)) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val appPage = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                .setData(Uri.parse("package:${activity.packageName}"))
-            val opened = runCatching { activity.startActivity(appPage) }.isSuccess
-            if (!opened) {
-                runCatching {
-                    activity.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-                }
-            }
+            openAllFilesSettings(activity)
         } else {
             activity.requestPermissions(
                 arrayOf(
@@ -63,50 +65,78 @@ object ModelStorage {
         }
     }
 
-    /**
-     * Moves models from the app-specific dir into the public one.
-     *
-     * Renaming is instant when both dirs share a volume; with [allowCopy] a
-     * failed rename is copied and then deleted (call that off the main
-     * thread). Existing target entries are never overwritten, so a sync that
-     * raced the migration wins.
-     *
-     * @return number of moved entries.
-     */
-    fun migrateLegacy(context: Context, allowCopy: Boolean = false): Int {
-        if (!hasPublicAccess(context)) return 0
-        val legacy = legacyDir(context)
-        val target = publicDir(context)
-        if (!legacy.isDirectory || legacy.absolutePath == target.absolutePath) return 0
-        if (!target.isDirectory && !target.mkdirs()) return 0
-        var moved = 0
-        for (entry in legacy.listFiles().orEmpty()) {
-            val dest = File(target, entry.name)
-            if (dest.exists()) continue
-            val done = entry.renameTo(dest) ||
-                (allowCopy && copyRecursively(entry, dest) && entry.deleteRecursively())
-            if (done) moved++ else Log.w(TAG, "could not move ${entry.absolutePath}")
-        }
-        if (moved > 0) Log.i(TAG, "moved $moved model entries to ${target.absolutePath}")
-        return moved
+    /** Opens the system "All files access" screen for this app (API 30+). */
+    fun openAllFilesSettings(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val appPage = Intent(
+            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Uri.parse("package:${context.packageName}"),
+        )
+        if (runCatching { context.startActivity(appPage) }.isSuccess) return
+        runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
     }
 
-    /** Best-effort recursive copy; a partial target is removed on failure. */
-    private fun copyRecursively(src: File, dst: File): Boolean {
-        if (src.isDirectory) {
-            if (!dst.isDirectory && !dst.mkdirs()) return false
-            return src.listFiles().orEmpty().all { copyRecursively(it, File(dst, it.name)) }
+    /**
+     * Checks the public storage grant and directory, then migrates any models
+     * left in the old private directory.
+     *
+     * Call off the main thread: moving cross-volume legacy models copies
+     * multi-GB files. [allowCopy] is false on worker/boot paths so a service
+     * start never blocks on a large copy; the onboarding gate runs with it on.
+     */
+    fun prepare(context: Context, allowCopy: Boolean = true): Preparation {
+        val target = publicDir(context)
+        if (!hasPublicAccess(context)) {
+            return Preparation(
+                ready = false,
+                dir = target,
+                error = "尚未授予共享存储访问权限，无法读写公共模型目录",
+            )
         }
-        return runCatching {
-            dst.parentFile?.mkdirs()
-            src.inputStream().use { input ->
-                dst.outputStream().use { output -> input.copyTo(output) }
-            }
-            true
-        }.getOrElse { err ->
-            Log.w(TAG, "failed to copy $src", err)
-            dst.delete()
-            false
+        if (!target.isDirectory && !target.mkdirs()) {
+            return Preparation(
+                ready = false,
+                dir = target,
+                error = "无法创建公共模型目录：${target.absolutePath}",
+            )
         }
+        if (!target.canWrite()) {
+            return Preparation(
+                ready = false,
+                dir = target,
+                error = "公共模型目录不可写：${target.absolutePath}",
+            )
+        }
+        val migration = ModelStorageMigration.migrate(legacyDir(context), target, allowCopy)
+        if (migration.failedEntries > 0) {
+            return Preparation(
+                ready = false,
+                dir = target,
+                migratedEntries = migration.movedEntries,
+                error = "有 ${migration.failedEntries} 个旧模型条目未能迁移到公共目录，请检查存储空间后重试",
+            )
+        }
+        if (migration.movedEntries > 0) {
+            Log.i(TAG, "migrated ${migration.movedEntries} entries from legacy models dir to ${target.absolutePath}")
+        }
+        return Preparation(
+            ready = true,
+            dir = target,
+            migratedEntries = migration.movedEntries,
+        )
+    }
+
+    /**
+     * Fast, side-effect-light readiness check for background starts such as
+     * [dev.bicycle.app.worker.BootReceiver]: permission granted, public dir
+     * usable and no unmigrated legacy entries left behind.
+     */
+    fun isReady(context: Context): Boolean {
+        if (!hasPublicAccess(context)) return false
+        val target = publicDir(context)
+        if (!target.isDirectory && !target.mkdirs()) return false
+        val legacy = legacyDir(context)
+        return !legacy.isDirectory || legacy.list().isNullOrEmpty()
     }
 }
+

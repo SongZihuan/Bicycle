@@ -76,7 +76,15 @@ class WorkerService : Service() {
         @Volatile
         private var handle = 0L
 
+        /** Shared storage must be granted and public dir ready before any service work. */
+        private fun storageReady(context: Context): Boolean =
+            ModelStorage.hasPublicAccess(context) && ModelStorage.isReady(context)
+
         fun start(context: Context, fromBoot: Boolean = false) {
+            if (!storageReady(context)) {
+                AppLog.warn(TAG, "共享存储未就绪，无法启动推理服务")
+                return
+            }
             PairingStore(context).wantsRunning = true
             val intent = Intent(context, WorkerService::class.java).setAction(ACTION_START)
             if (fromBoot) intent.putExtra(EXTRA_FROM_BOOT, true)
@@ -96,6 +104,10 @@ class WorkerService : Service() {
          * it is not running yet.
          */
         fun switchModel(context: Context, modelId: String) {
+            if (!storageReady(context)) {
+                AppLog.warn(TAG, "共享存储未就绪，无法切换模型：$modelId")
+                return
+            }
             val intent = Intent(context, WorkerService::class.java)
                 .setAction(ACTION_SWITCH_MODEL)
                 .putExtra(EXTRA_MODEL_ID, modelId)
@@ -104,6 +116,10 @@ class WorkerService : Service() {
 
         /** Tear the current session down and connect again (re-pairing). */
         fun restart(context: Context) {
+            if (!storageReady(context)) {
+                AppLog.warn(TAG, "共享存储未就绪，无法重启推理服务")
+                return
+            }
             context.startForegroundService(
                 Intent(context, WorkerService::class.java).setAction(ACTION_RESTART),
             )
@@ -125,6 +141,9 @@ class WorkerService : Service() {
         fun deleteLocalModel(context: Context, modelId: String): DeleteModelResult {
             if (!NativeWorker.available()) {
                 return DeleteModelResult(false, "no_library", "Rust 库未加载（只构建了 Kotlin）")
+            }
+            if (!storageReady(context)) {
+                return DeleteModelResult(false, "no_store", "共享存储未就绪")
             }
             val current = handle
             val json = runCatching {
@@ -161,7 +180,16 @@ class WorkerService : Service() {
          * it is started here, and the task is dispatched as soon as the worker
          * is online (the session also flushes the queue after a reconnect).
          */
-        fun requestModelSync(context: Context, modelId: String, displayName: String, sizeBytes: Long) {
+        fun requestModelSync(
+            context: Context,
+            modelId: String,
+            displayName: String,
+            sizeBytes: Long,
+        ): Boolean {
+            if (!storageReady(context)) {
+                AppLog.warn(TAG, "共享存储未就绪，无法开始模型下载：$modelId")
+                return false
+            }
             SyncTasks.ensureLoaded(context)
             SyncTasks.enqueue(context, modelId, displayName, sizeBytes)
             if (!running) {
@@ -169,6 +197,7 @@ class WorkerService : Service() {
             } else {
                 dispatchNextSync(context)
             }
+            return true
         }
 
         /**
@@ -191,6 +220,10 @@ class WorkerService : Service() {
 
         /** Re-queues a paused or failed task and dispatches it when possible. */
         fun resumeSync(context: Context, modelId: String) {
+            if (!storageReady(context)) {
+                AppLog.warn(TAG, "共享存储未就绪，无法继续模型同步：$modelId")
+                return
+            }
             SyncTasks.markQueued(context, modelId)
             if (!running) {
                 if (PairingStore(context).paired) start(context)
@@ -440,10 +473,18 @@ class WorkerService : Service() {
             return false
         }
 
-        // Models live on shared storage; move anything left in the old
-        // app-specific dir before the session starts writing.
-        ModelStorage.migrateLegacy(this)
-        val modelDir = AppConfig.modelsDir(this)
+        // Shared storage is mandatory: never let a session start on the old
+        // app-private dir, otherwise the UI catalog and Rust store split.
+        // allowCopy=false keeps a large cross-volume migration off this main
+        // thread; the onboarding gate already copied legacy models there.
+        val storage = ModelStorage.prepare(this, allowCopy = false)
+        if (!storage.ready) {
+            val message = storage.error.ifEmpty { "共享存储未就绪，请先在应用内完成授权" }
+            AppLog.warn(TAG, message)
+            updateNotification(message)
+            return false
+        }
+        val modelDir = storage.dir
         val token = store.deviceToken
         // Registration uplink: identity and limits are collected from the
         // platform, never typed by the user.

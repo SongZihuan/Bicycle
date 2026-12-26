@@ -3,7 +3,6 @@ package dev.bicycle.app.ui.screens
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
-import android.os.Environment
 import android.os.PowerManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -60,6 +59,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.bicycle.app.BuildConfig
+import dev.bicycle.app.core.AppConfig
 import dev.bicycle.app.core.DeviceInfo
 import dev.bicycle.app.core.EnginePrefs
 import dev.bicycle.app.core.ThemeMode
@@ -123,12 +123,7 @@ fun SettingsScreen(
             PackageManager.PERMISSION_GRANTED
         val battery = context.getSystemService(PowerManager::class.java)
             ?.isIgnoringBatteryOptimizations(context.packageName) == true
-        val storage = if (Build.VERSION.SDK_INT >= 30) {
-            Environment.isExternalStorageManager()
-        } else {
-            context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
-                PackageManager.PERMISSION_GRANTED
-        }
+        val storage = AppConfig.hasPublicAccess(context)
         listOf(notif, battery, storage).count { it }
     }
     val storageSummary = remember(epoch) {

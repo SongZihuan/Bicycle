@@ -5,7 +5,6 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
-import android.os.Environment
 import android.os.PowerManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -79,9 +78,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.bicycle.app.core.AppConfig
 import dev.bicycle.app.core.EnginePrefs
 import dev.bicycle.app.pairing.PairingController
 import dev.bicycle.app.pairing.PairingStore
+import dev.bicycle.app.permissions.PermissionActions
 import dev.bicycle.app.state.WorkerState
 import dev.bicycle.app.state.WorkerStatus
 import dev.bicycle.app.state.profileOf
@@ -138,14 +139,7 @@ fun HomeScreen(
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
     }
-    val storageGranted = remember(resumeEpoch) {
-        if (Build.VERSION.SDK_INT >= 30) {
-            Environment.isExternalStorageManager()
-        } else {
-            context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
-                PackageManager.PERMISSION_GRANTED
-        }
-    }
+    val storageGranted = remember(resumeEpoch) { AppConfig.hasPublicAccess(context) }
 
     // 1-tap QR scan directly from the unpaired onboarding hero.
     val scanLauncher = rememberLauncherForActivityResult(
@@ -160,7 +154,7 @@ fun HomeScreen(
         if (error != null) {
             UiMessages.show(error)
         } else {
-            if (WorkerService.running) WorkerService.restart(context) else WorkerService.start(context)
+            PermissionActions.startOrRestartService(context)
             WorkerState.refreshStatic(context)
             UiMessages.show("配对成功，正在连接路由端…")
         }
@@ -560,7 +554,7 @@ private fun NodeLinkHeroCard(
                     }
                     FilledTonalButton(
                         onClick = {
-                            WorkerService.restart(context)
+                            PermissionActions.restartService(context)
                             UiMessages.show("正在重新连接路由端…")
                         },
                         modifier = Modifier.weight(1f),
@@ -573,7 +567,7 @@ private fun NodeLinkHeroCard(
                 } else {
                     Button(
                         onClick = {
-                            WorkerService.start(context)
+                            PermissionActions.startService(context)
                             UiMessages.show("正在启动推理服务…")
                         },
                         modifier = Modifier.fillMaxWidth().height(44.dp),

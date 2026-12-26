@@ -10,11 +10,12 @@ import java.io.File
 /**
  * Paths and limits shared by the UI and the worker services.
  *
- * Models are multi-gigabyte files, so they belong on shared storage
- * (`/sdcard`, or a removable SD card when one is mounted) instead of the
- * app-private dir that an uninstall wipes. Writing there needs "All files
- * access" on API 30+ (MANAGE_EXTERNAL_STORAGE) or WRITE_EXTERNAL_STORAGE on
- * API 26-29; without it the app falls back to app-specific storage.
+ * Models are multi-gigabyte files, so they always live on shared storage
+ * (`/sdcard`, or a removable SD card when one is mounted). Writing there needs
+ * "All files access" on API 30+ (MANAGE_EXTERNAL_STORAGE) or WRITE_EXTERNAL_STORAGE
+ * on API 26-29. The app no longer falls back to the app-private dir: the
+ * onboarding gate requires the grant first so the UI, the worker session and
+ * the Rust model store can never disagree about where `state.json` lives.
  */
 object AppConfig {
     /** Soft quota for downloaded models (docs/roadmap.md, decision D4). */
@@ -24,22 +25,17 @@ object AppConfig {
     private const val MODEL_DIR = "Bicycle/models"
 
     /**
-     * Directory the Rust sync manager writes models (and state.json) into.
-     *
-     * Falls back to app storage when the public folder cannot be created even
-     * though the permission was granted (e.g. a broken SD card mount).
+     * Canonical directory the Rust sync manager writes models (and state.json)
+     * into. Only public storage is ever used; [legacyDir] is migration input.
      */
-    fun modelsDir(context: Context): File {
-        if (hasPublicAccess(context)) {
-            val dir = publicDir(context)
-            if (dir.isDirectory || dir.mkdirs()) return dir
-        }
-        val legacy = legacyDir(context)
-        legacy.mkdirs()
-        return legacy
-    }
+    fun modelsDir(context: Context): File = publicDir(context)
 
-    /** App-specific dir: `/sdcard/Android/data/<pkg>/files/models` (deleted on uninstall). */
+    /**
+     * Legacy app-specific dir: `/sdcard/Android/data/<pkg>/files/models`.
+     *
+     * Older builds fell back here without the storage grant. It is kept only
+     * as the migration source moved into [publicDir] after authorization.
+     */
     fun legacyDir(context: Context): File =
         context.getExternalFilesDir(null)?.resolve("models") ?: File(context.filesDir, "models")
 
