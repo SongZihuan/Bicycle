@@ -53,6 +53,9 @@ jobs:
   publish:
     name: 发布 GitHub Release
     needs: [verify-main, build]
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -87,20 +90,50 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+
+          # 仅当当前标签为正式语义化版本（vX.Y.Z）且等于远端最高正式版本时，才标记为 Latest Release
+          all_tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/tags?per_page=100" --jq '.[].name')"
+          latest_stable_tag="$(
+            printf '%s\n' "${all_tags}" \
+              | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
+              | LC_ALL=C sort -V \
+              | tail -n 1
+          )"
+
+          latest_edit_flag="--latest=false"
+          latest_create_flag="--latest=false"
+          if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            && [ -n "${latest_stable_tag}" ] \
+            && [ "${GITHUB_REF_NAME}" = "${latest_stable_tag}" ]; then
+            latest_edit_flag="--latest=true"
+            latest_create_flag="--latest"
+            echo "当前标签 ${GITHUB_REF_NAME} 为最高正式版本，将标记为 Latest Release。"
+          else
+            echo "当前标签 ${GITHUB_REF_NAME} 不是最高正式版本（最高正式版本：${latest_stable_tag:-无}），不标记为 Latest Release。"
+          fi
+
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Release ${GITHUB_REF_NAME} 已存在，覆盖上传产物并更新为正式版。"
+            echo "Release ${GITHUB_REF_NAME} 已存在，覆盖上传产物并清理过期资产。"
             gh release upload "${GITHUB_REF_NAME}" release-assets/* \
               --repo "${GITHUB_REPOSITORY}" \
               --clobber
+            # 清理上一版遗留的不同名产物（如包含旧提交短 SHA 的 APK），保持与 checksums.txt 一致
+            existing_assets="$(gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+            while IFS= read -r asset_name; do
+              if [ -n "${asset_name}" ] && [ ! -e "release-assets/${asset_name}" ]; then
+                echo "删除过期产物：${asset_name}"
+                gh release delete-asset "${GITHUB_REF_NAME}" "${asset_name}" --repo "${GITHUB_REPOSITORY}" --yes
+              fi
+            done <<< "${existing_assets}"
             gh release edit "${GITHUB_REF_NAME}" \
               --repo "${GITHUB_REPOSITORY}" \
-              --latest \
+              "${latest_edit_flag}" \
               --prerelease=false
           else
             gh release create "${GITHUB_REF_NAME}" release-assets/* \
               --repo "${GITHUB_REPOSITORY}" \
               --title "${GITHUB_REF_NAME}" \
               --generate-notes \
-              --latest \
+              "${latest_create_flag}" \
               --verify-tag
           fi
