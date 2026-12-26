@@ -2,6 +2,23 @@ name: 构建发布产物
 
 on:
   workflow_call:
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        description: "Base64 编码的 Android 正式签名 keystore（JKS/PKCS12）"
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        description: "Android 正式签名 keystore 密码"
+        required: false
+      ANDROID_KEY_ALIAS:
+        description: "Android 正式签名 key alias"
+        required: false
+      ANDROID_KEY_PASSWORD:
+        description: "Android 正式签名 key 密码"
+        required: false
+    outputs:
+      android_signed:
+        description: "Android APK 是否使用正式 keystore 签名（true/false）"
+        value: ${{ jobs.build-android.outputs.android_signed }}
 
 permissions:
   contents: read
@@ -168,6 +185,8 @@ jobs:
     name: 构建 Android Worker APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      android_signed: ${{ steps.android-signing.outputs.signed }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -225,9 +244,97 @@ jobs:
             "$SDKMANAGER" --install "${packages[@]}"
           fi
 
+      - name: 配置 Android 签名（可选）
+        id: android-signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keystore_path="${RUNNER_TEMP}/bicycle-android-release.jks"
+          props_path="apps/android/keystore.properties"
+          rm -f "${keystore_path}" "${props_path}"
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] \
+            && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] \
+            && [ -n "${ANDROID_KEY_ALIAS}" ] \
+            && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 -d > "${keystore_path}"
+            chmod 600 "${keystore_path}"
+            if [ ! -s "${keystore_path}" ]; then
+              echo "::error::解码后的 Android keystore 文件为空，请检查 ANDROID_KEYSTORE_BASE64。"
+              exit 1
+            fi
+
+            KEYSTORE_PATH="${keystore_path}" PROPS_PATH="${props_path}" python3 - <<'PY'
+          import os
+
+
+          def escape_prop_value(value: str) -> str:
+              out = []
+              leading = True
+              for ch in value:
+                  if ch == " ":
+                      out.append(r"\ " if leading else " ")
+                      continue
+                  leading = False
+                  if ch == "\\":
+                      out.append(r"\\")
+                  elif ch == "\t":
+                      out.append(r"\t")
+                  elif ch == "\n":
+                      out.append(r"\n")
+                  elif ch == "\r":
+                      out.append(r"\r")
+                  elif ch == "\f":
+                      out.append(r"\f")
+                  elif ch in ("=", ":", "#", "!"):
+                      out.append("\\" + ch)
+                  elif ord(ch) < 32 or ord(ch) > 127:
+                      out.append(f"\\u{ord(ch):04x}")
+                  else:
+                      out.append(ch)
+              return "".join(out)
+
+
+          entries = [
+              ("storeFile", os.environ["KEYSTORE_PATH"]),
+              ("storePassword", os.environ["ANDROID_KEYSTORE_PASSWORD"]),
+              ("keyAlias", os.environ["ANDROID_KEY_ALIAS"]),
+              ("keyPassword", os.environ["ANDROID_KEY_PASSWORD"]),
+          ]
+          props_path = os.environ["PROPS_PATH"]
+          with open(props_path, "w", encoding="ascii") as f:
+              for key, val in entries:
+                  f.write(f"{key}={escape_prop_value(val)}\n")
+          os.chmod(props_path, 0o600)
+          PY
+
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+            echo "已配置 Android 正式签名 keystore。"
+          else
+            if [ -n "${ANDROID_KEYSTORE_BASE64}" ] \
+              || [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] \
+              || [ -n "${ANDROID_KEY_ALIAS}" ] \
+              || [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+              echo "::warning::Android 正式签名 Secrets 配置不完整（需同时配置 ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD），回退使用临时 debug 签名。"
+            else
+              echo "::notice::未配置 Android 正式签名 Secrets，本次 APK 将回退使用临时 debug 签名。"
+            fi
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: 构建 Android APK (assembleRelease)
-        # 未配置 apps/android/keystore.properties 时，build.gradle.kts 会自动回退到 debug 签名
+        # 已配置正式签名时写入 apps/android/keystore.properties；否则 build.gradle.kts 自动回退到 debug 签名
         run: ./apps/android/gradlew -p apps/android :app:assembleRelease --stacktrace
+
+      - name: 清理临时 Android 签名材料
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/bicycle-android-release.jks" apps/android/keystore.properties
 
       - name: 整理 Android 发布产物
         shell: bash

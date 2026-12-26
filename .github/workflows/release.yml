@@ -49,6 +49,7 @@ jobs:
     name: 构建全平台发布产物
     needs: test
     uses: ./.github/workflows/_build-release-assets.yml
+    secrets: inherit
 
   publish:
     name: 发布 GitHub Release
@@ -88,14 +89,27 @@ jobs:
       - name: 创建或更新正式版 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANDROID_SIGNED: ${{ needs.build.outputs.android_signed }}
         run: |
           set -euo pipefail
 
-          # 仅当当前标签为正式语义化版本（vX.Y.Z）且等于远端最高正式版本时，才标记为 Latest Release
-          all_tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/tags?per_page=100" --jq '.[].name')"
+          # 仅当当前标签为正式语义化版本（vX.Y.Z）且等于已发布正式 Release 中的最高版本时，才标记为 Latest Release
+          published_release_tags="$(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name'
+          )"
+          candidate_tags="${published_release_tags}"
+          if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            if [ -n "${candidate_tags}" ]; then
+              candidate_tags+=$'\n'"${GITHUB_REF_NAME}"
+            else
+              candidate_tags="${GITHUB_REF_NAME}"
+            fi
+          fi
           latest_stable_tag="$(
-            printf '%s\n' "${all_tags}" \
-              | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
+            printf '%s\n' "${candidate_tags}" \
+              | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || [ $? -eq 1 ]; } \
+              | LC_ALL=C sort -u \
               | LC_ALL=C sort -V \
               | tail -n 1
           )"
@@ -112,6 +126,8 @@ jobs:
             echo "当前标签 ${GITHUB_REF_NAME} 不是最高正式版本（最高正式版本：${latest_stable_tag:-无}），不标记为 Latest Release。"
           fi
 
+          debug_signing_notice=$'> [!NOTE]\n> Android APK 当前使用临时 debug 签名，若覆盖安装失败请先卸载旧版。'
+
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Release ${GITHUB_REF_NAME} 已存在，覆盖上传产物并清理过期资产。"
             gh release upload "${GITHUB_REF_NAME}" release-assets/* \
@@ -125,15 +141,37 @@ jobs:
                 gh release delete-asset "${GITHUB_REF_NAME}" "${asset_name}" --repo "${GITHUB_REPOSITORY}" --yes
               fi
             done <<< "${existing_assets}"
-            gh release edit "${GITHUB_REF_NAME}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              "${latest_edit_flag}" \
+            edit_args=(
+              "${GITHUB_REF_NAME}"
+              --repo "${GITHUB_REPOSITORY}"
+              --draft=false
+              "${latest_edit_flag}"
               --prerelease=false
+            )
+            if [ "${ANDROID_SIGNED}" != "true" ]; then
+              existing_body="$(gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json body --jq '.body // ""')"
+              if [[ "${existing_body}" != *"Android APK 当前使用临时 debug 签名"* ]]; then
+                if [ -n "${existing_body}" ]; then
+                  printf '%s\n\n%s\n' "${debug_signing_notice}" "${existing_body}" > release-notes.md
+                else
+                  printf '%s\n' "${debug_signing_notice}" > release-notes.md
+                fi
+                edit_args+=(--notes-file release-notes.md)
+              fi
+            fi
+            gh release edit "${edit_args[@]}"
           else
-            gh release create "${GITHUB_REF_NAME}" release-assets/* \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "${GITHUB_REF_NAME}" \
-              --generate-notes \
-              "${latest_create_flag}" \
+            create_args=(
+              "${GITHUB_REF_NAME}"
+              release-assets/*
+              --repo "${GITHUB_REPOSITORY}"
+              --title "${GITHUB_REF_NAME}"
+              --generate-notes
+              "${latest_create_flag}"
               --verify-tag
+            )
+            if [ "${ANDROID_SIGNED}" != "true" ]; then
+              create_args+=(--notes "${debug_signing_notice}")
+            fi
+            gh release create "${create_args[@]}"
           fi
