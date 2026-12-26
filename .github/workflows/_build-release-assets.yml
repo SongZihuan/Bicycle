@@ -48,7 +48,7 @@ jobs:
   build-desktop:
     name: 构建 Desktop 安装包 (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -225,8 +225,25 @@ jobs:
               --key "${APPLE_API_KEY_PATH}" \
               --key-id "${APPLE_API_KEY}" \
               --issuer "${APPLE_API_ISSUER}" \
-              --wait
-            xcrun stapler staple "${dmg}"
+              --wait \
+              --timeout 20m
+
+            stapled=false
+            for attempt in 1 2 3 4 5; do
+              if xcrun stapler staple "${dmg}"; then
+                stapled=true
+                break
+              fi
+              if [ "${attempt}" -lt 5 ]; then
+                echo "stapler staple 第 ${attempt}/5 次失败，10 秒后重试：${dmg}"
+                sleep 10
+              fi
+            done
+            if [ "${stapled}" != "true" ]; then
+              echo "::error::无法为 ${dmg} 装订公证票据（已重试 5 次）。"
+              exit 1
+            fi
+
             xcrun stapler validate "${dmg}"
           done
 
