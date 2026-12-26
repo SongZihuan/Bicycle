@@ -85,6 +85,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.bicycle.app.core.DeviceInfo
 import dev.bicycle.app.core.UiPrefs
 import dev.bicycle.app.pairing.PairingStore
+import dev.bicycle.app.permissions.PermissionActions
 import dev.bicycle.app.state.ModelCatalog
 import dev.bicycle.app.state.ModelSnapshot
 import dev.bicycle.app.state.RepoCatalog
@@ -243,14 +244,20 @@ fun RepositoryScreen(
             onOpenConnect()
             return
         }
-        WorkerService.requestModelSync(context, item.id, item.displayName, item.sizeBytes)
-        UiMessages.show(
-            if (item.downloadedOnPc) {
-                "已加入同步队列：${item.displayName}"
-            } else {
-                "已通知 PC 端下载「${item.displayName}」，完成后自动同步到手机"
-            },
-        )
+        PermissionActions.requestModelSync(
+            context = context,
+            modelId = item.id,
+            displayName = item.displayName,
+            sizeBytes = item.sizeBytes,
+        ) {
+            UiMessages.show(
+                if (item.downloadedOnPc) {
+                    "已加入同步队列：${item.displayName}"
+                } else {
+                    "已通知 PC 端下载「${item.displayName}」，完成后自动同步到手机"
+                },
+            )
+        }
     }
 
     PullToRefreshBox(
@@ -281,7 +288,7 @@ fun RepositoryScreen(
                     tasks = syncTasks,
                     onOpenAll = onOpenSyncTasks,
                     onPause = { WorkerService.pauseSync(context, it) },
-                    onResume = { WorkerService.resumeSync(context, it) },
+                    onResume = { PermissionActions.resumeSync(context, it) },
                 )
             }
 
@@ -371,7 +378,7 @@ fun RepositoryScreen(
                         routerOnline = status.online,
                         onInspect = { selectedEntry = item },
                         onSync = { requestModelSync(item) },
-                        onResume = { WorkerService.resumeSync(context, item.id) },
+                        onResume = { PermissionActions.resumeSync(context, item.id) },
                         onOpenLocal = onOpenModels,
                         onOpenConnect = onOpenConnect,
                     )
@@ -401,7 +408,7 @@ fun RepositoryScreen(
                     requestModelSync(liveEntry)
                 },
                 onPause = { WorkerService.pauseSync(context, liveEntry.id) },
-                onResume = { WorkerService.resumeSync(context, liveEntry.id) },
+                onResume = { PermissionActions.resumeSync(context, liveEntry.id) },
                 onOpenLocal = {
                     selectedEntry = null
                     onOpenModels()

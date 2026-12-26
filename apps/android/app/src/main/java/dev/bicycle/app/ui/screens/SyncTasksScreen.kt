@@ -49,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.bicycle.app.permissions.PermissionActions
 import dev.bicycle.app.state.SyncTask
 import dev.bicycle.app.state.SyncTaskState
 import dev.bicycle.app.state.SyncTasks
@@ -370,7 +371,7 @@ fun SyncTasksRoute(modifier: Modifier = Modifier) {
     SyncTasksScreen(
         tasks = tasks,
         onPause = { WorkerService.pauseSync(context, it) },
-        onResume = { WorkerService.resumeSync(context, it) },
+        onResume = { PermissionActions.resumeSync(context, it) },
         onRemove = { WorkerService.removeSyncTask(context, it) },
         onClearFinished = { WorkerService.clearFinishedSyncs(context) },
         modifier = modifier,

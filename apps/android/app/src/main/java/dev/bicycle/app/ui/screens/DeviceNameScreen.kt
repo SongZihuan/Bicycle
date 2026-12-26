@@ -39,6 +39,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import dev.bicycle.app.core.DeviceInfo
 import dev.bicycle.app.pairing.PairingStore
+import dev.bicycle.app.permissions.PermissionActions
 import dev.bicycle.app.ui.UiMessages
 import dev.bicycle.app.ui.components.InfoRow
 import dev.bicycle.app.ui.components.SectionCard
@@ -59,7 +60,7 @@ fun DeviceNameScreen(modifier: Modifier = Modifier) {
         store.clientName = trimmed
         name = trimmed
         savedName = trimmed
-        if (WorkerService.running) WorkerService.restart(context)
+        if (WorkerService.running) PermissionActions.restartService(context)
         UiMessages.show("设备名称已更新为「$trimmed」")
     }
 

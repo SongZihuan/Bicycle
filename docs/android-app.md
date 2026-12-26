@@ -19,6 +19,28 @@
 
 界面截图见 [README](../README.md#android-app真机截图)。
 
+首次启动先进入全屏引导页 `OnboardingScreen`（由 `ui/AppRoot.kt` 的根门禁控制）：
+
+```
+首次启动引导页
+  ├─ 必需：共享存储授权（API 30+ 所有文件访问 / API 26-29 读写权限）
+  ├─ 推荐：常驻通知权限、电池优化白名单
+  └─ 完成 → 后台迁移旧私有目录模型与 state.json → 进入主界面并自动启动服务
+```
+
+共享存储授权是硬性条件：未授权时不能进入主界面、不能启动 `WorkerService`、也不能发起模型同步；
+授权后如果又被撤销，返回 App 时会停止服务并回到引导页重新授权。
+旧版本遗留在应用私有目录的模型在进入主界面之前由 `ModelStorageMigration` 合并迁移到公共目录
+（包含 `state.json` 记录的合并与磁盘 GGUF 校验，跨卷时原子复制），不再静默降级到私有目录。
+
+权限处理统一在 `permissions/`：
+
+- `PermissionRequestHost` 挂载在根节点，负责所有系统权限弹窗/设置页的 ActivityResult；
+- 模型下载（`PermissionActions.requestModelSync`）先申请共享存储权限，授权成功后自动开始入队与同步；
+- 服务启动/重启/切换模型/继续同步（`startService` / `restartService` / `switchModel` / `resumeSync`）
+  统一经过权限检查：共享存储必需，通知权限推荐（拒绝通知不阻塞服务启动）；
+- App 启动进入主界面时 `PermissionActions.onAppStarted` 会先补齐缺失权限再自动重连服务。
+
 底部菜单（Material 3 `NavigationBar`）五个入口：
 
 ```
@@ -120,15 +142,23 @@ Compose 页面 ── collectAsStateWithLifecycle() ── 自动重组
 
 ```
 apps/android/app/src/main/java/dev/bicycle/app/
-├── MainActivity.kt          # 唯一的 UI Activity：setContent { BicycleApp() }
+├── MainActivity.kt          # 唯一的 UI Activity：setContent { BicycleRoot() }
 ├── NativeWorker.kt          # JNI 入口（包名是 Rust 符号名的一部分，不能移动）
 ├── NativeEngine.kt          # JNI 入口（:llm 进程的 llama.cpp）
+├── ModelStorage.kt          # 公共存储授权、目录检查与旧模型迁移入口
+├── ModelStorageMigration.kt # 私有目录 → 公共目录迁移与 state.json 合并/校验
 ├── core/                    # 平台信息与全局常量
-│   ├── AppConfig.kt         # 模型目录、配额
+│   ├── AppConfig.kt         # 公共模型目录（唯一模型根目录）、配额
+│   ├── OnboardingPrefs.kt   # 首次启动引导完成状态
 │   └── DeviceInfo.kt        # 机型 / 电量 / 内存 / 磁盘
 ├── pairing/                 # 配对数据与表单逻辑
 │   ├── PairingStore.kt      # SharedPreferences：地址 / token / 指纹
 │   └── PairingController.kt # 校验与保存（协议 crate 优先）
+├── permissions/             # 运行时权限申请与延后动作
+│   ├── AppPermissions.kt    # 存储 / 通知 / 电池优化权限检查
+│   ├── PermissionRequests.kt # 待处理权限请求队列
+│   ├── PermissionActions.kt # 下载、启动服务等权限门禁封装
+│   └── PermissionRequestHost.kt # 根节点 ActivityResult 宿主
 ├── discovery/               # 局域网发现
 │   ├── RouterDiscovery.kt   # mDNS + UDP 广播兜底
 │   └── RouterMatcher.kt     # 发现结果与已保存身份匹配
@@ -144,6 +174,7 @@ apps/android/app/src/main/java/dev/bicycle/app/
 │   ├── RepoCatalog.kt       # 解析路由端仓库 JSON 与离线缓存
 │   └── SyncTasks.kt         # 同步队列：状态 / 速率 / 持久化
 └── ui/
+    ├── AppRoot.kt           # 引导门禁 → 存储检查/迁移 → 主界面
     ├── BicycleApp.kt        # Scaffold + NavigationBar + NavHost
     ├── UiMessages.kt        # 一次性消息 → 全局 Snackbar
     ├── theme/Theme.kt       # Material 3 品牌配色（亮/暗）与扩展语义色
@@ -153,6 +184,7 @@ apps/android/app/src/main/java/dev/bicycle/app/
     │   └── ModelFamilyLogo.kt # 模型家族矢量图标（对应路由端内置 logo）
     ├── scan/QrScannerActivity.kt # 唯一的第二个 Activity（相机扫码）
     └── screens/
+        ├── OnboardingScreen.kt # 首次启动引导与权限授权
         ├── HomeScreen.kt
         ├── ConnectScreen.kt
         ├── ModelsScreen.kt
@@ -188,5 +220,5 @@ gradlew.bat -p apps/android :app:assembleDebug
 
 ## 7. 后续可做
 
-- 首次启动引导页（权限、电池白名单、扫码三步）
 - 通知栏快捷操作（暂停同步、打开同步任务页）
+- 引导页补充扫码配对快捷入口

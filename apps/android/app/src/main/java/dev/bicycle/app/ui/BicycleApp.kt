@@ -1,10 +1,5 @@
 package dev.bicycle.app.ui
 
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -80,9 +75,12 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.bicycle.app.core.ThemeMode
+import dev.bicycle.app.pairing.PairingStore
+import dev.bicycle.app.permissions.PermissionActions
 import dev.bicycle.app.state.AppLog
 import dev.bicycle.app.state.SyncTasks
 import dev.bicycle.app.state.WorkerState
+import dev.bicycle.app.worker.WorkerService
 import dev.bicycle.app.ui.components.BicycleAppBadge
 import dev.bicycle.app.ui.components.StatusDot
 import dev.bicycle.app.ui.components.Tone
@@ -197,16 +195,16 @@ fun BicycleApp(
         UiMessages.messages.collect { snackbarHostState.showSnackbar(it) }
     }
 
-    // Android 13+: the foreground-service notification needs this grant.
-    val notificationLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) {}
+    // App startup permission handling: after the shared-storage gate, request
+    // any missing notification permission first, then reconnect a paired phone
+    // if it should be running. Every start goes through the same permission
+    // gate as downloads/restarts.
     LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        PermissionActions.onAppStarted(context) {
+            val store = PairingStore(context)
+            if (store.paired && (store.autoStart || store.wantsRunning) && !WorkerService.running) {
+                WorkerService.start(context)
+            }
         }
     }
 

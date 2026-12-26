@@ -80,6 +80,7 @@ import dev.bicycle.app.discovery.RouterDiscovery
 import dev.bicycle.app.discovery.RouterMatcher
 import dev.bicycle.app.pairing.PairingController
 import dev.bicycle.app.pairing.PairingStore
+import dev.bicycle.app.permissions.PermissionActions
 import dev.bicycle.app.state.AppLog
 import dev.bicycle.app.state.WorkerState
 import dev.bicycle.app.state.WorkerStatus
@@ -130,7 +131,7 @@ fun ConnectScreen(onDone: () -> Unit, modifier: Modifier = Modifier) {
     LaunchedEffect(Unit) { viewModel.startDiscovery() }
 
     fun connectNow() {
-        if (WorkerService.running) WorkerService.restart(context) else WorkerService.start(context)
+        PermissionActions.startOrRestartService(context)
     }
 
     val clipboard = remember { context.getSystemService(ClipboardManager::class.java) }

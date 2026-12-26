@@ -57,13 +57,35 @@ nothing has to be typed on the phone.
 
 ## Model storage
 
-Synced models live in the public folder `/sdcard/Bicycle/models` so they
-survive an uninstall (Android deletes everything under `Android/data` when the
-app is removed). Using it needs "All files access" on API 30+
-(`MANAGE_EXTERNAL_STORAGE`, granted from the app's button) or the storage
-permission on API 26-29. Without that grant the app falls back to
-`Android/data/dev.bicycle.app/files/models`, and models are re-downloaded after
-an uninstall. Models left in the old dir are moved over after the grant.
+Synced models always live in the public folder `/sdcard/Bicycle/models`
+(preferring a mounted removable SD card) so they survive an uninstall
+(Android deletes everything under `Android/data` when the app is removed).
+Using it needs "All files access" on API 30+ (`MANAGE_EXTERNAL_STORAGE`,
+granted from the app's onboarding/settings button) or the storage permission
+on API 26-29.
+
+- On first launch (and whenever the grant is later revoked) the app shows a
+  permission onboarding guide. Shared storage is mandatory before entering the
+  main shell, starting the worker or queuing model syncs; there is no silent
+  fallback to app-private storage.
+- Onboarding also guides the optional notification permission and battery
+  optimization exemption.
+- Every action point re-checks permissions through `permissions/PermissionActions`:
+  model downloads request shared-storage access first and start only after the
+  grant; service start/restart/model switch/resume request missing storage
+  (required) and notification (recommended) permissions before running. App
+  startup after onboarding requests any missing permission before auto-reconnect.
+  Granting storage from a download prompt automatically continues the download.
+- Models left in the old `Android/data/dev.bicycle.app/files/models` directory
+  are migrated into public storage before the worker starts. The migration
+  merges `state.json` records from both directories, validates `present`
+  records against the GGUF files on disk, and copies across volumes atomically
+  when a plain rename is impossible (off the main thread in the onboarding
+  gate), so the UI and Rust store never show inconsistent model state.
+- If the grant disappears while the service is running, the worker is stopped
+  and the gate returns to onboarding until storage is authorized again.
+- Stale persisted `Done` sync tasks for models missing from the canonical
+  store are reconciled to `Failed` so history matches the model catalog.
 
 ## Model repository
 

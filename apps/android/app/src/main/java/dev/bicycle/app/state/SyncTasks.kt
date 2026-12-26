@@ -489,6 +489,37 @@ object SyncTasks {
         }
     }
 
+    /**
+     * Drops stale `Done` history for models that are absent from the canonical
+     * model store (e.g. a sync completed into the old private directory before
+     * the shared-storage grant/migration), so history never claims a model is
+     * installed while 模型/仓库 show it missing.
+     */
+    fun reconcileInstalled(context: Context, installedIds: Set<String>) {
+        ensureLoaded(context)
+        val now = System.currentTimeMillis()
+        update(context, forcePersist = true) { list ->
+            reconcileInstalledList(list, installedIds, now)
+        }
+    }
+
+    internal fun reconcileInstalledList(
+        list: List<SyncTask>,
+        installedIds: Set<String>,
+        now: Long,
+    ): List<SyncTask> = list.map { task ->
+        if (task.state == SyncTaskState.Done && task.modelId !in installedIds) {
+            task.copy(
+                state = SyncTaskState.Failed,
+                speedBps = 0.0,
+                error = "本机模型文件缺失（存储目录已变化或未完成迁移），请重新同步",
+                updatedAt = now,
+            )
+        } else {
+            task
+        }
+    }
+
     /** Next task the service should request, honoring the queue and hold. */
     fun nextQueued(now: Long = System.currentTimeMillis()): SyncTask? =
         nextQueuedFrom(_tasks.value, holdUntil, now)

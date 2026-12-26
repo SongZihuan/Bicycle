@@ -77,6 +77,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.bicycle.app.core.EnginePrefs
+import dev.bicycle.app.permissions.PermissionActions
 import dev.bicycle.app.state.LocalModel
 import dev.bicycle.app.state.ModelCatalog
 import dev.bicycle.app.state.ModelSnapshot
@@ -242,14 +243,14 @@ fun ModelsScreen(
             UiMessages.show("正在生成回复，请稍后再切换模型")
             return
         }
-        WorkerService.switchModel(context, model.id)
+        PermissionActions.switchModel(context, model.id)
     }
 
     fun toggleDefault(model: LocalModel) {
         val next = if (defaultModel == model.id) "" else model.id
         prefs.defaultModel = next
         defaultModel = next
-        if (WorkerService.running) WorkerService.restart(context)
+        if (WorkerService.running) PermissionActions.restartService(context)
         UiMessages.show(
             when {
                 next.isEmpty() -> "已取消启动预载模型"
@@ -483,7 +484,7 @@ fun ModelsScreen(
                                 if (wasDefault && WorkerService.running) "已删除模型并清除启动预载设置"
                                 else "已删除模型：$displayTitle",
                             )
-                            if (wasDefault && WorkerService.running) WorkerService.restart(context)
+                            if (wasDefault && WorkerService.running) PermissionActions.restartService(context)
                         } else {
                             UiMessages.show(result.userMessage)
                         }
