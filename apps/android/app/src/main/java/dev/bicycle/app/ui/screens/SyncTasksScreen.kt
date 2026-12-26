@@ -431,8 +431,10 @@ private fun SyncTaskCard(
             }
 
             if (task.totalBytes > 0) {
+                val showPcProgress = task.state == SyncTaskState.WaitingPc
+                val progress = if (showPcProgress) task.pcPercent / 100f else task.percent / 100f
                 LinearProgressIndicator(
-                    progress = { task.percent / 100f },
+                    progress = { progress },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(6.dp)
@@ -447,10 +449,18 @@ private fun SyncTaskCard(
             ) {
                 Text(
                     buildString {
-                        append("${task.percent}%")
-                        append(" · ${formatBytes(task.receivedBytes)} / ${formatBytes(task.totalBytes)}")
-                        if (task.state == SyncTaskState.WaitingPc && task.pcReceivedBytes > 0) {
-                            append(" · PC 已下载 ${formatBytes(task.pcReceivedBytes)}")
+                        if (task.state == SyncTaskState.WaitingPc) {
+                            append("手机等待接收")
+                            if (task.pcReceivedBytes > 0 && task.totalBytes > 0) {
+                                append(" · PC ${task.pcPercent}% ${formatBytes(task.pcReceivedBytes)} / ${formatBytes(task.totalBytes)}")
+                            } else if (task.pcReceivedBytes > 0) {
+                                append(" · PC 已下载 ${formatBytes(task.pcReceivedBytes)}")
+                            } else if (task.totalBytes > 0) {
+                                append(" · PC 下载中")
+                            }
+                        } else {
+                            append("${task.percent}%")
+                            append(" · ${formatBytes(task.receivedBytes)} / ${formatBytes(task.totalBytes)}")
                         }
                     },
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),

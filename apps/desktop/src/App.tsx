@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { fetchOverview, loadModel } from "./api";
+import { fetchDownloads, fetchOverview, loadModel } from "./api";
 import { ApiAccess } from "./components/ApiAccess";
 import { ApiKeys } from "./components/ApiKeys";
 import { Chat } from "./components/Chat";
@@ -188,6 +188,29 @@ function OnlineCard({
 function AppShell() {
   const [tab, setTab] = useState<Tab>("overview");
   const [overview, setOverview] = useState<Overview | null>(null);
+
+  const [activeDownloads, setActiveDownloads] = useState(0);
+  useEffect(() => {
+    let dead = false;
+    const load = async () => {
+      try {
+        const list = await fetchDownloads();
+        if (dead) return;
+        const active = list.downloads.filter((job) =>
+          ["queued", "downloading", "verifying"].includes(job.state),
+        ).length;
+        setActiveDownloads(active);
+      } catch {
+        // ignore: overview/models pages show their own errors
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 10000);
+    return () => {
+      dead = true;
+      window.clearInterval(timer);
+    };
+  }, []);
   const [error, setError] = useState<string | null>(null);
   const [conn, setConn] = useState<Conn>("connecting");
   const [collapsed, setCollapsed] = useState(loadCollapsed);
@@ -348,6 +371,9 @@ function AppShell() {
                   <span className="nav-item-label">{item.label}</span>
                   {item.key === "devices" && online.length > 0 && (
                     <span className="nav-item-count">{online.length}</span>
+                  )}
+                  {item.key === "models" && activeDownloads > 0 && (
+                    <span className="nav-item-count">{activeDownloads}</span>
                   )}
                 </button>
               ))}

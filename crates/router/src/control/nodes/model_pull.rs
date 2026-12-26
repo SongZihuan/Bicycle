@@ -269,18 +269,36 @@ async fn run_model_wanted(
                 break;
             }
             let job = pull.downloads.get(&manifest.id);
-            if matches!(
-                job.as_ref().map(|job| job.state),
-                Some(DownloadState::Failed | DownloadState::Cancelled)
-            ) {
-                let detail = job
-                    .and_then(|job| job.error)
-                    .filter(|err| !err.is_empty())
-                    .unwrap_or_else(|| "未知错误".to_owned());
-                let message = format!("电脑端下载失败：{detail}");
-                tracing::warn!(%device_id, model = %manifest.id, %message, "ModelWanted aborted");
-                send_repo_models(connections, device_id, pull, &message).await;
-                return;
+            match job.as_ref().map(|job| job.state) {
+                Some(DownloadState::Failed | DownloadState::Cancelled) => {
+                    let detail = job
+                        .and_then(|job| job.error)
+                        .filter(|err| !err.is_empty())
+                        .unwrap_or_else(|| "未知错误".to_owned());
+                    let message = format!("电脑端下载失败：{detail}");
+                    tracing::warn!(%device_id, model = %manifest.id, %message, "ModelWanted aborted");
+                    send_repo_models(connections, device_id, pull, &message).await;
+                    return;
+                }
+                Some(DownloadState::Done) => {
+                    let message = format!(
+                        "电脑端下载已结束，但模型文件未就绪：{}",
+                        manifest.id
+                    );
+                    tracing::warn!(%device_id, model = %manifest.id, %message, "ModelWanted aborted: download finished but file missing");
+                    send_repo_models(connections, device_id, pull, &message).await;
+                    return;
+                }
+                Some(DownloadState::Queued | DownloadState::Downloading | DownloadState::Verifying) => {}
+                None => {
+                    let message = format!(
+                        "电脑端下载任务已丢失，无法继续同步：{}",
+                        manifest.id
+                    );
+                    tracing::warn!(%device_id, model = %manifest.id, "ModelWanted aborted: download record missing");
+                    send_repo_models(connections, device_id, pull, &message).await;
+                    return;
+                }
             }
             if Instant::now() >= deadline {
                 let message = format!("timed out waiting for the PC download of {}", manifest.id);

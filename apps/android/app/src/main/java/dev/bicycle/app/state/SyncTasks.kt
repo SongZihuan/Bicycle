@@ -451,9 +451,30 @@ object SyncTasks {
                 error = "电脑端下载失败：${pc.downloadError.ifEmpty { "未知原因" }}",
                 updatedAt = now,
             )
-            pc != null && (pc.downloaded || pc.downloadState in PC_ACTIVE_STATES) -> {
+            pc?.downloadState == "cancelled" -> withBytes.copy(
+                state = SyncTaskState.Failed,
+                speedBps = 0.0,
+                error = "电脑端下载已取消，请重试",
+                updatedAt = now,
+            )
+            pc != null && pc.downloadState in PC_ACTIVE_STATES -> {
+                // PC is still working: keep the wait alive, but don't mask the
+                // case where PC is already done and this phone missed SyncRequest.
                 if (now - withBytes.lastProgressAt >= 10_000L) {
                     withBytes.copy(lastProgressAt = now)
+                } else {
+                    withBytes
+                }
+            }
+            pc != null && pc.downloaded -> {
+                val waited = now - maxOf(withBytes.requestedAt, withBytes.updatedAt)
+                if (waited > 30_000L) {
+                    withBytes.copy(
+                        state = SyncTaskState.Queued,
+                        speedBps = 0.0,
+                        error = "",
+                        updatedAt = now,
+                    )
                 } else {
                     withBytes
                 }

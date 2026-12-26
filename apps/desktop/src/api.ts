@@ -163,6 +163,53 @@ export const unloadModel = (deviceId: string) =>
 
 export const fetchDownloads = () => controlFetch<DownloadList>("/control/downloads");
 
+export async function subscribeDownloads(
+  onSnapshot: (snapshot: DownloadSnapshot) => void,
+  onError?: () => void,
+): Promise<() => void> {
+  const { endpoint, token } = await getAccess();
+  const controller = new AbortController();
+  const res = await fetch(`${endpoint}/control/downloads/events`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: controller.signal,
+  });
+  if (!res.ok || !res.body) {
+    controller.abort();
+    throw new Error(`${res.status} ${res.statusText}`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  void (async () => {
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sep: number;
+        while ((sep = buffer.indexOf("\n\n")) !== -1) {
+          const chunk = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 2);
+          for (const line of chunk.split(/\r?\n/)) {
+            if (!line.startsWith("data:")) continue;
+            const data = line.slice(5).trimStart();
+            if (!data) continue;
+            try {
+              onSnapshot(JSON.parse(data) as DownloadSnapshot);
+            } catch {
+              // Ignore malformed events; next poll/SSE event will resync.
+            }
+          }
+        }
+      }
+      if (!controller.signal.aborted) onError?.();
+    } catch {
+      if (!controller.signal.aborted) onError?.();
+    }
+  })();
+  return () => controller.abort();
+}
+
 export const clearDownloads = () =>
   controlFetch<{ cleared: number }>("/control/downloads", { method: "DELETE" });
 

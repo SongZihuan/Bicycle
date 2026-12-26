@@ -67,8 +67,10 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// One source gets this long to answer a reachability probe.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Overall window for pre-download source ranking probes; sources that do not
-/// answer within this window keep their manifest order as fallbacks.
-const SOURCE_PROBE_WINDOW: Duration = Duration::from_secs(3);
+/// answer within this window keep their manifest order as fallbacks. Kept in
+/// line with `PROBE_TIMEOUT` so a reachable-but-slower source is not dropped
+/// just because the ranking window closed early.
+const SOURCE_PROBE_WINDOW: Duration = Duration::from_secs(8);
 /// Read/write buffer for model data.
 const CHUNK_SIZE: usize = 64 * 1024;
 /// A source that sends nothing for this long is abandoned.
@@ -698,6 +700,14 @@ impl Inner {
             )
         });
         if preferred.is_none() {
+            let has_network = sources.iter().any(|source| source.kind != SourceKind::Local);
+            if has_network {
+                self.mutate(&manifest.id, |snapshot| {
+                    snapshot.state = DownloadState::Downloading;
+                    snapshot.source = Some("正在探测下载源…".to_owned());
+                    snapshot.error = None;
+                });
+            }
             sources = self.rank_network_sources(&manifest.id, sources).await;
         }
 
@@ -809,17 +819,33 @@ impl Inner {
             tasks.spawn(async move { probe_source(client, source).await });
         }
         let mut latencies: Vec<(u64, u32, String)> = Vec::new();
-        let _ = tokio::time::timeout(SOURCE_PROBE_WINDOW, async {
-            while let Some(joined) = tasks.join_next().await {
-                if let Ok(probe) = joined
-                    && probe.reachable
-                    && !latencies.iter().any(|(_, _, url)| url == &probe.url)
-                {
-                    latencies.push((probe.latency_ms, probe.priority, probe.url));
-                }
+        let deadline = tokio::time::Instant::now() + SOURCE_PROBE_WINDOW;
+        let mut min_deadline = deadline;
+        loop {
+            let now = tokio::time::Instant::now();
+            let until = min_deadline.min(deadline);
+            if until <= now || tasks.is_empty() {
+                break;
             }
-        })
-        .await;
+            match tokio::time::timeout(until.saturating_duration_since(now), tasks.join_next()).await {
+                Ok(Some(joined)) => {
+                    if let Ok(probe) = joined
+                        && probe.reachable
+                        && !latencies.iter().any(|(_, _, url)| url == &probe.url)
+                    {
+                        latencies.push((probe.latency_ms, probe.priority, probe.url));
+                        // A reachable source exists: wait a short grace for a
+                        // faster alternative, but don't burn the whole window.
+                        let grace = tokio::time::Instant::now() + Duration::from_secs(2);
+                        if grace < min_deadline {
+                            min_deadline = grace;
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
         tasks.abort_all();
         latencies.sort_by_key(|(latency, priority, _)| (*latency, *priority));
 
