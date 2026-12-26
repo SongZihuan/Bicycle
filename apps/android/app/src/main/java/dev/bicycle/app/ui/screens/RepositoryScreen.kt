@@ -244,7 +244,6 @@ fun RepositoryScreen(
             return
         }
         WorkerService.requestModelSync(context, item.id, item.displayName, item.sizeBytes)
-        WorkerService.requestRepoModels()
         UiMessages.show(
             if (item.downloadedOnPc) {
                 "已加入同步队列：${item.displayName}"
@@ -999,14 +998,26 @@ private fun RepoModelDetailSheetContent(
                 }
             }
             task != null && task.state in setOf(SyncTaskState.WaitingPc, SyncTaskState.Queued) -> {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        task.state.label,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedButton(onClick = onPause) { Text("取消排队") }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (task.state == SyncTaskState.WaitingPc && task.totalBytes > 0 && task.pcReceivedBytes > 0) {
+                        LinearProgressIndicator(
+                            progress = { task.pcPercent / 100f },
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50)),
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (task.state == SyncTaskState.WaitingPc && task.pcReceivedBytes > 0) {
+                                "等待手机接收 · PC 已下载 ${task.pcPercent}%（${formatBytes(task.pcReceivedBytes)} / ${formatBytes(task.totalBytes)}）"
+                            } else {
+                                task.state.label
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(onClick = onPause) { Text("取消排队") }
+                    }
                 }
             }
             task?.state == SyncTaskState.Paused -> Button(

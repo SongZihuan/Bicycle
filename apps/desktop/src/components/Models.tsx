@@ -7,6 +7,7 @@ import {
   fetchDownloads,
   probeModelSources,
   startDownload,
+  subscribeDownloads,
 } from "../api";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
@@ -21,7 +22,6 @@ import type {
 } from "../types";
 
 const GB = 1024 ** 3;
-const POLL_MS = 1000;
 const ACTIVE = new Set<DownloadState>(["queued", "downloading", "verifying"]);
 
 const STATE_LABEL: Record<DownloadState, string> = {
@@ -276,8 +276,35 @@ export function Models({
 
   useEffect(() => {
     void refresh();
-    const timer = window.setInterval(() => void refresh(), POLL_MS);
-    return () => window.clearInterval(timer);
+    let closed = false;
+    let unsubscribe: (() => void) | null = null;
+    let retryTimer: number | null = null;
+
+    const connect = async () => {
+      try {
+        unsubscribe = await subscribeDownloads((snapshot) => {
+          setJobs((prev) => ({ ...prev, [snapshot.model_id]: snapshot }));
+        }, () => {
+          if (!closed) {
+            retryTimer = window.setTimeout(() => void connect(), 2000);
+          }
+        });
+      } catch {
+        if (!closed) {
+          retryTimer = window.setTimeout(() => void connect(), 2000);
+        }
+      }
+    };
+
+    void connect();
+    // Fallback poll in case SSE drops or the browser misses an event.
+    const timer = window.setInterval(() => void refresh(), 5000);
+    return () => {
+      closed = true;
+      unsubscribe?.();
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      window.clearInterval(timer);
+    };
   }, [refresh]);
 
   const act = async (modelId: string, action: () => Promise<unknown>, reload = false) => {
